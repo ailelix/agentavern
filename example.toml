@@ -1,0 +1,23 @@
+[server]
+host = "127.0.0.1"
+port = 28080
+url = "" # Can be empty
+
+[database]
+type = "sqlite" # or "mysql", "postgres"
+
+# SQLite
+dsn = "./storage.db"
+
+# MySQL
+# dsn = "agentavern:password@tcp(localhost:3306)/agentavern?charset=utf8mb4&parseTime=true&loc=Local"
+
+# PostgreSQL
+# dsn = "postgres://agentavern:password@localhost:5432/agentavern?sslmode=disable"
+
+[database.pool]
+max_conn = 16
+max_idle = 4
+
+[log]
+level = "info" # or "debug", "warn", "error"
