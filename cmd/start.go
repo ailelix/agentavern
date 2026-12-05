@@ -1,35 +1,28 @@
 package cmd
 
 import (
-	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/ailelix/AgenTavern/internal/conf"
-	"github.com/ailelix/AgenTavern/internal/log"
 	"github.com/spf13/cobra"
-)
 
-var confPath string
+	"github.com/ailelix/AgenTavern/internal/app"
+	"github.com/ailelix/AgenTavern/internal/conf"
+)
 
 var startCmd = &cobra.Command{
 	Use:   "start",
-	Short: "Start the web server",
-	Long:  "Start the AgenTavern web server, specify config file path using -c",
-	Args:  cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := conf.LoadConfig(confPath)
+	Short: "Start the AgenTavern server",
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		cfg, err := conf.Load(configPath)
 		if err != nil {
 			return err
 		}
-
-		if err := log.SetLogLevel(cfg.Log.Level); err != nil {
-			return fmt.Errorf("configure logging: %v", err)
-		}
-
-		return nil
+		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return app.Run(ctx, cfg)
 	},
 }
 
-func init() {
-	startCmd.Flags().StringVarP(&confPath, "config", "c", "config.toml", "config file path")
-	rootCmd.AddCommand(startCmd)
-}
+func init() { rootCmd.AddCommand(startCmd) }

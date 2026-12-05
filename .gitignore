@@ -3,3 +3,16 @@
 .idea/
 
 
+
+# Build output
+/bin/
+/web/dist/*
+!/web/dist/.gitkeep
+
+# Local runtime data
+/config.toml
+/data/
+*.db
+
+# Local-only: third-party fixtures, spikes
+/.temp/

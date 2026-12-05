@@ -1,13 +1,13 @@
 [server]
 host = "127.0.0.1"
 port = 28080
-url = "" # Can be empty
+url = "" # public base URL, optional
 
 [database]
-type = "sqlite" # or "mysql", "postgres"
+type = "sqlite" # sqlite | mysql | postgres
 
-# SQLite
-dsn = "./storage.db"
+# SQLite (pure Go, no CGO)
+dsn = "./data/agentavern.db"
 
 # MySQL
 # dsn = "agentavern:password@tcp(localhost:3306)/agentavern?charset=utf8mb4&parseTime=true&loc=Local"
@@ -15,9 +15,13 @@ dsn = "./storage.db"
 # PostgreSQL
 # dsn = "postgres://agentavern:password@localhost:5432/agentavern?sslmode=disable"
 
-[database.pool]
+[database.pool] # ignored for sqlite
 max_conn = 16
 max_idle = 4
 
+[storage]
+dir = "./data/assets" # card images, avatars, backgrounds
+
 [log]
-level = "info" # or "debug", "warn", "error"
+level = "info"  # debug | info | warn | error
+format = "text" # text | json

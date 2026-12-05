@@ -1,2 +1,13 @@
-<h1>Welcome to SvelteKit</h1>
-<p>Visit <a href="https://svelte.dev/docs/kit">svelte.dev/docs/kit</a> to read the documentation</p>
+<script lang="ts">
+	let status = $state('checking…');
+
+	$effect(() => {
+		fetch('/api/health')
+			.then((r) => r.json())
+			.then((d: { status: string; version: string }) => (status = `${d.status} (${d.version})`))
+			.catch(() => (status = 'backend unreachable'));
+	});
+</script>
+
+<h1>AgenTavern</h1>
+<p>Backend: {status}</p>
