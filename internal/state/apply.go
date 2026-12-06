@@ -149,8 +149,15 @@ func applyOne(rootVal *OrderedValue, rootNode *Node, op PatchOp) (string, error)
 			return "", errors.New("add 计算结果超出范围")
 		}
 		numVal := NewNumber(formatNumber(sum))
-		setUnwrapped(targetVal, targetNode, numVal)
-		return fmt.Sprintf("已更新 %s 为 %s", op.Path, numVal.Number), nil
+		constrained, clampNote, err := applyNodeConstraints(numVal, innerNode)
+		if err != nil {
+			return "", fmt.Errorf("路径 %q %w", op.Path, err)
+		}
+		setUnwrapped(targetVal, targetNode, constrained)
+		if clampNote != "" {
+			return fmt.Sprintf("已更新 %s 为 %s（%s）", op.Path, constrained.Number, clampNote), nil
+		}
+		return fmt.Sprintf("已更新 %s 为 %s", op.Path, constrained.Number), nil
 
 	case "assign":
 		targetVal, targetNode, err := resolveRawNode(rootVal, rootNode, segs)
@@ -185,7 +192,7 @@ func applySet(parentRaw *OrderedValue, parentNode *Node, last pathSeg, newVal *O
 			if pNode != nil && pNode.Properties != nil {
 				childNode = pNode.Properties[key]
 			}
-			coerced, err := coerceForNode(newVal, childNode)
+			coerced, clampNote, err := coerceForNodeWithNote(newVal, childNode)
 			if err != nil {
 				return "", fmt.Errorf("路径 %q %w", fullPath, err)
 			}
@@ -193,6 +200,9 @@ func applySet(parentRaw *OrderedValue, parentNode *Node, last pathSeg, newVal *O
 				existing.Array[0] = coerced
 			} else {
 				parentVal.Set(key, coerced)
+			}
+			if clampNote != "" {
+				return fmt.Sprintf("已设置 %s（%s）", fullPath, clampNote), nil
 			}
 			return fmt.Sprintf("已设置 %s", fullPath), nil
 		}
@@ -221,7 +231,7 @@ func applySet(parentRaw *OrderedValue, parentNode *Node, last pathSeg, newVal *O
 				itemNode = pNode.Items
 			}
 			existing := parentVal.Array[idx]
-			coerced, err := coerceForNode(newVal, itemNode)
+			coerced, clampNote, err := coerceForNodeWithNote(newVal, itemNode)
 			if err != nil {
 				return "", fmt.Errorf("路径 %q %w", fullPath, err)
 			}
@@ -229,6 +239,9 @@ func applySet(parentRaw *OrderedValue, parentNode *Node, last pathSeg, newVal *O
 				existing.Array[0] = coerced
 			} else {
 				parentVal.Array[idx] = coerced
+			}
+			if clampNote != "" {
+				return fmt.Sprintf("已设置 %s（%s）", fullPath, clampNote), nil
 			}
 			return fmt.Sprintf("已设置 %s", fullPath), nil
 		}
@@ -488,43 +501,124 @@ func setUnwrapped(rawTarget *OrderedValue, targetNode *Node, newVal *OrderedValu
 }
 
 func coerceForNode(val *OrderedValue, node *Node) (*OrderedValue, error) {
-	if node == nil || node.Type == "" || node.Type == "any" {
-		return val, nil
+	out, _, err := coerceForNodeWithNote(val, node)
+	return out, err
+}
+
+func coerceForNodeWithNote(val *OrderedValue, node *Node) (*OrderedValue, string, error) {
+	if node == nil {
+		return val, "", nil
 	}
-	switch node.Type {
-	case "number":
-		if val.Kind == KindNumber {
-			return val, nil
-		}
-		if val.Kind == KindString {
-			f, err := strconv.ParseFloat(strings.TrimSpace(val.Str), 64)
-			if err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-				return NewNumber(formatNumber(f)), nil
+	coerced := val
+	if node.Type != "" && node.Type != "any" {
+		switch node.Type {
+		case "number":
+			if val.Kind == KindNumber {
+				coerced = val
+			} else if val.Kind == KindString {
+				f, err := strconv.ParseFloat(strings.TrimSpace(val.Str), 64)
+				if err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+					coerced = NewNumber(formatNumber(f))
+				} else {
+					return nil, "", fmt.Errorf("期望 number 类型，实际为 %s", kindName(val.Kind))
+				}
+			} else {
+				return nil, "", fmt.Errorf("期望 number 类型，实际为 %s", kindName(val.Kind))
+			}
+		case "string":
+			if val.Kind != KindString {
+				return nil, "", fmt.Errorf("期望 string 类型，实际为 %s", kindName(val.Kind))
+			}
+		case "boolean":
+			if val.Kind != KindBool {
+				return nil, "", fmt.Errorf("期望 boolean 类型，实际为 %s", kindName(val.Kind))
+			}
+		case "null":
+			if val.Kind != KindNull {
+				return nil, "", fmt.Errorf("期望 null 类型，实际为 %s", kindName(val.Kind))
+			}
+		case "array":
+			if val.Kind != KindArray {
+				return nil, "", fmt.Errorf("期望 array 类型，实际为 %s", kindName(val.Kind))
+			}
+		case "object":
+			if val.Kind != KindObject {
+				return nil, "", fmt.Errorf("期望 object 类型，实际为 %s", kindName(val.Kind))
 			}
 		}
-		return nil, fmt.Errorf("期望 number 类型，实际为 %s", kindName(val.Kind))
-	case "string":
-		if val.Kind != KindString {
-			return nil, fmt.Errorf("期望 string 类型，实际为 %s", kindName(val.Kind))
-		}
-	case "boolean":
-		if val.Kind != KindBool {
-			return nil, fmt.Errorf("期望 boolean 类型，实际为 %s", kindName(val.Kind))
-		}
-	case "null":
-		if val.Kind != KindNull {
-			return nil, fmt.Errorf("期望 null 类型，实际为 %s", kindName(val.Kind))
-		}
-	case "array":
-		if val.Kind != KindArray {
-			return nil, fmt.Errorf("期望 array 类型，实际为 %s", kindName(val.Kind))
-		}
-	case "object":
-		if val.Kind != KindObject {
-			return nil, fmt.Errorf("期望 object 类型，实际为 %s", kindName(val.Kind))
+	}
+	return applyNodeConstraints(coerced, node)
+}
+
+func applyNodeConstraints(val *OrderedValue, node *Node) (*OrderedValue, string, error) {
+	if node == nil || val == nil {
+		return val, "", nil
+	}
+	var clampNote string
+	out := val
+	if (node.Min != nil || node.Max != nil) && (node.Type == "number" || val.Kind == KindNumber) {
+		if f, ok := toNumber(val); ok {
+			clamped := f
+			changed := false
+			if node.Min != nil && clamped < *node.Min {
+				clamped = *node.Min
+				changed = true
+			}
+			if node.Max != nil && clamped > *node.Max {
+				clamped = *node.Max
+				changed = true
+			}
+			if changed {
+				out = NewNumber(formatNumber(clamped))
+				clampNote = fmt.Sprintf("已截断到范围 [%s, %s]", boundLabel(node.Min, "-∞"), boundLabel(node.Max, "+∞"))
+			}
 		}
 	}
-	return val, nil
+	if len(node.Enum) > 0 {
+		matched := false
+		for _, allowed := range node.Enum {
+			if orderedMatchesEnum(out, allowed) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, "", fmt.Errorf("值不在允许的枚举范围内")
+		}
+	}
+	return out, clampNote, nil
+}
+
+func boundLabel(b *float64, fallback string) string {
+	if b == nil {
+		return fallback
+	}
+	return formatNumber(*b)
+}
+
+func orderedMatchesEnum(v *OrderedValue, allowed any) bool {
+	if v == nil {
+		return allowed == nil
+	}
+	switch a := allowed.(type) {
+	case nil:
+		return v.Kind == KindNull
+	case bool:
+		return v.Kind == KindBool && v.Bool == a
+	case string:
+		return v.Kind == KindString && v.Str == a
+	case float64:
+		f, ok := toNumber(v)
+		return ok && f == a
+	case int:
+		f, ok := toNumber(v)
+		return ok && f == float64(a)
+	case int64:
+		f, ok := toNumber(v)
+		return ok && f == float64(a)
+	default:
+		return fmt.Sprint(orderedToGoValue(v)) == fmt.Sprint(allowed)
+	}
 }
 
 func kindName(k ValueKind) string {

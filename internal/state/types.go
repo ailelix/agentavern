@@ -15,6 +15,9 @@ type Node struct {
 	Properties  map[string]*Node `json:"properties,omitempty"`
 	Order       []string         `json:"order,omitempty"` // original object key order
 	Items       *Node            `json:"items,omitempty"` // element schema for arrays
+	Min         *float64         `json:"min,omitempty"`
+	Max         *float64         `json:"max,omitempty"`
+	Enum        []any            `json:"enum,omitempty"`
 }
 
 // Schema holds the root node of a state tree schema.
@@ -61,6 +64,17 @@ func (n *Node) Clone() *Node {
 	}
 	if n.Items != nil {
 		cp.Items = n.Items.Clone()
+	}
+	if n.Min != nil {
+		v := *n.Min
+		cp.Min = &v
+	}
+	if n.Max != nil {
+		v := *n.Max
+		cp.Max = &v
+	}
+	if n.Enum != nil {
+		cp.Enum = append([]any(nil), n.Enum...)
 	}
 	return &cp
 }

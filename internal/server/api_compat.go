@@ -396,3 +396,59 @@ func (s *Server) patchCardScript(c *gin.Context) {
 		IsMVUZod:    sc.IsMVUZod,
 	})
 }
+
+type putStateSchemaReq struct {
+	JSONSchema json.RawMessage `json:"json_schema"`
+}
+
+func (s *Server) putCharacterStateSchema(c *gin.Context) {
+	charID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req putStateSchemaReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	exact, err := state.FromJSONSchema(req.JSONSchema)
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, "invalid_json_schema", err.Error())
+		return
+	}
+
+	ctx := c.Request.Context()
+	if _, err := s.store.GetCharacter(ctx, charID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	tpl, err := s.store.GetStateTemplate(ctx, charID)
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+		tpl = &model.StateTemplate{
+			CharacterID: charID,
+			Schema:      exact,
+			Initial:     model.LongText("{}"),
+		}
+	} else {
+		tpl.Schema = state.MergeSchemaPreservingMeta(tpl.Schema, exact)
+	}
+
+	if err := s.store.SaveStateTemplate(ctx, tpl); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	fields, tuples := countSchemaStats(tpl.Schema.Root)
+	c.JSON(http.StatusOK, gin.H{
+		"character_id": charID,
+		"state_template": stateTemplateSummary{
+			FieldCount: fields,
+			TupleCount: tuples,
+		},
+	})
+}

@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, ApiError } from '#lib/api.ts';
+	import { extractAndSaveZodSchema } from '#lib/zodExtract.ts';
 	import type {
 		CardScriptSummary,
 		CharacterDetail,
@@ -33,6 +34,8 @@
 	let editContent = $state('');
 	let editKeys = $state('');
 	let savingEntry = $state(false);
+	let zodParsing = $state(false);
+	let zodNotice = $state('');
 
 	let greetingOptions = $derived.by(() => {
 		if (!char) return [];
@@ -187,6 +190,25 @@
 			};
 		} catch (err) {
 			alert(err instanceof ApiError ? err.message : '更新脚本开关失败');
+		}
+	}
+
+	async function reparseZodSchema() {
+		if (!char || zodParsing) return;
+		zodParsing = true;
+		zodNotice = '';
+		try {
+			const res = await extractAndSaveZodSchema(char.id);
+			if (res.ok) {
+				zodNotice = `已更新状态模板（${res.fieldCount ?? 0} 字段 / ${res.tupleCount ?? 0} 元组）`;
+				await loadAll();
+			} else {
+				zodNotice = `解析失败：${res.error || '未知错误'}`;
+			}
+		} catch (err) {
+			zodNotice = `解析失败：${err instanceof Error ? err.message : String(err)}`;
+		} finally {
+			zodParsing = false;
 		}
 	}
 </script>
@@ -509,7 +531,24 @@
 
 		{#if char.card_scripts.length > 0}
 			<section class="card">
-				<h2>前端卡脚本 ({char.card_scripts.length})</h2>
+				<div class="section-head">
+					<h2>前端卡脚本 ({char.card_scripts.length})</h2>
+					{#if char.card_scripts.some((s) => s.is_mvu_zod)}
+						<div class="row-actions">
+							<button
+								type="button"
+								class="secondary small"
+								disabled={zodParsing}
+								onclick={reparseZodSchema}
+							>
+								{zodParsing ? '解析中…' : '重新解析 zod schema'}
+							</button>
+						</div>
+					{/if}
+				</div>
+				{#if zodNotice}
+					<div class="security-note">{zodNotice}</div>
+				{/if}
 				<div class="security-note muted">
 					提示：卡片脚本与同源界面块在浏览器中运行。仅在信任角色卡来源时保持脚本启用；MVU 包脚本由后端状态引擎接管。
 				</div>

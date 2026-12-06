@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api, ApiError } from '#lib/api.ts';
+	import { extractAndSaveZodSchema } from '#lib/zodExtract.ts';
 	import type { CharacterListItem, ImportResult } from '#lib/types.ts';
 
 	interface ImportEntry {
@@ -9,6 +10,7 @@
 		result?: ImportResult;
 		error?: string;
 		presetActivated?: boolean;
+		zodStatus?: string;
 	}
 
 	let characters = $state<CharacterListItem[]>([]);
@@ -54,6 +56,18 @@
 				imports = [...imports];
 				if (res.kind === 'card') {
 					await loadCharacters();
+					if ((res.report.mvu?.zod_scripts?.length ?? 0) > 0) {
+						imports[idx] = { ...imports[idx], zodStatus: '解析 Zod schema 中…' };
+						imports = [...imports];
+						const zodRes = await extractAndSaveZodSchema(res.id);
+						imports[idx] = {
+							...imports[idx],
+							zodStatus: zodRes.ok
+								? `已应用精确 schema（${zodRes.fieldCount ?? 0} 字段）`
+								: `Zod 解析未完成：${zodRes.error || '未知错误'}`
+						};
+						imports = [...imports];
+					}
 				}
 			} catch (err) {
 				imports[idx] = {
@@ -164,6 +178,9 @@
 								{/if}
 								{#if item.result.kind === 'card'}
 									<a class="link-btn" href={`/characters/${item.result.id}`}>查看角色</a>
+									{#if item.zodStatus}
+										<span class="badge">{item.zodStatus}</span>
+									{/if}
 								{:else if item.result.kind === 'preset'}
 									<button
 										type="button"

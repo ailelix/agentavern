@@ -362,5 +362,14 @@ export const api = {
 		apiFetch<CardScriptSummary>(`/api/card-scripts/${id}`, {
 			method: 'PATCH',
 			body: JSON.stringify({ enabled })
-		})
+		}),
+
+	putCharacterStateSchema: (charId: number, jsonSchema: unknown) =>
+		apiFetch<{ character_id: number; state_template: { field_count: number; tuple_count: number } }>(
+			`/api/characters/${charId}/state-schema`,
+			{
+				method: 'PUT',
+				body: JSON.stringify({ json_schema: jsonSchema })
+			}
+		)
 };
