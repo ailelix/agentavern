@@ -550,7 +550,7 @@ func parseOneMVUCall(stmt string) (state.PatchOp, error) {
 	if len(args) == 0 {
 		return state.PatchOp{}, fmt.Errorf("missing path argument")
 	}
-	pathVal, err := parseArgJSON5(args[0])
+	pathVal, err := state.ParseLoose(args[0])
 	if err != nil || pathVal.Kind != state.KindString {
 		return state.PatchOp{}, fmt.Errorf("invalid path argument %q", args[0])
 	}
@@ -674,12 +674,8 @@ func splitCallArgs(src string) []string {
 	return args
 }
 
-func parseArgJSON5(arg string) (*state.OrderedValue, error) {
-	return state.ParseJSON5([]byte(strings.TrimSpace(arg)))
-}
-
 func argToRawJSON(arg string) (json.RawMessage, error) {
-	v, err := parseArgJSON5(arg)
+	v, err := state.ParseLoose(arg)
 	if err != nil {
 		return nil, fmt.Errorf("parse arg %q: %w", arg, err)
 	}

@@ -19,9 +19,9 @@ func TestFromMVUTutorialExample(t *testing.T) {
 			}
 		}
 	}`
-	val, err := ParseJSON5([]byte(input))
+	val, err := ParseMVUData(input)
 	if err != nil {
-		t.Fatalf("ParseJSON5: %v", err)
+		t.Fatalf("ParseMVUData: %v", err)
 	}
 	clean, schema, err := FromMVU(val)
 	if err != nil {
@@ -137,9 +137,9 @@ func TestFromMVURecursiveExtensibleAndCutoff(t *testing.T) {
 			"twoStrings": ["x", "y"]
 		}
 	}`
-	val, err := ParseJSON5([]byte(input))
+	val, err := ParseMVUData(input)
 	if err != nil {
-		t.Fatalf("ParseJSON5: %v", err)
+		t.Fatalf("ParseMVUData: %v", err)
 	}
 	_, schema, err := FromMVU(val)
 	if err != nil {

@@ -52,7 +52,7 @@ type MVUReport struct {
 }
 
 type Character struct {
-	ID                      uint64       `gorm:"primaryKey"`
+	ID                      uint64 `gorm:"primaryKey"`
 	CreatedAt               time.Time
 	UpdatedAt               time.Time
 	Name                    string       `gorm:"size:255"`
@@ -75,7 +75,7 @@ type Character struct {
 }
 
 type Lorebook struct {
-	ID          uint64       `gorm:"primaryKey"`
+	ID          uint64 `gorm:"primaryKey"`
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	Name        string       `gorm:"size:255"`
@@ -85,10 +85,10 @@ type Lorebook struct {
 }
 
 type LoreEntry struct {
-	ID            uint64   `gorm:"primaryKey"`
+	ID            uint64 `gorm:"primaryKey"`
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
-	LorebookID    uint64   `gorm:"index"`
+	LorebookID    uint64 `gorm:"index"`
 	SourceUID     int
 	Title         string   `gorm:"size:512"`
 	Content       string   `gorm:"type:text"`
@@ -96,14 +96,14 @@ type LoreEntry struct {
 	SecondaryKeys []string `gorm:"serializer:json;type:text"`
 	Constant      bool
 	Enabled       bool
-	Zone          string   `gorm:"size:32"` // prefix | tail | search
+	Zone          string `gorm:"size:32"` // prefix | tail | search
 	Order         int
 	HasEJS        bool
-	MVURole       string   `gorm:"size:32"` // "" | initvar | rule | output_format
+	MVURole       string `gorm:"size:32"` // "" | initvar | rule | output_format
 }
 
 type Preset struct {
-	ID        uint64       `gorm:"primaryKey"`
+	ID        uint64 `gorm:"primaryKey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	Name      string       `gorm:"size:255"`
@@ -127,7 +127,7 @@ type PresetEntry struct {
 }
 
 type RegexScript struct {
-	ID              uint64   `gorm:"primaryKey"`
+	ID              uint64 `gorm:"primaryKey"`
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	Scope           string   `gorm:"size:32;index:idx_regex_scope_owner"` // global | preset | character
@@ -158,12 +158,12 @@ type Persona struct {
 }
 
 type CardScript struct {
-	ID          uint64          `gorm:"primaryKey"`
+	ID          uint64 `gorm:"primaryKey"`
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
-	CharacterID uint64          `gorm:"index"`
-	Name        string          `gorm:"size:255"`
-	Content     LongText        `gorm:"type:text"`
+	CharacterID uint64   `gorm:"index"`
+	Name        string   `gorm:"size:255"`
+	Content     LongText `gorm:"type:text"`
 	Enabled     bool
 	Buttons     json.RawMessage `gorm:"serializer:json;type:text"`
 	Raw         json.RawMessage `gorm:"serializer:json;type:text"`
@@ -172,17 +172,17 @@ type CardScript struct {
 }
 
 type StateTemplate struct {
-	ID                uint64                    `gorm:"primaryKey"`
+	ID                uint64 `gorm:"primaryKey"`
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
-	CharacterID       uint64                    `gorm:"uniqueIndex"`
-	Schema            state.Schema              `gorm:"serializer:json;type:text"`
-	Initial           LongText                  `gorm:"type:text"`
-	GreetingOverrides map[int][]state.PatchOp   `gorm:"serializer:json;type:text"`
+	CharacterID       uint64                  `gorm:"uniqueIndex"`
+	Schema            state.Schema            `gorm:"serializer:json;type:text"`
+	Initial           LongText                `gorm:"type:text"`
+	GreetingOverrides map[int][]state.PatchOp `gorm:"serializer:json;type:text"`
 }
 
 type Chat struct {
-	ID            uint64  `gorm:"primaryKey"`
+	ID            uint64 `gorm:"primaryKey"`
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 	CharacterID   uint64  `gorm:"index"`
@@ -192,14 +192,14 @@ type Chat struct {
 }
 
 type Message struct {
-	ID              uint64  `gorm:"primaryKey"`
+	ID              uint64 `gorm:"primaryKey"`
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
-	ChatID          uint64  `gorm:"index"`
-	ParentID        *uint64 `gorm:"index"`
-	Role            string  `gorm:"size:32"` // user | assistant | system
+	ChatID          uint64   `gorm:"index"`
+	ParentID        *uint64  `gorm:"index"`
+	Role            string   `gorm:"size:32"` // user | assistant | system
 	Content         LongText `gorm:"type:text"`
-	Status          string  `gorm:"size:32"` // draft | committed
+	Status          string   `gorm:"size:32"` // draft | committed
 	Scratch         LongText `gorm:"type:text"`
 	ToolEvents      LongText `gorm:"type:text"`
 	StateSnapshotID *uint64
@@ -207,7 +207,7 @@ type Message struct {
 }
 
 type StateSchema struct {
-	ID        uint64       `gorm:"primaryKey"`
+	ID        uint64 `gorm:"primaryKey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	ChatID    uint64       `gorm:"uniqueIndex"`
@@ -215,7 +215,7 @@ type StateSchema struct {
 }
 
 type StateSnapshot struct {
-	ID        uint64   `gorm:"primaryKey"`
+	ID        uint64 `gorm:"primaryKey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	ChatID    uint64   `gorm:"index"`
@@ -224,7 +224,7 @@ type StateSnapshot struct {
 }
 
 type VariableBag struct {
-	ID        uint64   `gorm:"primaryKey"`
+	ID        uint64 `gorm:"primaryKey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	Scope     string   `gorm:"size:32;uniqueIndex:idx_var_scope_owner"` // global | character | chat
@@ -233,7 +233,7 @@ type VariableBag struct {
 }
 
 type MemoryVersion struct {
-	ID              uint64   `gorm:"primaryKey"`
+	ID              uint64 `gorm:"primaryKey"`
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	ChatID          uint64   `gorm:"index"`
@@ -246,7 +246,7 @@ type MemoryVersion struct {
 }
 
 type Connection struct {
-	ID        uint64         `gorm:"primaryKey"`
+	ID        uint64 `gorm:"primaryKey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	Name      string         `gorm:"size:255"`
@@ -275,7 +275,7 @@ type TokenUsage struct {
 }
 
 type AgentRun struct {
-	ID        uint64     `gorm:"primaryKey"`
+	ID        uint64 `gorm:"primaryKey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	ChatID    uint64     `gorm:"index"`

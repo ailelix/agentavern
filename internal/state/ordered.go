@@ -9,9 +9,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf16"
-	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -396,16 +393,26 @@ func ParseYAML(data []byte) (*OrderedValue, error) {
 	return FromYAMLNode(&doc)
 }
 
-// ParseMVUData parses an [InitVar] payload trying comment-stripped JSON5 first, then YAML.
+// ParseMVUData parses an [InitVar] payload. JSON-like text (starting with
+// "{") has comments and trailing commas stripped and goes through
+// encoding/json; if it still is not strict JSON (unquoted keys, single
+// quotes), the same text is read as a YAML flow mapping. Anything else is
+// parsed as YAML.
 func ParseMVUData(raw string) (*OrderedValue, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, errors.New("empty MVU data")
 	}
-	if v, err := ParseJSON5([]byte(trimmed)); err == nil {
-		return v, nil
+	var v *OrderedValue
+	var err error
+	if strings.HasPrefix(trimmed, "{") {
+		cleaned := StripJSONComments(trimmed)
+		if v, err = ParseJSON([]byte(cleaned)); err != nil {
+			v, err = ParseYAML([]byte(cleaned))
+		}
+	} else {
+		v, err = ParseYAML([]byte(trimmed))
 	}
-	v, err := ParseYAML([]byte(trimmed))
 	if err != nil {
 		return nil, err
 	}
@@ -413,6 +420,84 @@ func ParseMVUData(raw string) (*OrderedValue, error) {
 		return nil, fmt.Errorf("expected object at MVU root, got kind %d", v.Kind)
 	}
 	return v, nil
+}
+
+// ParseLoose parses a single JSON-ish value such as a _.set() argument:
+// strict JSON first, then YAML (which accepts 'single quotes' and bare words).
+func ParseLoose(raw string) (*OrderedValue, error) {
+	trimmed := strings.TrimSpace(raw)
+	if v, err := ParseJSON([]byte(trimmed)); err == nil {
+		return v, nil
+	}
+	return ParseYAML([]byte(trimmed))
+}
+
+// StripJSONComments removes // and /* */ comments, then trailing commas
+// before } or ], leaving string literals ("..." or '...') untouched.
+func StripJSONComments(s string) string {
+	return dropTrailingCommas(dropComments(s))
+}
+
+// skipString returns the index of the closing quote of the literal starting at i.
+func skipString(s string, i int) int {
+	q := s[i]
+	for j := i + 1; j < len(s); j++ {
+		switch s[j] {
+		case '\\':
+			j++
+		case q:
+			return j
+		}
+	}
+	return len(s) - 1
+}
+
+func dropComments(s string) string {
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '"' || s[i] == '\'':
+			j := skipString(s, i)
+			out.WriteString(s[i : j+1])
+			i = j
+		case strings.HasPrefix(s[i:], "//"):
+			if nl := strings.IndexByte(s[i:], '\n'); nl >= 0 {
+				i += nl - 1 // keep the newline
+			} else {
+				i = len(s)
+			}
+		case strings.HasPrefix(s[i:], "/*"):
+			if end := strings.Index(s[i+2:], "*/"); end >= 0 {
+				i += end + 3
+			} else {
+				i = len(s)
+			}
+		default:
+			out.WriteByte(s[i])
+		}
+	}
+	return out.String()
+}
+
+func dropTrailingCommas(s string) string {
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"', '\'':
+			j := skipString(s, i)
+			out.WriteString(s[i : j+1])
+			i = j
+		case ',':
+			rest := strings.TrimLeft(s[i+1:], " \t\r\n")
+			if rest == "" || rest[0] == '}' || rest[0] == ']' {
+				continue
+			}
+			out.WriteByte(',')
+		default:
+			out.WriteByte(s[i])
+		}
+	}
+	return out.String()
 }
 
 // MergeOrdered deep-merges src onto dst without mutating inputs, preserving key order.
@@ -435,381 +520,4 @@ func MergeOrdered(dst, src *OrderedValue) *OrderedValue {
 		return out
 	}
 	return src.Clone()
-}
-
-// ParseJSON5 parses JSON5 (comments, trailing commas, single-quoted strings, unquoted keys)
-// into an OrderedValue while preserving object key order.
-func ParseJSON5(data []byte) (*OrderedValue, error) {
-	p := &json5Parser{src: string(data)}
-	p.skipSpaceAndComments()
-	if p.eof() {
-		return nil, errors.New("empty JSON5 input")
-	}
-	val, err := p.parseValue()
-	if err != nil {
-		return nil, err
-	}
-	p.skipSpaceAndComments()
-	if !p.eof() {
-		return nil, fmt.Errorf("unexpected trailing token at offset %d", p.pos)
-	}
-	return val, nil
-}
-
-type json5Parser struct {
-	src string
-	pos int
-}
-
-func (p *json5Parser) eof() bool { return p.pos >= len(p.src) }
-
-func (p *json5Parser) peek() byte {
-	if p.eof() {
-		return 0
-	}
-	return p.src[p.pos]
-}
-
-func (p *json5Parser) skipSpaceAndComments() {
-	for !p.eof() {
-		c := p.src[p.pos]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
-			p.pos++
-			continue
-		}
-		if c == '/' && p.pos+1 < len(p.src) {
-			next := p.src[p.pos+1]
-			if next == '/' {
-				p.pos += 2
-				for !p.eof() && p.src[p.pos] != '\n' && p.src[p.pos] != '\r' {
-					p.pos++
-				}
-				continue
-			}
-			if next == '*' {
-				p.pos += 2
-				for p.pos+1 < len(p.src) && !(p.src[p.pos] == '*' && p.src[p.pos+1] == '/') {
-					p.pos++
-				}
-				if p.pos+1 < len(p.src) {
-					p.pos += 2
-				} else {
-					p.pos = len(p.src)
-				}
-				continue
-			}
-		}
-		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
-		if r == 0xFEFF || unicode.IsSpace(r) {
-			p.pos += size
-			continue
-		}
-		break
-	}
-}
-
-func (p *json5Parser) parseValue() (*OrderedValue, error) {
-	p.skipSpaceAndComments()
-	if p.eof() {
-		return nil, errors.New("unexpected end of JSON5")
-	}
-	switch p.peek() {
-	case '{':
-		return p.parseObject()
-	case '[':
-		return p.parseArray()
-	case '"', '\'':
-		s, err := p.parseString(p.peek())
-		if err != nil {
-			return nil, err
-		}
-		return NewString(s), nil
-	case 't':
-		if strings.HasPrefix(p.src[p.pos:], "true") && p.boundary(4) {
-			p.pos += 4
-			return NewBool(true), nil
-		}
-	case 'f':
-		if strings.HasPrefix(p.src[p.pos:], "false") && p.boundary(5) {
-			p.pos += 5
-			return NewBool(false), nil
-		}
-	case 'n':
-		if strings.HasPrefix(p.src[p.pos:], "null") && p.boundary(4) {
-			p.pos += 4
-			return NewNull(), nil
-		}
-	case 'I':
-		if strings.HasPrefix(p.src[p.pos:], "Infinity") && p.boundary(8) {
-			p.pos += 8
-			return NewNull(), nil
-		}
-	case 'N':
-		if strings.HasPrefix(p.src[p.pos:], "NaN") && p.boundary(3) {
-			p.pos += 3
-			return NewNull(), nil
-		}
-	case '+', '-', '.':
-		return p.parseNumber()
-	default:
-		if p.peek() >= '0' && p.peek() <= '9' {
-			return p.parseNumber()
-		}
-	}
-	return nil, fmt.Errorf("unexpected character %q at offset %d", p.peek(), p.pos)
-}
-
-func (p *json5Parser) boundary(offset int) bool {
-	if p.pos+offset >= len(p.src) {
-		return true
-	}
-	r, _ := utf8.DecodeRuneInString(p.src[p.pos+offset:])
-	return !isIdentPart(r)
-}
-
-func (p *json5Parser) parseObject() (*OrderedValue, error) {
-	p.pos++ // '{'
-	obj := NewObject()
-	for {
-		p.skipSpaceAndComments()
-		if p.eof() {
-			return nil, errors.New("unterminated object")
-		}
-		if p.peek() == '}' {
-			p.pos++
-			return obj, nil
-		}
-		var key string
-		var err error
-		if p.peek() == '"' || p.peek() == '\'' {
-			key, err = p.parseString(p.peek())
-		} else {
-			key, err = p.parseIdentifier()
-		}
-		if err != nil {
-			return nil, err
-		}
-		p.skipSpaceAndComments()
-		if p.eof() || p.peek() != ':' {
-			return nil, fmt.Errorf("expected ':' after key %q at offset %d", key, p.pos)
-		}
-		p.pos++
-		val, err := p.parseValue()
-		if err != nil {
-			return nil, err
-		}
-		obj.Set(key, val)
-		p.skipSpaceAndComments()
-		if p.eof() {
-			return nil, errors.New("unterminated object")
-		}
-		if p.peek() == ',' {
-			p.pos++
-			continue
-		}
-		if p.peek() == '}' {
-			p.pos++
-			return obj, nil
-		}
-		return nil, fmt.Errorf("expected ',' or '}' at offset %d", p.pos)
-	}
-}
-
-func (p *json5Parser) parseArray() (*OrderedValue, error) {
-	p.pos++ // '['
-	arr := NewArray()
-	for {
-		p.skipSpaceAndComments()
-		if p.eof() {
-			return nil, errors.New("unterminated array")
-		}
-		if p.peek() == ']' {
-			p.pos++
-			return arr, nil
-		}
-		val, err := p.parseValue()
-		if err != nil {
-			return nil, err
-		}
-		arr.Array = append(arr.Array, val)
-		p.skipSpaceAndComments()
-		if p.eof() {
-			return nil, errors.New("unterminated array")
-		}
-		if p.peek() == ',' {
-			p.pos++
-			continue
-		}
-		if p.peek() == ']' {
-			p.pos++
-			return arr, nil
-		}
-		return nil, fmt.Errorf("expected ',' or ']' at offset %d", p.pos)
-	}
-}
-
-func (p *json5Parser) parseIdentifier() (string, error) {
-	start := p.pos
-	r, size := utf8.DecodeRuneInString(p.src[p.pos:])
-	if !isIdentStart(r) {
-		return "", fmt.Errorf("invalid object key start %q at offset %d", r, p.pos)
-	}
-	p.pos += size
-	for !p.eof() {
-		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
-		if !isIdentPart(r) {
-			break
-		}
-		p.pos += size
-	}
-	return p.src[start:p.pos], nil
-}
-
-func isIdentStart(r rune) bool {
-	return r == '_' || r == '$' || unicode.IsLetter(r)
-}
-
-func isIdentPart(r rune) bool {
-	return isIdentStart(r) || unicode.IsDigit(r) || r == '-'
-}
-
-func (p *json5Parser) parseString(quote byte) (string, error) {
-	p.pos++ // opening quote
-	var b strings.Builder
-	for !p.eof() {
-		c := p.src[p.pos]
-		if c == quote {
-			p.pos++
-			return b.String(), nil
-		}
-		if c == '\\' {
-			p.pos++
-			if p.eof() {
-				return "", errors.New("unterminated escape sequence")
-			}
-			esc := p.src[p.pos]
-			p.pos++
-			switch esc {
-			case '\'', '"', '\\', '/':
-				b.WriteByte(esc)
-			case 'b':
-				b.WriteByte('\b')
-			case 'f':
-				b.WriteByte('\f')
-			case 'n':
-				b.WriteByte('\n')
-			case 'r':
-				b.WriteByte('\r')
-			case 't':
-				b.WriteByte('\t')
-			case 'v':
-				b.WriteByte('\v')
-			case '0':
-				b.WriteByte(0)
-			case '\n':
-				// line continuation
-			case '\r':
-				if !p.eof() && p.src[p.pos] == '\n' {
-					p.pos++
-				}
-			case 'x':
-				if p.pos+2 > len(p.src) {
-					return "", errors.New("invalid \\x escape")
-				}
-				v, err := strconv.ParseUint(p.src[p.pos:p.pos+2], 16, 8)
-				if err != nil {
-					return "", err
-				}
-				b.WriteByte(byte(v))
-				p.pos += 2
-			case 'u':
-				if p.pos+4 > len(p.src) {
-					return "", errors.New("invalid \\u escape")
-				}
-				v1, err := strconv.ParseUint(p.src[p.pos:p.pos+4], 16, 16)
-				if err != nil {
-					return "", err
-				}
-				p.pos += 4
-				r := rune(v1)
-				if utf16.IsSurrogate(r) && p.pos+6 <= len(p.src) && p.src[p.pos] == '\\' && p.src[p.pos+1] == 'u' {
-					if v2, err := strconv.ParseUint(p.src[p.pos+2:p.pos+6], 16, 16); err == nil {
-						r = utf16.DecodeRune(r, rune(v2))
-						p.pos += 6
-					}
-				}
-				b.WriteRune(r)
-			default:
-				b.WriteByte(esc)
-			}
-			continue
-		}
-		if c == '\n' || c == '\r' {
-			return "", errors.New("unescaped newline in string")
-		}
-		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
-		b.WriteRune(r)
-		p.pos += size
-	}
-	return "", errors.New("unterminated string")
-}
-
-func (p *json5Parser) parseNumber() (*OrderedValue, error) {
-	start := p.pos
-	if p.peek() == '+' || p.peek() == '-' {
-		p.pos++
-	}
-	if strings.HasPrefix(p.src[p.pos:], "Infinity") && p.boundary(8) {
-		p.pos += 8
-		return NewNull(), nil
-	}
-	if strings.HasPrefix(p.src[p.pos:], "NaN") && p.boundary(3) {
-		p.pos += 3
-		return NewNull(), nil
-	}
-	if strings.HasPrefix(p.src[p.pos:], "0x") || strings.HasPrefix(p.src[p.pos:], "0X") {
-		p.pos += 2
-		hexStart := p.pos
-		for !p.eof() && isHexDigit(p.src[p.pos]) {
-			p.pos++
-		}
-		if p.pos == hexStart {
-			return nil, fmt.Errorf("invalid hex number at offset %d", start)
-		}
-		raw := p.src[start:p.pos]
-		n, err := strconv.ParseInt(raw, 0, 64)
-		if err != nil {
-			return nil, err
-		}
-		return NewNumber(strconv.FormatInt(n, 10)), nil
-	}
-	for !p.eof() {
-		c := p.src[p.pos]
-		if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
-			if (c == '+' || c == '-') && p.pos > start && p.src[p.pos-1] != 'e' && p.src[p.pos-1] != 'E' {
-				break
-			}
-			p.pos++
-		} else {
-			break
-		}
-	}
-	raw := p.src[start:p.pos]
-	norm := strings.TrimPrefix(raw, "+")
-	if strings.HasPrefix(norm, ".") {
-		norm = "0" + norm
-	} else if strings.HasPrefix(norm, "-.") {
-		norm = "-0." + norm[2:]
-	}
-	if strings.HasSuffix(norm, ".") {
-		norm = norm[:len(norm)-1]
-	}
-	if _, err := strconv.ParseFloat(norm, 64); err != nil {
-		return nil, fmt.Errorf("invalid number %q: %w", raw, err)
-	}
-	return NewNumber(norm), nil
-}
-
-func isHexDigit(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
