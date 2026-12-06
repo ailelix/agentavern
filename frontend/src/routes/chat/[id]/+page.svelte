@@ -961,7 +961,9 @@
 			{/if}
 
 			<footer class="composer">
+				<!-- id="send_textarea" / "send_but" match SillyTavern so card scripts can fill and send. -->
 				<textarea
+					id="send_textarea"
 					rows="2"
 					bind:value={inputText}
 					disabled={generating}
@@ -973,6 +975,7 @@
 						<button type="button" class="danger" onclick={stopGeneration}>停止</button>
 					{:else}
 						<button
+							id="send_but"
 							type="button"
 							class="primary"
 							disabled={!inputText.trim()}
