@@ -202,3 +202,22 @@ func (s *Store) ListCardScriptsWithContent(ctx context.Context, charID uint64) (
 	}
 	return scripts, nil
 }
+
+// SetCardScriptEnabled toggles whether a character's card script runs in chat.
+func (s *Store) SetCardScriptEnabled(ctx context.Context, id uint64, enabled bool) (*model.CardScript, error) {
+	res := s.db.WithContext(ctx).
+		Model(&model.CardScript{}).
+		Where("id = ?", id).
+		Update("enabled", enabled)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var sc model.CardScript
+	if err := s.db.WithContext(ctx).Omit("Raw", "Content").First(&sc, id).Error; err != nil {
+		return nil, err
+	}
+	return &sc, nil
+}

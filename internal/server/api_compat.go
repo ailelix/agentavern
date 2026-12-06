@@ -368,3 +368,31 @@ func (s *Server) listCharacterScripts(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, out)
 }
+
+type patchCardScriptReq struct {
+	Enabled bool `json:"enabled"`
+}
+
+func (s *Server) patchCardScript(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req patchCardScriptReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	sc, err := s.store.SetCardScriptEnabled(c.Request.Context(), id, req.Enabled)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, cardScriptSummary{
+		ID:          sc.ID,
+		Name:        sc.Name,
+		Enabled:     sc.Enabled,
+		IsMVUBundle: sc.IsMVUBundle,
+		IsMVUZod:    sc.IsMVUZod,
+	})
+}

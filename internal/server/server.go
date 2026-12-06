@@ -102,6 +102,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/characters/:id", s.getCharacter)
 	api.DELETE("/characters/:id", s.deleteCharacter)
 	api.GET("/characters/:id/scripts", s.listCharacterScripts)
+	api.PATCH("/card-scripts/:id", s.patchCardScript)
 
 	api.GET("/variables", s.getVariables)
 	api.PUT("/variables", s.putVariables)

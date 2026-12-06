@@ -2,11 +2,20 @@
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { page } from '$app/state';
 	import { api, ApiError, postSSE, subscribeJobs } from '#lib/api.ts';
+	import { compatReport } from '#lib/compatReport.ts';
+	import {
+		emitIfCompatLoaded,
+		ensureCompatLoaded,
+		getLoadedCompat,
+		refreshCompatIfLoaded,
+		setCompatHooks
+	} from '#lib/display/compatLoader.ts';
 	import { runDisplayPipeline } from '#lib/display/pipeline.ts';
 	import { shadowHtml } from '#lib/display/shadow.ts';
 	import FrameBlock from '#lib/display/FrameBlock.svelte';
 	import type {
 		AgentRun,
+		CardScriptFull,
 		ChatDetail,
 		ChatMemoryResponse,
 		ChatMessage,
@@ -69,6 +78,13 @@
 	let messagesEl: HTMLElement | undefined = $state();
 	let unsubJobs: (() => void) | null = null;
 
+	// Compat card scripts, buttons, and toasts
+	let activeScripts = $state<CardScriptFull[]>([]);
+	let compatReady = $state(false);
+	let scriptButtons = $state<Array<{ ownerId: string; name: string }>>([]);
+	let compatToasts = $state<Array<{ id: number; level: string; message: string }>>([]);
+	let toastSeq = 0;
+
 	let draftCombinedText = $derived.by(() => {
 		if (streamMode === 'polish') return polishDraftText;
 		return stepOrder.map((s) => stepTexts[s] ?? '').join('');
@@ -115,14 +131,103 @@
 		if (stRes.status === 'fulfilled') stateData = stRes.value;
 	}
 
+	function pushCompatToast(level: string, message: string) {
+		const id = ++toastSeq;
+		compatToasts = [...compatToasts.slice(-4), { id, level, message }];
+		setTimeout(() => {
+			compatToasts = compatToasts.filter((t) => t.id !== id);
+		}, 3500);
+	}
+
+	function syncScriptButtons() {
+		const groups = getLoadedCompat()?.getAllScriptButtons?.() ?? [];
+		const flat: Array<{ ownerId: string; name: string }> = [];
+		for (const g of groups) {
+			for (const b of g.buttons ?? []) {
+				if (b.visible !== false && b.name) {
+					flat.push({ ownerId: g.scriptId, name: b.name });
+				}
+			}
+		}
+		scriptButtons = flat;
+	}
+
+	function configureCompatHooks() {
+		setCompatHooks({
+			onToast: (level: string, msg: string) => pushCompatToast(level, msg),
+			onRefreshChat: async () => {
+				if (!chat) return;
+				const fresh = await api.getChat(chat.id);
+				chat = fresh;
+				await refreshSidePanels(fresh);
+			},
+			onTriggerTurn: async () => {
+				handleRegenerate();
+			},
+			onScriptButtonsChange: () => {
+				syncScriptButtons();
+			}
+		});
+	}
+
+	function buildHiddenScriptSrcdoc(sc: CardScriptFull): string {
+		const endScript = '</scr' + 'ipt>';
+		const iframeId = `script-${sc.id}`;
+		const safeContent = (sc.content ?? '').replace(/<\/script/gi, '<\\/scr' + 'ipt');
+		const safeIframeId = JSON.stringify(iframeId).replace(/</g, '\\u003c');
+		const safeScriptId = JSON.stringify(String(sc.id)).replace(/</g, '\\u003c');
+		const safeScriptName = JSON.stringify(sc.name || `script-${sc.id}`).replace(/</g, '\\u003c');
+		const safeButtons = JSON.stringify(sc.buttons ?? []).replace(/</g, '\\u003c');
+		return [
+			'<!doctype html><html><head><meta charset="utf-8">',
+			'<script>',
+			`window.__AT_IFRAME_ID__=${safeIframeId};`,
+			`window.__AT_SCRIPT_ID__=${safeScriptId};`,
+			`window.__AT_SCRIPT_NAME__=${safeScriptName};`,
+			`window.__AT_SCRIPT_BUTTONS__=${safeButtons};`,
+			'window.addEventListener("error",function(e){try{window.parent&&window.parent.AgenTavernCompat&&window.parent.AgenTavernCompat.reportIframeError({iframeId:window.__AT_IFRAME_ID__,message:e.message||"Script error",stack:e.error&&e.error.stack});}catch(_){}});',
+			'window.addEventListener("unhandledrejection",function(e){try{var r=e.reason;window.parent&&window.parent.AgenTavernCompat&&window.parent.AgenTavernCompat.reportIframeError({iframeId:window.__AT_IFRAME_ID__,message:(r&&r.message)||String(r||"Unhandled rejection"),stack:r&&r.stack});}catch(_){}});',
+			endScript,
+			`<script src="/compat/vendor/jquery.min.js">${endScript}`,
+			`<script src="/compat/vendor/lodash.min.js">${endScript}`,
+			`<script src="/compat/vendor/toastr.min.js">${endScript}`,
+			`<script src="/compat/vendor/yaml.min.js">${endScript}`,
+			`<script src="/compat/vendor/zod.min.js">${endScript}`,
+			`<script src="/compat/predefine.js">${endScript}`,
+			'</head><body>',
+			`<script type="module">${safeContent}${endScript}`,
+			'</body></html>'
+		].join('');
+	}
+
 	async function loadChat() {
 		if (!chatId || Number.isNaN(chatId)) return;
 		loading = true;
 		pageError = '';
+		compatReady = false;
+		activeScripts = [];
+		scriptButtons = [];
+		compatReport.reset();
+		configureCompatHooks();
 		try {
 			const detail = await api.getChat(chatId);
 			chat = detail;
 			await refreshSidePanels(detail);
+			try {
+				const scripts = await api.listCharacterScripts(detail.character_id);
+				const runnable = scripts.filter(
+					(s) => s.enabled && !s.is_mvu_bundle && s.content.trim() !== ''
+				);
+				activeScripts = runnable;
+				if (runnable.length > 0 || getLoadedCompat()) {
+					await ensureCompatLoaded(detail.id);
+					compatReady = true;
+					syncScriptButtons();
+					await emitIfCompatLoaded('chat_id_changed', String(detail.id));
+				}
+			} catch {
+				activeScripts = [];
+			}
 			await scrollToBottom();
 		} catch (err) {
 			pageError = err instanceof ApiError ? err.message : '加载聊天失败';
@@ -149,6 +254,12 @@
 		if (unsubJobs) unsubJobs();
 		if (abortCtrl) abortCtrl.abort();
 		if (flashTimer) clearTimeout(flashTimer);
+		const compat = getLoadedCompat();
+		if (compat?.unregisterIframe) {
+			for (const sc of activeScripts) {
+				compat.unregisterIframe(`script-${sc.id}`);
+			}
+		}
 	});
 
 	function speakerName(m: ChatMessage): string {
@@ -189,6 +300,8 @@
 			const updated = await api.selectMessage(targetId);
 			chat = updated;
 			await refreshSidePanels(updated);
+			await refreshCompatIfLoaded(updated.id);
+			await emitIfCompatLoaded('message_swiped', Math.max(0, updated.messages.length - 1));
 		} catch (err) {
 			alert(err instanceof ApiError ? err.message : '切换 Swipe 失败');
 		}
@@ -210,6 +323,8 @@
 			};
 			editingMsgId = null;
 			await refreshSidePanels(chat);
+			await refreshCompatIfLoaded(chat.id);
+			await emitIfCompatLoaded('message_edited', updated.floor);
 		} catch (err) {
 			alert(err instanceof ApiError ? err.message : '保存消息失败');
 		} finally {
@@ -225,6 +340,8 @@
 			const fresh = await api.getChat(chat.id);
 			chat = fresh;
 			await refreshSidePanels(fresh);
+			await refreshCompatIfLoaded(fresh.id);
+			await emitIfCompatLoaded('message_deleted', m.floor);
 		} catch (err) {
 			alert(err instanceof ApiError ? err.message : '删除消息失败');
 		}
@@ -309,6 +426,10 @@
 
 		abortCtrl = new AbortController();
 		await scrollToBottom();
+		void emitIfCompatLoaded('generation_started', mode);
+		if (optimisticUserText !== undefined) {
+			void emitIfCompatLoaded('message_sent');
+		}
 
 		let receivedAnyEvent = false;
 		try {
@@ -371,6 +492,12 @@
 						const fresh = await api.getChat(chat.id);
 						chat = fresh;
 						await refreshSidePanels(fresh);
+						await refreshCompatIfLoaded(fresh.id);
+						await emitIfCompatLoaded('generation_ended', saved?.content ?? '');
+						await emitIfCompatLoaded(
+							'message_received',
+							saved?.floor ?? Math.max(0, fresh.messages.length - 1)
+						);
 						resetStreamState();
 						await scrollToBottom();
 						break;
@@ -461,6 +588,13 @@
 </script>
 
 <div class="chat-layout">
+	{#if compatToasts.length > 0}
+		<div class="toast-stack" role="status" aria-live="polite">
+			{#each compatToasts as t (t.id)}
+				<div class={`toast-item toast-${t.level}`}>{t.message}</div>
+			{/each}
+		</div>
+	{/if}
 	<div class="chat-main">
 		<header class="chat-header">
 			<div class="header-left">
@@ -775,6 +909,32 @@
 					</article>
 				{/if}
 			</div>
+
+			{#if compatReady && activeScripts.length > 0}
+				<div class="hidden-scripts" aria-hidden="true">
+					{#each activeScripts as sc (sc.id)}
+						<iframe
+							title={sc.name || `Card script ${sc.id}`}
+							style="display:none;width:0;height:0;border:0;"
+							srcdoc={buildHiddenScriptSrcdoc(sc)}
+						></iframe>
+					{/each}
+				</div>
+			{/if}
+
+			{#if scriptButtons.length > 0}
+				<div class="script-buttons-bar">
+					{#each scriptButtons as btn (`${btn.ownerId}:${btn.name}`)}
+						<button
+							type="button"
+							class="secondary small"
+							onclick={() => void getLoadedCompat()?.triggerScriptButton?.(btn.ownerId, btn.name)}
+						>
+							{btn.name}
+						</button>
+					{/each}
+				</div>
+			{/if}
 
 			<footer class="composer">
 				<textarea
@@ -1152,6 +1312,41 @@
 	.composer-btns {
 		display: flex;
 		gap: 6px;
+	}
+	.hidden-scripts {
+		display: none;
+	}
+	.script-buttons-bar {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		padding: 8px 16px 0;
+		background: var(--surface);
+		border-top: 1px solid var(--border);
+	}
+	.toast-stack {
+		position: fixed;
+		top: 14px;
+		right: 16px;
+		z-index: 60;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		max-width: 340px;
+	}
+	.toast-item {
+		padding: 8px 12px;
+		border-radius: var(--radius-sm);
+		background: var(--surface);
+		border: 1px solid var(--border);
+		box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+		font-size: 13px;
+	}
+	.toast-error {
+		border-color: var(--danger);
+	}
+	.toast-warning {
+		border-color: var(--warn);
 	}
 	.side-panel {
 		width: 320px;

@@ -1,7 +1,15 @@
+export interface ScriptButtonView {
+	name: string;
+	visible?: boolean;
+}
+
 export interface CompatGlobal {
 	initChat?: (chatId: number, hooks?: Record<string, unknown>) => Promise<void>;
+	setHooks?: (hooks: Record<string, unknown>) => void;
 	refreshCache?: (chatId?: number) => Promise<void>;
 	emitHostEvent?: (event: string, ...args: unknown[]) => Promise<void>;
+	getAllScriptButtons?: () => Array<{ scriptId: string; buttons: ScriptButtonView[] }>;
+	triggerScriptButton?: (ownerId: string, buttonName: string) => Promise<void>;
 	unregisterIframe?: (iframeId: string) => void;
 	reportIframeError?: (info: {
 		iframeId: string;
@@ -13,6 +21,25 @@ export interface CompatGlobal {
 }
 
 let loadPromise: Promise<CompatGlobal> | null = null;
+let loadedCompat: CompatGlobal | null = null;
+let pendingHooks: Record<string, unknown> | undefined;
+
+export function setCompatHooks(hooks: Record<string, unknown>): void {
+	pendingHooks = hooks;
+	loadedCompat?.setHooks?.(hooks);
+}
+
+export function getLoadedCompat(): CompatGlobal | null {
+	return loadedCompat;
+}
+
+export async function emitIfCompatLoaded(event: string, ...args: unknown[]): Promise<void> {
+	await loadedCompat?.emitHostEvent?.(event, ...args);
+}
+
+export async function refreshCompatIfLoaded(chatId?: number): Promise<void> {
+	await loadedCompat?.refreshCache?.(chatId);
+}
 
 /**
  * Dynamically imports the compat host runtime on demand so it never enters
@@ -22,15 +49,23 @@ export async function ensureCompatLoaded(chatId?: number): Promise<CompatGlobal>
 	if (typeof window === 'undefined') {
 		return {};
 	}
-	const w = window as unknown as { AgenTavernCompat?: CompatGlobal };
 	if (!loadPromise) {
 		loadPromise = import('../../compat/index.ts').then((mod) => {
-			return mod.installCompatHost();
+			const inst = mod.installCompatHost();
+			loadedCompat = inst;
+			if (pendingHooks) {
+				inst.setHooks?.(pendingHooks);
+			}
+			return inst;
 		});
 	}
 	const compat = await loadPromise;
+	loadedCompat = compat;
+	if (pendingHooks) {
+		compat.setHooks?.(pendingHooks);
+	}
 	if (chatId && compat.initChat) {
-		await compat.initChat(chatId);
+		await compat.initChat(chatId, pendingHooks);
 	}
 	return compat;
 }

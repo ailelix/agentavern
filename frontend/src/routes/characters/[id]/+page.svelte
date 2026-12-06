@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { api, ApiError } from '#lib/api.ts';
 	import type {
+		CardScriptSummary,
 		CharacterDetail,
 		ChatListItem,
 		LoreEntry,
@@ -173,6 +174,19 @@
 			regexScripts = regexScripts.map((x) => (x.id === r.id ? updated : x));
 		} catch (err) {
 			alert(err instanceof ApiError ? err.message : '更新正则失败');
+		}
+	}
+
+	async function toggleCardScript(sc: CardScriptSummary) {
+		if (!char) return;
+		try {
+			const updated = await api.patchCardScript(sc.id, !sc.enabled);
+			char = {
+				...char,
+				card_scripts: char.card_scripts.map((x) => (x.id === sc.id ? updated : x))
+			};
+		} catch (err) {
+			alert(err instanceof ApiError ? err.message : '更新脚本开关失败');
 		}
 	}
 </script>
@@ -496,6 +510,9 @@
 		{#if char.card_scripts.length > 0}
 			<section class="card">
 				<h2>前端卡脚本 ({char.card_scripts.length})</h2>
+				<div class="security-note muted">
+					提示：卡片脚本与同源界面块在浏览器中运行。仅在信任角色卡来源时保持脚本启用；MVU 包脚本由后端状态引擎接管。
+				</div>
 				<div class="regex-list">
 					{#each char.card_scripts as sc (sc.id)}
 						<div class="regex-row">
@@ -503,7 +520,14 @@
 							<div class="row-actions">
 								{#if sc.is_mvu_bundle}<span class="badge accent">MVU 包</span>{/if}
 								{#if sc.is_mvu_zod}<span class="badge warn">Zod</span>{/if}
-								<span class="badge">{sc.enabled ? '启用' : '禁用'}</span>
+								<label class="toggle">
+									<input
+										type="checkbox"
+										checked={sc.enabled}
+										onchange={() => toggleCardScript(sc)}
+									/>
+									<span>在聊天中运行</span>
+								</label>
 							</div>
 						</div>
 					{/each}
@@ -712,5 +736,12 @@
 		align-items: center;
 		gap: 6px;
 		cursor: pointer;
+	}
+	.security-note {
+		font-size: 13px;
+		padding: 8px 10px;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		margin-bottom: 10px;
 	}
 </style>

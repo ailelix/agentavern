@@ -93,6 +93,10 @@ class CompatHostRuntime implements CompatGlobal {
 		return out;
 	}
 
+	async triggerScriptButton(ownerId: string, buttonName: string): Promise<void> {
+		await this.bus.emit(`at_script_btn::${ownerId}::${buttonName}`);
+	}
+
 	async emitHostEvent(event: string, ...args: unknown[]): Promise<void> {
 		await this.bus.emit(event, ...args);
 	}
@@ -609,7 +613,9 @@ class CompatHostRuntime implements CompatGlobal {
 		const scriptKey = req.scriptName || req.scriptId || ownerId;
 
 		if (req.scriptId && req.initialButtons) {
-			this.scriptButtonsMap.set(ownerId, deepClone(req.initialButtons));
+			const cloned = deepClone(req.initialButtons);
+			this.scriptButtonsMap.set(ownerId, cloned);
+			this.hooks.onScriptButtonsChange?.(ownerId, cloned);
 		}
 
 		const getCurrentMessageId = (): number => {

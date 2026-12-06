@@ -21,7 +21,8 @@ import type {
 	PresetItem,
 	RawStatePayload,
 	RegexScript,
-	CardScriptFull
+	CardScriptFull,
+	CardScriptSummary
 } from './types';
 
 export class ApiError extends Error {
@@ -355,5 +356,11 @@ export const api = {
 		}),
 
 	listCharacterScripts: (charId: number) =>
-		apiFetch<CardScriptFull[]>(`/api/characters/${charId}/scripts`)
+		apiFetch<CardScriptFull[]>(`/api/characters/${charId}/scripts`),
+
+	patchCardScript: (id: number, enabled: boolean) =>
+		apiFetch<CardScriptSummary>(`/api/card-scripts/${id}`, {
+			method: 'PATCH',
+			body: JSON.stringify({ enabled })
+		})
 };
