@@ -199,11 +199,11 @@
 {:else if polishData}
 	<div class="rd-polish">
 		<div class="rd-polish-col">
-			<div class="rd-col-title muted">original</div>
+			<div class="rd-col-title muted">原文</div>
 			<pre class="rd-pre rd-polish-pre">{polishData.original}</pre>
 		</div>
 		<div class="rd-polish-col">
-			<div class="rd-col-title muted">edits（{polishData.edits.length}）</div>
+			<div class="rd-col-title muted">修改（{polishData.edits.length}）</div>
 			{#if polishData.edits.length === 0}
 				<div class="muted">无修改</div>
 			{:else}
