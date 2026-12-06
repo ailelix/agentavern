@@ -15,6 +15,10 @@ const (
 	SettingAgentMaxSteps         = "agent_max_steps"
 	SettingReviewEnabled         = "review_enabled"
 	SettingStateExtractorEnabled = "state_extractor_enabled"
+	SettingRawWindowTokens       = "raw_window_tokens"
+	SettingCompactionChunkTokens = "compaction_chunk_tokens"
+	SettingMemoryUpdateMode      = "memory_update_mode"
+	SettingMaxContextTokens      = "max_context_tokens"
 )
 
 // CreateAgentRun creates a new AgentRun record.
