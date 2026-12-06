@@ -240,6 +240,7 @@ type MemoryVersion struct {
 	UpdatedAt       time.Time
 	ChatID          uint64   `gorm:"index"`
 	AnchorMessageID uint64   `gorm:"index"`
+	Pending         bool
 	Abstract        LongText `gorm:"type:text"`
 	Profiles        LongText `gorm:"type:text"`
 	Relationships   LongText `gorm:"type:text"`

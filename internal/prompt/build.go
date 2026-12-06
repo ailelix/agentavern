@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
@@ -296,27 +297,7 @@ func buildTail(in Input, dynamicFromPrefix []dynamicSegment, macros Macros) stri
 }
 
 func formatMemory(m *model.MemoryVersion) string {
-	if m == nil {
-		return ""
-	}
-	type section struct {
-		title string
-		body  string
-	}
-	sections := []section{
-		{"Abstract", string(m.Abstract)},
-		{"Profiles", string(m.Profiles)},
-		{"Relationships", string(m.Relationships)},
-		{"Timeline", string(m.Timeline)},
-		{"Items", string(m.Items)},
-	}
-	var out []string
-	for _, s := range sections {
-		if strings.TrimSpace(s.body) != "" {
-			out = append(out, "["+s.title+"]\n"+strings.TrimSpace(s.body))
-		}
-	}
-	return strings.Join(out, "\n\n")
+	return memory.Format(m)
 }
 
 func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Macros) ([]llm.Message, error) {
