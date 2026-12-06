@@ -38,7 +38,11 @@ async function bundleIIFE(entryCode, globalName, outFile) {
 	fs.writeFileSync(tmpEntry, entryCode, 'utf8');
 	try {
 		const build = await rolldown({
-			input: tmpEntry
+			input: tmpEntry,
+			// Vendor bundles are plain JS from node_modules; don't pick up the app's
+			// tsconfig (it extends "$app/tsconfig", which only resolves after
+			// `svelte-kit sync`, so a fresh `npm install` would break the build).
+			tsconfig: false
 		});
 		await build.write({
 			file: path.join(outDir, outFile),
