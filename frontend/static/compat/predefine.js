@@ -40,6 +40,69 @@
 			}
 		}
 
+		// Intentionally not handled: vmin/vmax units and window.innerHeight reads in card scripts.
+		var VH_UNIT_RE = /(var\(--at-vh\s*,\s*1vh\))|(^|[\s(,:+\-*/])(-?(?:\d+(?:\.\d+)?|\.\d+))(?:[sdl]?vh)\b/gi;
+		var processedSheets = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+		function rewriteVh(value) {
+			if (!value || !/[sdl]?vh/i.test(value)) return value;
+			return value.replace(VH_UNIT_RE, function (m, existing, prefix, num) {
+				if (existing) return existing;
+				return prefix + 'calc(' + num + ' * var(--at-vh, 1vh))';
+			});
+		}
+
+		function rewriteStyleDecl(style) {
+			if (!style || !style.length) return;
+			var props = [];
+			for (var i = 0; i < style.length; i++) {
+				props.push(style[i]);
+			}
+			for (var j = 0; j < props.length; j++) {
+				var prop = props[j];
+				var val = style.getPropertyValue(prop);
+				var next = rewriteVh(val);
+				if (next !== val) {
+					style.setProperty(prop, next, style.getPropertyPriority(prop));
+				}
+			}
+		}
+
+		function rewriteRules(rules) {
+			if (!rules) return;
+			for (var i = 0; i < rules.length; i++) {
+				var rule = rules[i];
+				if (rule.style) rewriteStyleDecl(rule.style);
+				if (rule.cssRules) rewriteRules(rule.cssRules);
+			}
+		}
+
+		function rewriteStyleSheets() {
+			var sheets = document.styleSheets;
+			if (!sheets) return;
+			for (var i = 0; i < sheets.length; i++) {
+				var sheet = sheets[i];
+				if (processedSheets && processedSheets.has(sheet)) continue;
+				try {
+					var rules = sheet.cssRules;
+					if (rules) rewriteRules(rules);
+					if (processedSheets) processedSheets.add(sheet);
+				} catch (_) {
+					// Cross-origin or unreadable stylesheets cannot be inspected; skip them.
+					if (processedSheets) processedSheets.add(sheet);
+				}
+			}
+		}
+
+		function updateVhVar(vis) {
+			var height = vis.height > 0 ? vis.height : Math.max(0, vis.clipHeight);
+			var atVh = height / 100 + 'px';
+			var rootStyle = document.documentElement.style;
+			if (rootStyle.getPropertyValue('--at-vh') !== atVh) {
+				rootStyle.setProperty('--at-vh', atVh);
+			}
+		}
+
 		// The part of the parent window the iframe can show: the window clipped by
 		// every scrolling/clipping ancestor (e.g. the chat list between header and composer).
 		function clipRect() {
@@ -95,25 +158,30 @@
 		}
 
 		function scan() {
+			rewriteStyleSheets();
 			var all = document.body ? document.body.getElementsByTagName('*') : [];
 			for (var i = 0; i < all.length; i++) {
-				if (window.getComputedStyle(all[i]).position === 'fixed') remember(all[i]);
+				var el = all[i];
+				if (el.style && el.style.length) rewriteStyleDecl(el.style);
+				if (window.getComputedStyle(el).position === 'fixed') remember(el);
 			}
 		}
 
 		function place() {
 			scheduled = false;
+			var vis = visibleWindow();
+			updateVhVar(vis);
 			if (needScan) {
 				needScan = false;
 				scan();
 			}
-			var vis = visibleWindow();
 			for (var k = 0; k < tracked.length; k++) {
 				var tk = tracked[k];
 				var nowShown = tk.el.isConnected && isShown(tk.el);
 				if (tk.full && nowShown && !tk.shown) {
 					revealFor(vis, frame.getBoundingClientRect());
 					vis = visibleWindow();
+					updateVhVar(vis);
 				}
 				tk.shown = nowShown;
 			}
