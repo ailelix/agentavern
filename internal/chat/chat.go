@@ -1,26 +1,23 @@
-// Package chat implements the Phase 3a single-turn streaming chat service.
+// Package chat implements the streaming chat service backed by Agent turns and polish/fix flows.
 package chat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"gorm.io/gorm"
 
+	"github.com/ailelix/AgenTavern/internal/agent"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
-
-const streamTimeout = 10 * time.Minute
 
 var (
 	// ErrNoConnection is returned when SettingMainConnection is missing or invalid.
@@ -29,12 +26,19 @@ var (
 	ErrBusy = errors.New("chat: generation already in progress")
 	// ErrCannotRegenerate is returned when the current leaf cannot be regenerated.
 	ErrCannotRegenerate = errors.New("chat: current leaf must be a non-root assistant message")
+	// ErrCannotPolish is returned when the target message is not an assistant message.
+	ErrCannotPolish = errors.New("chat: target message must be an assistant message")
 )
 
-// Event is emitted on the channel returned by Send and Regenerate.
+// Event is emitted on the channel returned by Send, Regenerate, and Polish.
 type Event struct {
-	Kind    string // "delta" | "reasoning" | "done" | "error"
+	Kind    string // "delta" | "reasoning" | "scratch" | "tool_call" | "tool_result" | "draft_edit" | "done" | "error"
+	Step    int
 	Text    string
+	Name    string
+	Summary string
+	Old     string
+	New     string
 	Message *model.Message // populated only when Kind == "done"
 	Usage   model.TokenUsage
 	Err     error
@@ -46,25 +50,25 @@ type StreamFunc func(ctx context.Context, conn *model.Connection, req llm.Reques
 // BuildFunc matches prompt.Build for dependency injection in tests.
 type BuildFunc func(in prompt.Input) (prompt.Built, error)
 
-// Service orchestrates chats, prompt construction, LLM streaming, and AgentRun tracking.
+// Service orchestrates chats, Agent turns, polish/fix runs, and per-chat concurrency locks.
 type Service struct {
 	store  *store.Store
 	log    *slog.Logger
 	stream StreamFunc
+	run    agent.RunFunc
 	build  BuildFunc
 	locks  sync.Map // chatID (uint64) -> *sync.Mutex
 }
 
-// New constructs a chat Service using llm.Stream and prompt.Build.
+// New constructs a chat Service using llm.Run and prompt.Build.
 func New(st *store.Store, log *slog.Logger) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
 	return &Service{
-		store:  st,
-		log:    log,
-		stream: llm.Stream,
-		build:  prompt.Build,
+		store: st,
+		log:   log,
+		build: prompt.Build,
 	}
 }
 
@@ -125,7 +129,7 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 	return chat, nil
 }
 
-// Send applies storage-side user regexes, appends the user message, and streams an assistant reply.
+// Send applies storage-side user regexes, appends the user message, and runs an Agent turn.
 func (s *Service) Send(ctx context.Context, chatID uint64, text string) (<-chan Event, error) {
 	mu := s.chatLock(chatID)
 	if !mu.TryLock() {
@@ -159,7 +163,7 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string) (<-chan 
 		return nil, fmt.Errorf("append user message: %w", err)
 	}
 
-	ch, err := s.startGeneration(ctx, mu, turnCtx, userMsg.ID)
+	ch, err := s.startTurn(ctx, mu, turnCtx, userMsg.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +200,7 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64) (<-chan Event, 
 		return nil, ErrCannotRegenerate
 	}
 
-	ch, err := s.startGeneration(ctx, mu, turnCtx, *leaf.ParentID)
+	ch, err := s.startTurn(ctx, mu, turnCtx, *leaf.ParentID)
 	if err != nil {
 		return nil, err
 	}
@@ -204,15 +208,78 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64) (<-chan Event, 
 	return ch, nil
 }
 
+// Polish edits an existing assistant message in place using draft tools (/polish when instruction
+// is empty, /fix otherwise).
+func (s *Service) Polish(ctx context.Context, messageID uint64, instruction string) (<-chan Event, error) {
+	targetMsg, err := s.store.GetMessage(ctx, messageID)
+	if err != nil {
+		return nil, fmt.Errorf("load message: %w", err)
+	}
+	if targetMsg.Role != "assistant" {
+		return nil, ErrCannotPolish
+	}
+
+	mu := s.chatLock(targetMsg.ChatID)
+	if !mu.TryLock() {
+		return nil, ErrBusy
+	}
+
+	unlockOnErr := true
+	defer func() {
+		if unlockOnErr {
+			mu.Unlock()
+		}
+	}()
+
+	turnCtx, err := s.loadTurnContext(ctx, targetMsg.ChatID)
+	if err != nil {
+		return nil, err
+	}
+	branch, err := s.store.Branch(ctx, targetMsg.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load branch: %w", err)
+	}
+
+	out := make(chan Event, 64)
+	go func() {
+		defer mu.Unlock()
+		defer close(out)
+		agent.RunPolish(ctx, agent.PolishInput{
+			Store:       s.store,
+			Log:         s.log,
+			RunFn:       s.resolveRunFunc(),
+			BuildFn:     s.resolveBuildFunc(),
+			Chat:        turnCtx.chat,
+			Character:   turnCtx.char,
+			Persona:     turnCtx.persona,
+			Preset:      turnCtx.preset,
+			Lore:        turnCtx.lore,
+			Regex:       turnCtx.regexes,
+			Branch:      branch,
+			Connection:  turnCtx.conn,
+			TargetMsg:   targetMsg,
+			Instruction: instruction,
+			Macros:      turnCtx.macros,
+		}, func(ev agent.Event) {
+			forwardAgentEvent(ctx, out, ev)
+		})
+	}()
+
+	unlockOnErr = false
+	return out, nil
+}
+
 type turnContext struct {
-	chat    *model.Chat
-	char    *model.Character
-	persona *model.Persona
-	preset  []model.PresetEntry
-	lore    []model.LoreEntry
-	regexes []model.RegexScript
-	conn    *model.Connection
-	macros  prompt.Macros
+	chat          *model.Chat
+	char          *model.Character
+	persona       *model.Persona
+	preset        []model.PresetEntry
+	lore          []model.LoreEntry
+	regexes       []model.RegexScript
+	conn          *model.Connection
+	macros        prompt.Macros
+	maxSteps      int
+	reviewEnabled bool
 }
 
 func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnContext, error) {
@@ -280,15 +347,30 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 	allRegex = append(allRegex, presetRx...)
 	allRegex = append(allRegex, charRx...)
 
+	maxSteps := 6
+	if msStr, err := s.store.GetSetting(ctx, store.SettingAgentMaxSteps); err == nil && msStr != "" {
+		if v, convErr := strconv.Atoi(msStr); convErr == nil && v > 0 {
+			maxSteps = v
+		}
+	}
+
+	reviewEnabled := false
+	if revStr, err := s.store.GetSetting(ctx, store.SettingReviewEnabled); err == nil {
+		lower := strings.ToLower(strings.TrimSpace(revStr))
+		reviewEnabled = lower == "true" || lower == "1"
+	}
+
 	return &turnContext{
-		chat:    chat,
-		char:    char,
-		persona: persona,
-		preset:  presetEntries,
-		lore:    lore,
-		regexes: allRegex,
-		conn:    conn,
-		macros:  prompt.Macros{Char: char.Name, User: userName},
+		chat:          chat,
+		char:          char,
+		persona:       persona,
+		preset:        presetEntries,
+		lore:          lore,
+		regexes:       allRegex,
+		conn:          conn,
+		macros:        prompt.Macros{Char: char.Name, User: userName},
+		maxSteps:      maxSteps,
+		reviewEnabled: reviewEnabled,
 	}, nil
 }
 
@@ -311,150 +393,81 @@ func (s *Service) loadMainConnection(ctx context.Context) (*model.Connection, er
 	return conn, nil
 }
 
-func (s *Service) startGeneration(ctx context.Context, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (<-chan Event, error) {
+func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (<-chan Event, error) {
 	branch, err := s.store.Branch(ctx, parentMsgID)
 	if err != nil {
 		return nil, fmt.Errorf("load branch: %w", err)
 	}
 
-	built, err := s.build(prompt.Input{
-		Character: tc.char,
-		Persona:   tc.persona,
-		Preset:    tc.preset,
-		Lore:      tc.lore,
-		Regex:     tc.regexes,
-		Branch:    branch,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("build prompt: %w", err)
-	}
-
-	run := &model.AgentRun{
-		ChatID:    tc.chat.ID,
-		MessageID: &parentMsgID,
-		Kind:      "turn",
-		Status:    "running",
-	}
-	if err := s.store.CreateAgentRun(ctx, run); err != nil {
-		return nil, fmt.Errorf("create agent run: %w", err)
-	}
-
-	out := make(chan Event, 32)
-	go s.runStream(ctx, mu, tc, parentMsgID, run.ID, built.Request, out)
+	out := make(chan Event, 64)
+	go func() {
+		defer mu.Unlock()
+		defer close(out)
+		agent.RunTurn(ctx, agent.TurnInput{
+			Store:         s.store,
+			Log:           s.log,
+			RunFn:         s.resolveRunFunc(),
+			BuildFn:       s.resolveBuildFunc(),
+			Chat:          tc.chat,
+			Character:     tc.char,
+			Persona:       tc.persona,
+			Preset:        tc.preset,
+			Lore:          tc.lore,
+			Regex:         tc.regexes,
+			Branch:        branch,
+			Connection:    tc.conn,
+			ParentMsgID:   parentMsgID,
+			MaxSteps:      tc.maxSteps,
+			ReviewEnabled: tc.reviewEnabled,
+			Macros:        tc.macros,
+		}, func(ev agent.Event) {
+			forwardAgentEvent(ctx, out, ev)
+		})
+	}()
 	return out, nil
 }
 
-func (s *Service) runStream(
-	ctx context.Context,
-	mu *sync.Mutex,
-	tc *turnContext,
-	parentMsgID uint64,
-	runID uint64,
-	req llm.Request,
-	out chan<- Event,
-) {
-	defer mu.Unlock()
-	defer close(out)
+func (s *Service) resolveRunFunc() agent.RunFunc {
+	if s.run != nil {
+		return s.run
+	}
+	if s.stream != nil {
+		return func(ctx context.Context, conn *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+			return s.stream(ctx, conn, req)
+		}
+	}
+	return llm.Run
+}
 
-	streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
-	defer cancel()
+func (s *Service) resolveBuildFunc() agent.BuildFunc {
+	if s.build != nil {
+		return agent.BuildFunc(s.build)
+	}
+	return prompt.Build
+}
 
-	llmCh, err := s.stream(streamCtx, tc.conn, req)
-	if err != nil {
-		s.finishFailedRun(ctx, runID, tc.conn.APIKey, "", err, out)
+func forwardAgentEvent(ctx context.Context, out chan<- Event, ev agent.Event) {
+	ce := Event{
+		Kind:    ev.Kind,
+		Step:    ev.Step,
+		Text:    ev.Text,
+		Name:    ev.Name,
+		Summary: ev.Summary,
+		Old:     ev.Old,
+		New:     ev.New,
+		Message: ev.Message,
+		Usage:   ev.Usage,
+		Err:     ev.Err,
+	}
+	if ev.Kind == "error" || ev.Kind == "done" {
+		select {
+		case out <- ce:
+		default:
+		}
 		return
 	}
-
-	var textBuf strings.Builder
-	var reasoningBuf strings.Builder
-	var terminal bool
-
-	for ev := range llmCh {
-		switch ev.Kind {
-		case llm.EventText:
-			textBuf.WriteString(ev.Text)
-			sendNonBlocking(ctx, out, Event{Kind: "delta", Text: ev.Text})
-		case llm.EventReasoning:
-			reasoningBuf.WriteString(ev.Text)
-			sendNonBlocking(ctx, out, Event{Kind: "reasoning", Text: ev.Text})
-		case llm.EventError:
-			terminal = true
-			s.finishFailedRun(ctx, runID, tc.conn.APIKey, reasoningBuf.String(), ev.Err, out)
-			return
-		case llm.EventDone:
-			terminal = true
-			if ctx.Err() != nil {
-				s.finishFailedRun(ctx, runID, tc.conn.APIKey, reasoningBuf.String(), ctx.Err(), out)
-				return
-			}
-
-			// Apply storage-side AI regex (placement 2, promptSide=false) before saving.
-			aiRules := prompt.Select(tc.regexes, 2, false)
-			storedContent := prompt.ApplyScripts(aiRules, textBuf.String(), 0, tc.macros)
-
-			assistantMsg := &model.Message{
-				ChatID:   tc.chat.ID,
-				ParentID: &parentMsgID,
-				Role:     "assistant",
-				Content:  model.LongText(storedContent),
-				Status:   "committed",
-			}
-			if err := s.store.AppendMessage(ctx, assistantMsg); err != nil {
-				s.finishFailedRun(ctx, runID, tc.conn.APIKey, reasoningBuf.String(), err, out)
-				return
-			}
-
-			stepsJSON := marshalReasoningSteps(reasoningBuf.String())
-			if err := s.store.FinishAgentRun(ctx, runID, "done", "", stepsJSON, ev.Usage); err != nil {
-				s.log.Warn("finish agent run failed", "run_id", runID, "err", err)
-			}
-
-			sendNonBlocking(ctx, out, Event{
-				Kind:    "done",
-				Message: assistantMsg,
-				Usage:   ev.Usage,
-			})
-			return
-		}
-	}
-
-	if !terminal {
-		err := ctx.Err()
-		if err == nil {
-			err = streamCtx.Err()
-		}
-		if err == nil {
-			err = errors.New("stream closed unexpectedly")
-		}
-		s.finishFailedRun(ctx, runID, tc.conn.APIKey, reasoningBuf.String(), err, out)
-	}
-}
-
-func (s *Service) finishFailedRun(ctx context.Context, runID uint64, apiKey string, reasoning string, err error, out chan<- Event) {
-	status := "error"
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-		status = "cancelled"
-	}
-	errMsg := shortError(err, apiKey)
-	stepsJSON := marshalReasoningSteps(reasoning)
-
-	// Use a detached short context so a cancelled caller ctx does not prevent persisting run state.
-	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if dbErr := s.store.FinishAgentRun(dbCtx, runID, status, errMsg, stepsJSON, model.TokenUsage{}); dbErr != nil {
-		s.log.Warn("finish failed agent run error", "run_id", runID, "err", dbErr)
-	}
-
-	safeErr := sanitizeError(err, apiKey)
 	select {
-	case out <- Event{Kind: "error", Err: safeErr}:
-	default:
-	}
-}
-
-func sendNonBlocking(ctx context.Context, out chan<- Event, ev Event) {
-	select {
-	case out <- ev:
+	case out <- ce:
 	case <-ctx.Done():
 	}
 }
@@ -462,33 +475,4 @@ func sendNonBlocking(ctx context.Context, out chan<- Event, ev Event) {
 func (s *Service) chatLock(chatID uint64) *sync.Mutex {
 	val, _ := s.locks.LoadOrStore(chatID, &sync.Mutex{})
 	return val.(*sync.Mutex)
-}
-
-func marshalReasoningSteps(reasoning string) model.LongText {
-	b, _ := json.Marshal(struct {
-		Reasoning string `json:"reasoning,omitempty"`
-	}{Reasoning: reasoning})
-	return model.LongText(b)
-}
-
-func sanitizeError(err error, apiKey string) error {
-	if err == nil || apiKey == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, apiKey) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
-}
-
-func shortError(err error, apiKey string) string {
-	if err == nil {
-		return ""
-	}
-	msg := sanitizeError(err, apiKey).Error()
-	if len(msg) > 200 {
-		msg = msg[:200]
-	}
-	return fmt.Sprintf("%T: %s", err, msg)
 }

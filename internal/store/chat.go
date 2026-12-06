@@ -94,3 +94,11 @@ func (s *Store) SetCurrentLeaf(ctx context.Context, chatID uint64, leafID *uint6
 		Where("id = ?", chatID).
 		Update("current_leaf_id", leafID).Error
 }
+
+// UpdateMessageContent updates a message's Content in place without creating a swipe.
+func (s *Store) UpdateMessageContent(ctx context.Context, messageID uint64, content model.LongText) error {
+	return s.db.WithContext(ctx).
+		Model(&model.Message{}).
+		Where("id = ?", messageID).
+		Update("content", content).Error
+}

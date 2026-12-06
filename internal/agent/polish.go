@@ -1,0 +1,187 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+const (
+	polishMaxSteps    = 8
+	defaultPolishInst = "请润色上面这条回复的文笔、节奏和细节描写，保持原本人设、事实与剧情走向不变。请用 read_draft / edit_draft 修改后调用 commit_draft 提交。"
+)
+
+// PolishInput supplies the context needed to run /polish or /fix on an existing assistant message.
+type PolishInput struct {
+	Store       *store.Store
+	Log         *slog.Logger
+	RunFn       RunFunc
+	BuildFn     BuildFunc
+	Chat        *model.Chat
+	Character   *model.Character
+	Persona     *model.Persona
+	Preset      []model.PresetEntry
+	Lore        []model.LoreEntry
+	Regex       []model.RegexScript
+	Branch      []model.Message // root -> target assistant message (inclusive)
+	Memory      *model.MemoryVersion
+	Connection  *model.Connection
+	TargetMsg   *model.Message
+	Instruction string // empty => /polish; non-empty => /fix
+	Macros      prompt.Macros
+}
+
+type polishEdit struct {
+	Old string `json:"old"`
+	New string `json:"new"`
+}
+
+type polishRunSteps struct {
+	Original  string       `json:"original"`
+	Edits     []polishEdit `json:"edits"`
+	Reasoning string       `json:"reasoning,omitempty"`
+}
+
+// RunPolish runs a draft-tool-only Agent on an existing assistant message and updates Message.Content in place.
+func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
+	log := in.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	runFn := in.RunFn
+	if runFn == nil {
+		runFn = llm.Run
+	}
+	buildFn := in.BuildFn
+	if buildFn == nil {
+		buildFn = prompt.Build
+	}
+
+	kind := "polish"
+	inst := strings.TrimSpace(in.Instruction)
+	if inst == "" {
+		inst = defaultPolishInst
+	} else {
+		kind = "fix"
+	}
+
+	original := string(in.TargetMsg.Content)
+	draft := original
+
+	userPrompt := fmt.Sprintf("%s\n\n当前正文：\n%s", inst, original)
+	buildBranch := append(slices.Clone(in.Branch), model.Message{
+		Role:    "user",
+		Content: model.LongText(userPrompt),
+	})
+
+	built, err := buildFn(prompt.Input{
+		Character: in.Character,
+		Persona:   in.Persona,
+		Preset:    in.Preset,
+		Lore:      in.Lore,
+		Regex:     in.Regex,
+		Branch:    buildBranch,
+		Memory:    in.Memory,
+	})
+	if err != nil {
+		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
+		return
+	}
+
+	run := &model.AgentRun{
+		ChatID:    in.Chat.ID,
+		MessageID: &in.TargetMsg.ID,
+		Kind:      kind,
+		Status:    "running",
+	}
+	if err := in.Store.CreateAgentRun(ctx, run); err != nil {
+		emit(Event{Kind: "error", Err: fmt.Errorf("create agent run: %w", err)})
+		return
+	}
+
+	var edits []polishEdit
+	tb := &Toolbox{
+		Draft: &draft,
+		OnEdit: func(oldText, newText string) {
+			edits = append(edits, polishEdit{Old: oldText, New: newText})
+			emit(Event{Kind: "draft_edit", Old: oldText, New: newText})
+		},
+	}
+
+	streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
+	defer cancel()
+
+	evCh, err := runFn(streamCtx, in.Connection, built.Request, tb.DraftTools(), polishMaxSteps, "auto")
+	if err != nil {
+		finishFailedPolish(ctx, in.Store, log, run.ID, in.Connection.APIKey, original, edits, "", err, emit)
+		return
+	}
+
+	res, err := consumeLoopEvents(evCh, emit, consumeOpts{
+		forwardText: false,
+		forwardTool: true,
+	})
+	if err != nil {
+		finishFailedPolish(ctx, in.Store, log, run.ID, in.Connection.APIKey, original, edits, res.reasoning, err, emit)
+		return
+	}
+	if ctx.Err() != nil {
+		finishFailedPolish(ctx, in.Store, log, run.ID, in.Connection.APIKey, original, edits, res.reasoning, ctx.Err(), emit)
+		return
+	}
+
+	aiRules := prompt.Select(in.Regex, 2, false)
+	storedContent := prompt.ApplyScripts(aiRules, draft, 0, in.Macros)
+
+	if err := in.Store.UpdateMessageContent(ctx, in.TargetMsg.ID, model.LongText(storedContent)); err != nil {
+		finishFailedPolish(ctx, in.Store, log, run.ID, in.Connection.APIKey, original, edits, res.reasoning, err, emit)
+		return
+	}
+
+	stepsBytes, _ := json.Marshal(polishRunSteps{
+		Original:  original,
+		Edits:     edits,
+		Reasoning: res.reasoning,
+	})
+	if err := in.Store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsBytes), res.usage); err != nil {
+		log.Warn("finish polish agent run failed", "run_id", run.ID, "err", err)
+	}
+
+	updated := *in.TargetMsg
+	updated.Content = model.LongText(storedContent)
+	emit(Event{
+		Kind:    "done",
+		Message: &updated,
+		Usage:   res.usage,
+	})
+}
+
+func finishFailedPolish(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, apiKey, original string, edits []polishEdit, reasoning string, err error, emit func(Event)) {
+	status := "error"
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		status = "cancelled"
+	}
+	stepsBytes, _ := json.Marshal(polishRunSteps{
+		Original:  original,
+		Edits:     edits,
+		Reasoning: reasoning,
+	})
+	errMsg := shortError(err, apiKey)
+
+	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if dbErr := st.FinishAgentRun(dbCtx, runID, status, errMsg, model.LongText(stepsBytes), model.TokenUsage{}); dbErr != nil {
+		log.Warn("finish failed polish run error", "run_id", runID, "err", dbErr)
+	}
+	emit(Event{Kind: "error", Err: sanitizeError(err, apiKey)})
+}
