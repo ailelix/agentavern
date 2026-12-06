@@ -1,0 +1,60 @@
+package agent
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+)
+
+func TestScanKeywordsHitDedupLimitCase(t *testing.T) {
+	// Simulate an earlier turn that already loaded lore ID 1 via lore_read.
+	prevEvents, _ := json.Marshal(llm.ToolEvents{
+		Steps: []llm.ToolStep{{
+			Calls: []llm.ToolCall{{
+				ID:    "call_prev",
+				Name:  "lore_read",
+				Input: json.RawMessage(`{"id":1}`),
+			}},
+			Results: []llm.ToolResult{{
+				CallID: "call_prev",
+				Name:   "lore_read",
+				Output: "old",
+			}},
+		}},
+	})
+
+	branch := []model.Message{
+		{ID: 10, Role: "assistant", Content: "The old tower had Dragon carvings.", ToolEvents: model.LongText(prevEvents)},
+		{ID: 11, Role: "user", Content: "Let's check the tavern and the obsidian gate, plus k1 k2 k3 k4 k5 k6."},
+	}
+
+	lore := []model.LoreEntry{
+		{ID: 1, Title: "Dragon", Keys: []string{"dragon"}, Zone: "search", Enabled: true, Order: 1, Content: "already loaded"},
+		{ID: 2, Title: "ConstantSkipped", Keys: []string{"tavern"}, Zone: "search", Constant: true, Enabled: true, Order: 1},
+		{ID: 3, Title: "DisabledSkipped", Keys: []string{"tavern"}, Zone: "search", Enabled: false, Order: 1},
+		{ID: 4, Title: "Tavern", Keys: []string{"TAVERN"}, Zone: "search", Enabled: true, Order: 20, Content: "tavern info"},
+		{ID: 5, Title: "Gate", Keys: []string{"Obsidian"}, Zone: "search", Enabled: true, Order: 10, Content: "gate info"},
+		{ID: 6, Title: "K1", Keys: []string{"k1"}, Zone: "search", Enabled: true, Order: 30, Content: "c1"},
+		{ID: 7, Title: "K2", Keys: []string{"k2"}, Zone: "search", Enabled: true, Order: 40, Content: "c2"},
+		{ID: 8, Title: "K3", Keys: []string{"k3"}, Zone: "search", Enabled: true, Order: 50, Content: "c3"},
+		{ID: 9, Title: "K4", Keys: []string{"k4"}, Zone: "search", Enabled: true, Order: 60, Content: "c4"},
+	}
+
+	step := ScanKeywords(branch, lore)
+	if step == nil {
+		t.Fatalf("expected non-nil keyword ToolStep")
+	}
+	if len(step.Calls) != 5 || len(step.Results) != 5 {
+		t.Fatalf("expected max 5 keyword hits, got calls=%d results=%d", len(step.Calls), len(step.Results))
+	}
+
+	// Lowest Order first: ID 5 (order 10), ID 4 (order 20), ID 6 (30), ID 7 (40), ID 8 (50). ID 1 deduped, ID 9 capped.
+	wantIDs := []string{"kw_11_5", "kw_11_4", "kw_11_6", "kw_11_7", "kw_11_8"}
+	for i, want := range wantIDs {
+		if step.Calls[i].ID != want || step.Results[i].CallID != want || step.Calls[i].Name != "lore_read" {
+			t.Errorf("hit[%d] = call:%s res:%s, want %s", i, step.Calls[i].ID, step.Results[i].CallID, want)
+		}
+	}
+}

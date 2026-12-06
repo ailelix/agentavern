@@ -47,6 +47,17 @@ type ToolResult struct {
 	IsError bool   `json:"is_error,omitempty"`
 }
 
+// ToolStep records one batch of tool calls and their results for persistence and replay.
+type ToolStep struct {
+	Calls   []ToolCall   `json:"calls"`
+	Results []ToolResult `json:"results"`
+}
+
+// ToolEvents is the JSON-persisted structure stored on assistant Message.ToolEvents.
+type ToolEvents struct {
+	Steps []ToolStep `json:"steps"`
+}
+
 // Event represents one chunk, tool event, step boundary, or terminal status from a streaming LLM call.
 type Event struct {
 	Kind         EventKind
