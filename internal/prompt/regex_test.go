@@ -1,0 +1,200 @@
+package prompt
+
+import (
+	"testing"
+
+	"github.com/ailelix/AgenTavern/internal/model"
+)
+
+func intPtr(v int) *int { return &v }
+
+func TestRegexApplyTable(t *testing.T) {
+	macros := Macros{Char: "Alice", User: "Bob"}
+
+	cases := []struct {
+		name   string
+		script model.RegexScript
+		input  string
+		want   string
+	}{
+		{
+			name: "with_g_flag",
+			script: model.RegexScript{
+				Name:          "global",
+				FindRegex:     `/foo/g`,
+				ReplaceString: "bar",
+			},
+			input: "foo one foo two",
+			want:  "bar one bar two",
+		},
+		{
+			name: "without_g_flag",
+			script: model.RegexScript{
+				Name:          "single",
+				FindRegex:     `/foo/`,
+				ReplaceString: "bar",
+			},
+			input: "foo one foo two",
+			want:  "bar one foo two",
+		},
+		{
+			name: "capture_and_match_and_macros",
+			script: model.RegexScript{
+				Name:          "capture",
+				FindRegex:     `/<say>(.*?)<\/say>/g`,
+				ReplaceString: `{{char}}->[{{match}}|$1|$$|{{user}}]`,
+			},
+			input: "<say>hello</say>",
+			want:  "Alice->[<say>hello</say>|hello|$|Bob]",
+		},
+		{
+			name: "named_group_and_ampersand",
+			script: model.RegexScript{
+				Name:          "named",
+				FindRegex:     `/(?<word>[a-z]+)/`,
+				ReplaceString: `$<word>:$&`,
+			},
+			input: "test",
+			want:  "test:test",
+		},
+		{
+			name: "lookbehind",
+			script: model.RegexScript{
+				Name:          "lookbehind",
+				FindRegex:     `/(?<=Status:\s*)\w+/g`,
+				ReplaceString: "OK",
+			},
+			input: "Status: PENDING; Other: PENDING",
+			want:  "Status: OK; Other: PENDING",
+		},
+		{
+			name: "s_flag_singleline",
+			script: model.RegexScript{
+				Name:          "dotall",
+				FindRegex:     `/<think>.*?<\/think>/gs`,
+				ReplaceString: "",
+			},
+			input: "before<think>line1\nline2</think>after",
+			want:  "beforeafter",
+		},
+		{
+			name: "trim_strings",
+			script: model.RegexScript{
+				Name:          "trim",
+				FindRegex:     `/\[(.*?)\]/g`,
+				ReplaceString: `($1|{{match}})`,
+				TrimStrings:   []string{"NOISE_", "_END"},
+			},
+			input: "[NOISE_hello_END]",
+			want:  "(hello|[hello])",
+		},
+		{
+			name: "substitute_regex_escaped",
+			script: model.RegexScript{
+				Name:            "sub_escaped",
+				FindRegex:       `/{{char}} says/`,
+				ReplaceString:   `She says`,
+				SubstituteRegex: 2,
+			},
+			input: "Alice says hi",
+			want:  "She says hi",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, ok := CompileRegex(tc.script)
+			if !ok {
+				t.Fatalf("CompileRegex unexpectedly failed")
+			}
+			got := r.Apply(tc.input, macros)
+			if got != tc.want {
+				t.Fatalf("Apply() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegexSelectOrderMaxDepthAndSkipInvalid(t *testing.T) {
+	all := []model.RegexScript{
+		{
+			Name:          "invalid_skipped",
+			Scope:         "global",
+			FindRegex:     `/[unclosed/`,
+			ReplaceString: "x",
+			Placement:     []int{1},
+			PromptOnly:    true,
+		},
+		{
+			Name:          "char_rule",
+			Scope:         "character",
+			Order:         1,
+			FindRegex:     `/b/g`,
+			ReplaceString: "B",
+			Placement:     []int{1},
+			PromptOnly:    true,
+		},
+		{
+			Name:          "global_rule",
+			Scope:         "global",
+			Order:         2,
+			FindRegex:     `/a/g`,
+			ReplaceString: "A",
+			Placement:     []int{1},
+			PromptOnly:    true,
+			MaxDepth:      intPtr(1),
+		},
+		{
+			Name:          "preset_rule",
+			Scope:         "preset",
+			Order:         0,
+			FindRegex:     `/A/g`,
+			ReplaceString: "X",
+			Placement:     []int{1},
+			PromptOnly:    true,
+		},
+		{
+			Name:          "disabled_ignored",
+			Scope:         "global",
+			Disabled:      true,
+			FindRegex:     `/X/g`,
+			ReplaceString: "Z",
+			Placement:     []int{1},
+			PromptOnly:    true,
+		},
+		{
+			Name:          "storage_side_ignored_on_prompt",
+			Scope:         "global",
+			FindRegex:     `/b/g`,
+			ReplaceString: "S",
+			Placement:     []int{1},
+			PromptOnly:    false,
+			DisplayOnly:   false,
+		},
+	}
+
+	promptRules := Select(all, 1, true)
+	if len(promptRules) != 3 {
+		t.Fatalf("expected 3 compiled prompt-side rules, got %d", len(promptRules))
+	}
+	if promptRules[0].Name != "global_rule" || promptRules[1].Name != "preset_rule" || promptRules[2].Name != "char_rule" {
+		t.Fatalf("unexpected rule order: %v, %v, %v", promptRules[0].Name, promptRules[1].Name, promptRules[2].Name)
+	}
+
+	// At depth 0 and 1, global_rule (maxDepth=1) runs before preset_rule, turning 'a' -> 'A' -> 'X'.
+	if got := ApplyScripts(promptRules, "ab", 0, Macros{}); got != "XB" {
+		t.Fatalf("depth 0: got %q, want XB", got)
+	}
+	if got := ApplyScripts(promptRules, "ab", 1, Macros{}); got != "XB" {
+		t.Fatalf("depth 1: got %q, want XB", got)
+	}
+	// At depth 2, global_rule is skipped, so 'a' stays 'a'.
+	if got := ApplyScripts(promptRules, "ab", 2, Macros{}); got != "aB" {
+		t.Fatalf("depth 2: got %q, want aB", got)
+	}
+
+	storageRules := Select(all, 1, false)
+	if len(storageRules) != 1 || storageRules[0].Name != "storage_side_ignored_on_prompt" {
+		t.Fatalf("unexpected storage-side rules: %+v", storageRules)
+	}
+}
