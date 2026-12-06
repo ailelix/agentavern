@@ -71,6 +71,14 @@ func ExpandMacros(text string, st StaticMacros) string {
 	return rewriteDynamicMacros(out, st.Source)
 }
 
+// ExpandDynamicMacros rewrites only dynamic macros into EJS calls while preserving all static macros verbatim.
+func ExpandDynamicMacros(text, source string) string {
+	if text == "" {
+		return ""
+	}
+	return rewriteDynamicMacros(text, source)
+}
+
 // ExpandStaticMacros replaces only static macros while preserving dynamic and unknown macros.
 func ExpandStaticMacros(text string, st StaticMacros) string {
 	if text == "" {

@@ -380,6 +380,27 @@ func TestCreateChatGreetingEJSRendered(t *testing.T) {
 	if string(msg.Content) != "Favor=45, weather=sunny" {
 		t.Fatalf("expected rendered greeting in DB, got %q", msg.Content)
 	}
+
+	// Dynamic macros in greeting (e.g. {{random::optA::optB}}) evaluate on CreateChat while {{user}} stays verbatim.
+	chDyn := &model.Character{
+		Name:     "DynGreetChar",
+		FirstMes: "Hi {{user}}, pick={{random::optA::optB}}",
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: chDyn}); err != nil {
+		t.Fatalf("CreateCharacterGraph dyn: %v", err)
+	}
+	chatDyn, err := svc.CreateChat(ctx, chDyn.ID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat dyn: %v", err)
+	}
+	msgDyn, err := st.GetMessage(ctx, *chatDyn.CurrentLeafID)
+	if err != nil {
+		t.Fatalf("GetMessage dyn: %v", err)
+	}
+	gotDyn := string(msgDyn.Content)
+	if !strings.HasPrefix(gotDyn, "Hi {{user}}, pick=") || (!strings.HasSuffix(gotDyn, "optA") && !strings.HasSuffix(gotDyn, "optB")) {
+		t.Fatalf("expected {{user}} preserved and {{random}} evaluated in DB greeting, got %q", gotDyn)
+	}
 }
 
 func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {

@@ -192,7 +192,8 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 	}
 
 	if greetingText != "" {
-		if strings.Contains(greetingText, "<%") {
+		rewritten := prompt.ExpandDynamicMacros(greetingText, "char:greeting")
+		if strings.Contains(rewritten, "<%") {
 			var lbName string
 			var lore []model.LoreEntry
 			if ch.LorebookID != nil {
@@ -216,7 +217,7 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 					rt := prompt.NewPTRuntime(renderer, lbName, lore, prompt.StaticMacros{Char: ch.Name, User: userName})
 					rt.RunPreload()
 				}
-				rendered, rErr := renderer.Render(greetingText)
+				rendered, rErr := renderer.Render(rewritten)
 				if rErr != nil {
 					s.log.Warn("render greeting ejs failed", "chat_id", chat.ID, "greeting", greeting, "err", rErr)
 					greetingText = ""
