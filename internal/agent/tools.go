@@ -1,0 +1,468 @@
+// Package agent implements the multi-step Agent turn loop, tools, keyword scanning, and polish/fix flows.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+)
+
+const (
+	maxLoreSearchResults    = 8
+	maxLoreFallbackTitles   = 50
+	maxHistorySearchResults = 10
+	maxHistoryReadCount     = 20
+	maxHistoryReadRunes     = 12000
+	maxDiceCount            = 100
+	maxDiceSides            = 1000
+)
+
+// Toolbox holds the per-turn state and builds llm.Tool definitions for the Agent.
+type Toolbox struct {
+	Character *model.Character
+	Lore      []model.LoreEntry
+	Branch    []model.Message
+	Draft     *string
+	Committed bool
+	OnEdit    func(oldText, newText string)
+	randIntN  func(n int) int // optional test hook; defaults to rand.IntN
+}
+
+func (tb *Toolbox) rollDie(sides int) int {
+	if tb.randIntN != nil {
+		return tb.randIntN(sides) + 1
+	}
+	return rand.IntN(sides) + 1
+}
+
+// MainTurnTools returns the tools exposed during the main narrative generation loop.
+func (tb *Toolbox) MainTurnTools() []llm.Tool {
+	return []llm.Tool{
+		tb.loreSearchTool(),
+		tb.loreReadTool(),
+		tb.historySearchTool(),
+		tb.historyReadTool(),
+		tb.diceRollTool(),
+	}
+}
+
+// ReviewTools returns the tools exposed during the optional post-draft review pass.
+func (tb *Toolbox) ReviewTools() []llm.Tool {
+	return []llm.Tool{
+		tb.readDraftTool(),
+		tb.editDraftTool(),
+		tb.commitDraftTool(),
+		tb.historySearchTool(),
+		tb.historyReadTool(),
+		tb.loreSearchTool(),
+		tb.loreReadTool(),
+	}
+}
+
+// DraftTools returns the three draft-manipulation tools used by /polish and /fix.
+func (tb *Toolbox) DraftTools() []llm.Tool {
+	return []llm.Tool{
+		tb.readDraftTool(),
+		tb.editDraftTool(),
+		tb.commitDraftTool(),
+	}
+}
+
+func (tb *Toolbox) loreSearchTool() llm.Tool {
+	return llm.Tool{
+		Name:        "lore_search",
+		Description: "搜索角色世界书中所有已启用条目的标题、关键词和正文，返回匹配摘要列表。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"搜索关键词"}},"required":["query"]}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				Query string `json:"query"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return "", fmt.Errorf("参数格式错误：%v", err)
+			}
+			q := strings.ToLower(strings.TrimSpace(args.Query))
+
+			var hits []string
+			var allTitles []string
+			for _, e := range tb.Lore {
+				if !e.Enabled {
+					continue
+				}
+				if len(allTitles) < maxLoreFallbackTitles {
+					allTitles = append(allTitles, fmt.Sprintf("[%d] %s", e.ID, e.Title))
+				}
+				if q == "" {
+					continue
+				}
+				if loreMatches(e, q) {
+					if len(hits) < maxLoreSearchResults {
+						hits = append(hits, fmt.Sprintf("[%d] %s：%s", e.ID, e.Title, truncateRunes(e.Content, 80)))
+					}
+				}
+			}
+
+			if len(hits) == 0 {
+				if len(allTitles) == 0 {
+					return "没有匹配的条目（当前角色没有已启用的世界书条目）。", nil
+				}
+				return "没有匹配的条目。\n全部可查询条目：\n" + strings.Join(allTitles, "\n"), nil
+			}
+			return strings.Join(hits, "\n"), nil
+		},
+	}
+}
+
+func loreMatches(e model.LoreEntry, lowerQuery string) bool {
+	if strings.Contains(strings.ToLower(e.Title), lowerQuery) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(e.Content), lowerQuery) {
+		return true
+	}
+	for _, k := range e.Keys {
+		if strings.Contains(strings.ToLower(k), lowerQuery) {
+			return true
+		}
+	}
+	return false
+}
+
+func (tb *Toolbox) loreReadTool() llm.Tool {
+	return llm.Tool{
+		Name:        "lore_read",
+		Description: "按世界书条目 ID 读取完整正文内容。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer","description":"世界书条目 ID"}},"required":["id"]}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				ID int `json:"id"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return "", fmt.Errorf("参数格式错误：%v", err)
+			}
+			if args.ID <= 0 {
+				return "", errors.New("参数 id 必须为正整数")
+			}
+			for _, e := range tb.Lore {
+				if e.ID == uint64(args.ID) {
+					out := e.Content
+					if e.HasEJS || strings.Contains(out, "<%") {
+						out += "\n\n（含模板，3c 前未渲染）"
+					}
+					return out, nil
+				}
+			}
+			return "", fmt.Errorf("未找到 ID 为 %d 的世界书条目", args.ID)
+		},
+	}
+}
+
+func (tb *Toolbox) historySearchTool() llm.Tool {
+	return llm.Tool{
+		Name:        "history_search",
+		Description: "在当前分支的全部历史消息中搜索子串，返回匹配楼层及上下文片段。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"搜索文本"}},"required":["query"]}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				Query string `json:"query"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return "", fmt.Errorf("参数格式错误：%v", err)
+			}
+			q := strings.TrimSpace(args.Query)
+			if q == "" {
+				return "", errors.New("参数 query 不能为空")
+			}
+			lowerQ := strings.ToLower(q)
+
+			var results []string
+			for floor, m := range tb.Branch {
+				content := string(m.Content)
+				lowerC := strings.ToLower(content)
+				byteIdx := strings.Index(lowerC, lowerQ)
+				if byteIdx < 0 {
+					continue
+				}
+				snippet := snippetAround(content, byteIdx, len(q), 60)
+				results = append(results, fmt.Sprintf("#%d %s：%s", floor, m.Role, snippet))
+				if len(results) >= maxHistorySearchResults {
+					break
+				}
+			}
+			if len(results) == 0 {
+				return "没有匹配的历史消息。", nil
+			}
+			return strings.Join(results, "\n"), nil
+		},
+	}
+}
+
+func (tb *Toolbox) historyReadTool() llm.Tool {
+	return llm.Tool{
+		Name:        "history_read",
+		Description: "按楼层闭区间 [from, to] 读取当前分支的原始消息内容，楼层从 0 开始。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"from":{"type":"integer","description":"起始楼层"},"to":{"type":"integer","description":"结束楼层"}},"required":["from","to"]}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				From int `json:"from"`
+				To   int `json:"to"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return "", fmt.Errorf("参数格式错误：%v", err)
+			}
+			if len(tb.Branch) == 0 {
+				return "当前分支没有历史消息。", nil
+			}
+			from, to := args.From, args.To
+			if from < 0 {
+				from = 0
+			}
+			if to >= len(tb.Branch) {
+				to = len(tb.Branch) - 1
+			}
+			if from > to {
+				return "", fmt.Errorf("楼层范围无效：from=%d, to=%d（当前共 %d 楼）", args.From, args.To, len(tb.Branch))
+			}
+
+			var parts []string
+			totalRunes := 0
+			nextFloor := -1
+			for floor := from; floor <= to; floor++ {
+				if len(parts) >= maxHistoryReadCount {
+					nextFloor = floor
+					break
+				}
+				entry := fmt.Sprintf("#%d %s：%s", floor, tb.Branch[floor].Role, string(tb.Branch[floor].Content))
+				rLen := utf8.RuneCountInString(entry)
+				if len(parts) > 0 && totalRunes+rLen > maxHistoryReadRunes {
+					nextFloor = floor
+					break
+				}
+				if rLen > maxHistoryReadRunes {
+					entry = truncateRunes(entry, maxHistoryReadRunes)
+					parts = append(parts, entry)
+					nextFloor = floor + 1
+					break
+				}
+				parts = append(parts, entry)
+				totalRunes += rLen
+			}
+
+			out := strings.Join(parts, "\n\n")
+			if nextFloor >= 0 && nextFloor <= to {
+				out += fmt.Sprintf("\n\n（已截断，请从 #%d 继续读取）", nextFloor)
+			}
+			return out, nil
+		},
+	}
+}
+
+func (tb *Toolbox) diceRollTool() llm.Tool {
+	return llm.Tool{
+		Name:        "dice_roll",
+		Description: "掷骰子，支持 NdM、NdM+K、NdM-K，多个项可用 + 连接（N<=100，M<=1000）。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"expr":{"type":"string","description":"骰子表达式，例如 2d6+3"}},"required":["expr"]}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				Expr string `json:"expr"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return "", fmt.Errorf("参数格式错误：%v", err)
+			}
+			out, err := tb.evalDice(args.Expr)
+			if err != nil {
+				return "", err
+			}
+			return out, nil
+		},
+	}
+}
+
+func (tb *Toolbox) evalDice(expr string) (string, error) {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(expr), " ", "")
+	if cleaned == "" {
+		return "", errors.New("骰子表达式不能为空")
+	}
+
+	// Tokenize signed terms split by '+' or '-'.
+	var terms []string
+	start := 0
+	for i := 0; i < len(cleaned); i++ {
+		if (cleaned[i] == '+' || cleaned[i] == '-') && i > start {
+			terms = append(terms, cleaned[start:i])
+			start = i
+		}
+	}
+	terms = append(terms, cleaned[start:])
+
+	var details []string
+	total := 0
+	hasDice := false
+
+	for _, term := range terms {
+		sign := 1
+		body := term
+		if strings.HasPrefix(body, "+") {
+			body = body[1:]
+		} else if strings.HasPrefix(body, "-") {
+			sign = -1
+			body = body[1:]
+		}
+		if body == "" {
+			return "", fmt.Errorf("无效的骰子表达式 %q", expr)
+		}
+
+		lower := strings.ToLower(body)
+		if idx := strings.IndexByte(lower, 'd'); idx >= 0 {
+			hasDice = true
+			nStr := lower[:idx]
+			mStr := lower[idx+1:]
+			n := 1
+			if nStr != "" {
+				var err error
+				n, err = strconv.Atoi(nStr)
+				if err != nil || n <= 0 || n > maxDiceCount {
+					return "", fmt.Errorf("骰子数量须在 1 到 %d 之间：%q", maxDiceCount, term)
+				}
+			}
+			m, err := strconv.Atoi(mStr)
+			if err != nil || m <= 0 || m > maxDiceSides {
+				return "", fmt.Errorf("骰子面数须在 1 到 %d 之间：%q", maxDiceSides, term)
+			}
+
+			rolls := make([]string, n)
+			sum := 0
+			for i := 0; i < n; i++ {
+				v := tb.rollDie(m)
+				sum += v
+				rolls[i] = strconv.Itoa(v)
+			}
+			total += sign * sum
+			prefix := ""
+			if sign < 0 {
+				prefix = "-"
+			}
+			details = append(details, fmt.Sprintf("%s%dd%d=[%s]", prefix, n, m, strings.Join(rolls, ", ")))
+		} else {
+			k, err := strconv.Atoi(body)
+			if err != nil {
+				return "", fmt.Errorf("无法解析项 %q", term)
+			}
+			total += sign * k
+			if sign < 0 {
+				details = append(details, fmt.Sprintf("-%d", k))
+			} else {
+				details = append(details, fmt.Sprintf("+%d", k))
+			}
+		}
+	}
+
+	if !hasDice {
+		return "", fmt.Errorf("表达式 %q 中缺少骰子项（例如 NdM）", expr)
+	}
+	return fmt.Sprintf("投掷 %s：%s，总和 = %d", cleaned, strings.Join(details, " "), total), nil
+}
+
+func (tb *Toolbox) readDraftTool() llm.Tool {
+	return llm.Tool{
+		Name:        "read_draft",
+		Description: "读取当前草稿全文。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{}}`),
+		Execute: func(_ context.Context, _ json.RawMessage) (string, error) {
+			if tb.Draft == nil {
+				return "", nil
+			}
+			return *tb.Draft, nil
+		},
+	}
+}
+
+func (tb *Toolbox) editDraftTool() llm.Tool {
+	return llm.Tool{
+		Name:        "edit_draft",
+		Description: "精确替换草稿中的一段文本，old 必须在草稿中恰好出现一次。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"old":{"type":"string","description":"原文本片段"},"new":{"type":"string","description":"替换后的文本"}},"required":["old","new"]}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				Old string `json:"old"`
+				New string `json:"new"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return "", fmt.Errorf("参数格式错误：%v", err)
+			}
+			if tb.Draft == nil {
+				return "", errors.New("当前没有可编辑的草稿")
+			}
+			if args.Old == "" {
+				return "", errors.New("参数 old 不能为空")
+			}
+			cnt := strings.Count(*tb.Draft, args.Old)
+			if cnt == 0 {
+				return "", errors.New("未在草稿中找到目标文本，请确认原文完全一致")
+			}
+			if cnt > 1 {
+				return "", fmt.Errorf("目标文本在草稿中出现了 %d 次，请提供更长上下文使其唯一匹配", cnt)
+			}
+			*tb.Draft = strings.Replace(*tb.Draft, args.Old, args.New, 1)
+			if tb.OnEdit != nil {
+				tb.OnEdit(args.Old, args.New)
+			}
+			return "已修改", nil
+		},
+	}
+}
+
+func (tb *Toolbox) commitDraftTool() llm.Tool {
+	return llm.Tool{
+		Name:        "commit_draft",
+		Description: "确认并提交当前草稿。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{}}`),
+		Execute: func(_ context.Context, _ json.RawMessage) (string, error) {
+			tb.Committed = true
+			return "已提交", nil
+		},
+	}
+}
+
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "..."
+}
+
+func snippetAround(s string, matchByteStart, matchByteLen, contextRunes int) string {
+	prefixRunes := []rune(s[:matchByteStart])
+	matchEnd := matchByteStart + matchByteLen
+	if matchEnd > len(s) {
+		matchEnd = len(s)
+	}
+	matchRunes := []rune(s[matchByteStart:matchEnd])
+	suffixRunes := []rune(s[matchEnd:])
+
+	start := len(prefixRunes) - contextRunes
+	lead := ""
+	if start > 0 {
+		lead = "..."
+	} else {
+		start = 0
+	}
+
+	tail := ""
+	end := contextRunes
+	if len(suffixRunes) > end {
+		tail = "..."
+	} else {
+		end = len(suffixRunes)
+	}
+
+	return lead + string(prefixRunes[start:]) + string(matchRunes) + string(suffixRunes[:end]) + tail
+}
