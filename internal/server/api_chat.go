@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
+	"github.com/ailelix/AgenTavern/internal/store"
 )
 
 type chatListItem struct {
@@ -51,19 +54,28 @@ type messageDTO struct {
 	Swipe     swipeInfo     `json:"swipe"`
 }
 
+type chatDisplayDTO struct {
+	Regex        []regexScriptDTO `json:"regex"`
+	FooterWidget string           `json:"footer_widget"`
+	CharName     string           `json:"char_name"`
+	UserName     string           `json:"user_name"`
+	RenderDepth  int              `json:"render_depth"`
+}
+
 type chatDetailDTO struct {
-	ID              uint64       `json:"id"`
-	CharacterID     uint64       `json:"character_id"`
-	CharacterName   string       `json:"character_name"`
-	CharacterAvatar string       `json:"character_avatar"`
-	PersonaID       *uint64      `json:"persona_id"`
-	PersonaName     string       `json:"persona_name"`
-	Title           string       `json:"title"`
-	CurrentLeafID   *uint64      `json:"current_leaf_id"`
-	HasState        bool         `json:"has_state"`
-	CreatedAt       time.Time    `json:"created_at"`
-	UpdatedAt       time.Time    `json:"updated_at"`
-	Messages        []messageDTO `json:"messages"`
+	ID              uint64         `json:"id"`
+	CharacterID     uint64         `json:"character_id"`
+	CharacterName   string         `json:"character_name"`
+	CharacterAvatar string         `json:"character_avatar"`
+	PersonaID       *uint64        `json:"persona_id"`
+	PersonaName     string         `json:"persona_name"`
+	Title           string         `json:"title"`
+	CurrentLeafID   *uint64        `json:"current_leaf_id"`
+	HasState        bool           `json:"has_state"`
+	Display         chatDisplayDTO `json:"display"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	Messages        []messageDTO   `json:"messages"`
 }
 
 func (s *Server) listCharacterChats(c *gin.Context) {
@@ -767,6 +779,11 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 		msgs[i] = dto
 	}
 
+	display, err := s.buildChatDisplay(ctx, char, personaName)
+	if err != nil {
+		return nil, err
+	}
+
 	return &chatDetailDTO{
 		ID:              ch.ID,
 		CharacterID:     ch.CharacterID,
@@ -777,10 +794,83 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 		Title:           ch.Title,
 		CurrentLeafID:   ch.CurrentLeafID,
 		HasState:        hasState,
+		Display:         display,
 		CreatedAt:       ch.CreatedAt,
 		UpdatedAt:       ch.UpdatedAt,
 		Messages:        msgs,
 	}, nil
+}
+
+func (s *Server) buildChatDisplay(ctx context.Context, char *model.Character, userName string) (chatDisplayDTO, error) {
+	globalRx, err := s.store.ListRegexScripts(ctx, "global", 0)
+	if err != nil {
+		return chatDisplayDTO{}, err
+	}
+	charRx, err := s.store.ListRegexScripts(ctx, "character", char.ID)
+	if err != nil {
+		return chatDisplayDTO{}, err
+	}
+	var presetRx []model.RegexScript
+	if presetIDStr, err := s.store.GetSetting(ctx, store.SettingActivePreset); err == nil && strings.TrimSpace(presetIDStr) != "" {
+		if presetID, pErr := strconv.ParseUint(strings.TrimSpace(presetIDStr), 10, 64); pErr == nil && presetID > 0 {
+			presetRx, err = s.store.ListRegexScripts(ctx, "preset", presetID)
+			if err != nil {
+				return chatDisplayDTO{}, err
+			}
+		}
+	}
+
+	var combined []model.RegexScript
+	for _, list := range [][]model.RegexScript{globalRx, presetRx, charRx} {
+		for _, r := range list {
+			if !r.Disabled && r.DisplayOnly {
+				combined = append(combined, r)
+			}
+		}
+	}
+	sort.SliceStable(combined, func(i, j int) bool {
+		ri, rj := displayScopeRank(combined[i].Scope), displayScopeRank(combined[j].Scope)
+		if ri != rj {
+			return ri < rj
+		}
+		if combined[i].Order != combined[j].Order {
+			return combined[i].Order < combined[j].Order
+		}
+		return combined[i].ID < combined[j].ID
+	})
+
+	rxDTOs := make([]regexScriptDTO, len(combined))
+	for i, r := range combined {
+		rxDTOs[i] = toRegexDTO(r)
+	}
+
+	renderDepth := 5
+	if rdStr, err := s.store.GetSetting(ctx, store.SettingRenderDepth); err == nil && strings.TrimSpace(rdStr) != "" {
+		if parsed := parsePositiveIntOr(rdStr, 5); parsed > 0 {
+			renderDepth = parsed
+		}
+	}
+
+	return chatDisplayDTO{
+		Regex:        rxDTOs,
+		FooterWidget: char.FooterWidget,
+		CharName:     char.Name,
+		UserName:     userName,
+		RenderDepth:  renderDepth,
+	}, nil
+}
+
+func displayScopeRank(scope string) int {
+	switch scope {
+	case "global":
+		return 0
+	case "preset":
+		return 1
+	case "character":
+		return 2
+	default:
+		return 3
+	}
 }
 
 func (s *Server) buildSingleMessageDTO(ctx context.Context, chatID uint64, msg model.Message) (messageDTO, error) {

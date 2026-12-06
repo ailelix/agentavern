@@ -183,6 +183,7 @@ export interface AppSettings {
 	compaction_chunk_tokens: number;
 	memory_update_mode: 'compaction' | 'every_reply';
 	max_context_tokens: number;
+	render_depth: number;
 }
 
 export interface ChatListItem {
@@ -215,6 +216,14 @@ export interface ChatMessage {
 	swipe: SwipeInfo;
 }
 
+export interface ChatDisplayInfo {
+	regex: RegexScript[];
+	footer_widget: string;
+	char_name: string;
+	user_name: string;
+	render_depth: number;
+}
+
 export interface ChatDetail {
 	id: number;
 	character_id: number;
@@ -225,6 +234,7 @@ export interface ChatDetail {
 	title: string;
 	current_leaf_id: number | null;
 	has_state: boolean;
+	display: ChatDisplayInfo;
 	created_at: string;
 	updated_at: string;
 	messages: ChatMessage[];

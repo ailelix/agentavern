@@ -23,6 +23,7 @@ var allowedSettingsKeys = []string{
 	store.SettingCompactionChunkTokens,
 	store.SettingMemoryUpdateMode,
 	store.SettingMaxContextTokens,
+	store.SettingRenderDepth,
 }
 
 type settingsDTO struct {
@@ -36,6 +37,7 @@ type settingsDTO struct {
 	CompactionChunkTokens  int     `json:"compaction_chunk_tokens"`
 	MemoryUpdateMode       string  `json:"memory_update_mode"`
 	MaxContextTokens       int     `json:"max_context_tokens"`
+	RenderDepth            int     `json:"render_depth"`
 }
 
 func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
@@ -50,6 +52,7 @@ func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
 		CompactionChunkTokens:  parsePositiveIntOr(m[store.SettingCompactionChunkTokens], memory.DefaultCompactionChunkTokens),
 		MemoryUpdateMode:       memory.DefaultMemoryUpdateMode,
 		MaxContextTokens:       parsePositiveIntOr(m[store.SettingMaxContextTokens], memory.DefaultMaxContextTokens),
+		RenderDepth:            parsePositiveIntOr(m[store.SettingRenderDepth], 5),
 	}
 	if strings.TrimSpace(m[store.SettingMemoryUpdateMode]) == "every_reply" {
 		dto.MemoryUpdateMode = "every_reply"
@@ -133,6 +136,8 @@ func validateSettingValue(key string, val any) (string, error) {
 		return validateIntSetting(key, val, 500, 200000)
 	case store.SettingMaxContextTokens:
 		return validateIntSetting(key, val, 2000, 2000000)
+	case store.SettingRenderDepth:
+		return validateIntSetting(key, val, 1, 9999)
 
 	case store.SettingReviewEnabled, store.SettingStateExtractorEnabled:
 		b, ok := parseSettingBool(val)

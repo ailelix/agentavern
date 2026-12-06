@@ -19,6 +19,7 @@ const (
 	SettingCompactionChunkTokens = "compaction_chunk_tokens"
 	SettingMemoryUpdateMode      = "memory_update_mode"
 	SettingMaxContextTokens      = "max_context_tokens"
+	SettingRenderDepth           = "render_depth"
 )
 
 // CreateAgentRun creates a new AgentRun record.

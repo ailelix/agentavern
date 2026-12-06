@@ -52,6 +52,7 @@
 	let rawWindowTokens = $state(30000);
 	let compactionChunkTokens = $state(8000);
 	let maxContextTokens = $state(120000);
+	let renderDepth = $state(5);
 	let savingSettings = $state(false);
 
 	// Persona form state
@@ -118,6 +119,7 @@
 		rawWindowTokens = st.raw_window_tokens;
 		compactionChunkTokens = st.compaction_chunk_tokens;
 		maxContextTokens = st.max_context_tokens;
+		renderDepth = st.render_depth ?? 5;
 	}
 
 	onMount(() => {
@@ -244,7 +246,8 @@
 				background_connection_id: bgConnId ? Number(bgConnId) : null,
 				agent_max_steps: Number(maxSteps),
 				review_enabled: reviewEnabled,
-				state_extractor_enabled: extractorEnabled
+				state_extractor_enabled: extractorEnabled,
+				render_depth: Number(renderDepth)
 			});
 			applySettingsToDraft(updated);
 			flashOk('模型与 Agent 设置已保存');
@@ -609,6 +612,11 @@
 				<label>
 					<span>Agent 最大工具步数 (1–50)</span>
 					<input type="number" min="1" max="50" bind:value={maxSteps} />
+				</label>
+				<label>
+					<span>前端卡渲染楼层深度 (1–9999)</span>
+					<input type="number" min="1" max="9999" bind:value={renderDepth} />
+					<small class="muted">仅自动渲染最近 N 层楼的 HTML/iframe 代码块，更早楼层折叠显示。</small>
 				</label>
 				<label class="check-row">
 					<input type="checkbox" bind:checked={reviewEnabled} />
