@@ -317,3 +317,102 @@ func TestReplayGemini(t *testing.T) {
 		}
 	}
 }
+
+func TestRunTwoStepToolLoopReplay(t *testing.T) {
+	var requests []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		requests = append(requests, body)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if len(requests) == 1 {
+			flushWrite(w, `data: {"choices":[{"index":0,"delta":{"reasoning_content":"need lookup"}}]}`+"\n\n")
+			flushWrite(w, `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"fake_lookup","arguments":"{\"q\":\"tavern\"}"}}]}}]}`+"\n\n")
+			flushWrite(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":30,"completion_tokens":8}}`+"\n\n")
+			flushWrite(w, "data: [DONE]\n\n")
+			return
+		}
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{"content":"Final prose."}}]}`+"\n\n")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":6}}`+"\n\n")
+		flushWrite(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	conn := &model.Connection{
+		Provider: "openai_chat",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-ds-secret",
+		Model:    "deepseek-reasoner",
+		Params:   map[string]any{"dialect": "deepseek"},
+	}
+
+	tools := []Tool{{
+		Name:        "fake_lookup",
+		Description: "lookup",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			return "found:" + string(input), nil
+		},
+	}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Run(ctx, conn, Request{
+		Messages: []Message{
+			{Role: "system", Parts: []Part{{Text: "sys"}}},
+			{Role: "user", Parts: []Part{{Text: "go"}}},
+		},
+	}, tools, 4, "auto")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	var kinds []string
+	var stepEnds []Event
+	for ev := range ch {
+		if ev.Kind == EventError {
+			t.Fatalf("unexpected error: %v", ev.Err)
+		}
+		if ev.Kind == EventReasoning {
+			continue
+		}
+		kinds = append(kinds, string(ev.Kind))
+		if ev.Kind == EventStepEnd {
+			stepEnds = append(stepEnds, ev)
+		}
+	}
+
+	wantOrder := []string{"tool_call", "tool_result", "step_end", "text", "step_end", "done"}
+	if fmt.Sprint(kinds) != fmt.Sprint(wantOrder) {
+		t.Fatalf("event order = %v, want %v", kinds, wantOrder)
+	}
+	if len(stepEnds) != 2 || !stepEnds[0].HadToolCalls || stepEnds[0].Step != 1 || stepEnds[1].HadToolCalls || stepEnds[1].Step != 2 || stepEnds[1].Text != "Final prose." {
+		t.Fatalf("unexpected stepEnds: %+v", stepEnds)
+	}
+
+	if len(requests) != 2 {
+		t.Fatalf("expected 2 HTTP requests, got %d", len(requests))
+	}
+	msgs2, _ := requests[1]["messages"].([]any)
+	var hasToolCallMsg, hasToolResultMsg, hasReasoning bool
+	for _, m := range msgs2 {
+		mm, _ := m.(map[string]any)
+		if mm["role"] == "assistant" && mm["tool_calls"] != nil {
+			hasToolCallMsg = true
+			if rc, _ := mm["reasoning_content"].(string); rc == "need lookup" {
+				hasReasoning = true
+			}
+		}
+		if mm["role"] == "tool" && mm["tool_call_id"] == "call_1" {
+			hasToolResultMsg = true
+		}
+	}
+	if !hasToolCallMsg || !hasToolResultMsg || !hasReasoning {
+		t.Fatalf("second request missing expected replay fields: toolCall=%v toolResult=%v reasoning=%v msgs=%+v",
+			hasToolCallMsg, hasToolResultMsg, hasReasoning, msgs2)
+	}
+}
