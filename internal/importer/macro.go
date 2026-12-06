@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/ailelix/AgenTavern/internal/importer/st"
+	"github.com/ailelix/AgenTavern/internal/macro"
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
@@ -142,7 +143,7 @@ func FoldPreset(entries []st.PresetEntry) (out []st.PresetEntry, unsupported []m
 
 		loc := "预设条目:" + out[i].Name
 		for _, name := range ScanMacros(text) {
-			if name == "user" || name == "char" {
+			if macro.IsSupported(name) {
 				continue
 			}
 			unsupported = append(unsupported, model.MacroHit{
@@ -173,7 +174,7 @@ func ProcessTextMacros(location, text string) (out string, hasEJS bool, unsuppor
 		hasEJS = true
 	}
 	for _, name := range ScanMacros(out) {
-		if name == "user" || name == "char" {
+		if macro.IsSupported(name) {
 			continue
 		}
 		unsupported = append(unsupported, model.MacroHit{

@@ -481,18 +481,8 @@ func TestImportGoldenPreset(t *testing.T) {
 		t.Errorf("AssistantEntries = %v, want [📘强破限]", p.Report.AssistantEntries)
 	}
 
-	macroSet := map[string]bool{}
-	for _, hit := range p.Report.UnsupportedMacros {
-		macroSet[hit.Macro] = true
-	}
-	wantMacros := map[string]bool{"random": true, "roll": true, "lastusermessage": true}
-	if len(macroSet) != len(wantMacros) {
-		t.Errorf("UnsupportedMacros set = %v, want %v", macroSet, wantMacros)
-	}
-	for k := range wantMacros {
-		if !macroSet[k] {
-			t.Errorf("missing unsupported macro %q in %v", k, macroSet)
-		}
+	if len(p.Report.UnsupportedMacros) != 0 {
+		t.Errorf("expected empty UnsupportedMacros, got %+v", p.Report.UnsupportedMacros)
 	}
 
 	if len(p.Report.DroppedRegex) != 1 || !strings.Contains(p.Report.DroppedRegex[0], "切除10楼以上") {

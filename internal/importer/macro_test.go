@@ -50,13 +50,13 @@ func TestFoldPresetAndMacros(t *testing.T) {
 			wantHasEJS:   []bool{false},
 		},
 		{
-			name: "preserve_user_char_and_report_random",
+			name: "preserve_macros_and_report_unknown",
 			entries: []st.PresetEntry{
-				{Name: "p1", Enabled: true, Content: "{{user}} meets {{char}} and rolls {{random::a::b}} {{roll 1d6}}."},
+				{Name: "p1", Enabled: true, Content: "{{user}} meets {{char}} and rolls {{random::a::b}} {{roll 1d6}} {{unknown_macro}}."},
 			},
-			wantContents:    []string{"{{user}} meets {{char}} and rolls {{random::a::b}} {{roll 1d6}}."},
+			wantContents:    []string{"{{user}} meets {{char}} and rolls {{random::a::b}} {{roll 1d6}} {{unknown_macro}}."},
 			wantHasEJS:      []bool{false},
-			wantUnsupported: []string{"random", "roll"},
+			wantUnsupported: []string{"unknown_macro"},
 		},
 		{
 			name: "disabled_entry_folds_getvar_without_polluting_enabled",
@@ -98,14 +98,14 @@ func TestFoldPresetAndMacros(t *testing.T) {
 }
 
 func TestProcessTextMacros(t *testing.T) {
-	out, hasEJS, unsup := ProcessTextMacros("世界书:规则", "Hi {{user}}, {{char}} hp={{getvar::hp}} {{roll 1d20}}")
+	out, hasEJS, unsup := ProcessTextMacros("世界书:规则", "Hi {{user}}, {{char}} hp={{getvar::hp}} {{roll 1d20}} {{custom_macro}}")
 	if !hasEJS {
 		t.Fatalf("expected hasEJS=true")
 	}
-	if out != `Hi {{user}}, {{char}} hp=<%- getvar("hp") %> {{roll 1d20}}` {
+	if out != `Hi {{user}}, {{char}} hp=<%- getvar("hp") %> {{roll 1d20}} {{custom_macro}}` {
 		t.Fatalf("unexpected out: %q", out)
 	}
-	if len(unsup) != 1 || unsup[0].Location != "世界书:规则" || unsup[0].Macro != "roll" {
+	if len(unsup) != 1 || unsup[0].Location != "世界书:规则" || unsup[0].Macro != "custom_macro" {
 		t.Fatalf("unexpected unsupported hits: %+v", unsup)
 	}
 }
