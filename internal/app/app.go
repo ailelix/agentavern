@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/chat"
 	"github.com/ailelix/AgenTavern/internal/conf"
 	"github.com/ailelix/AgenTavern/internal/db"
 	"github.com/ailelix/AgenTavern/internal/importer"
@@ -41,6 +42,7 @@ func Run(ctx context.Context, cfg conf.Config) error {
 	}
 	stStore := store.New(gdb)
 	_ = importer.New(stStore, assetStore, log)
+	_ = chat.New(stStore, log)
 
 	srv := &http.Server{
 		Addr:              cfg.Server.Addr(),
