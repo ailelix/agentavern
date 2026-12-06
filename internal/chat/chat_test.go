@@ -1,0 +1,334 @@
+package chat
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+func setupChatTest(t *testing.T) (*Service, *store.Store, *gorm.DB, uint64) {
+	t.Helper()
+	ctx := context.Background()
+
+	dsn := filepath.Join(t.TempDir(), "chat.db")
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	st := store.New(db)
+	conn := &model.Connection{
+		Name:     "Fake",
+		Provider: "openai_chat",
+		APIKey:   "sk-never-leak",
+		Model:    "gpt-test",
+	}
+	if err := st.CreateConnection(ctx, conn); err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+		t.Fatalf("PutSetting: %v", err)
+	}
+
+	ch := &model.Character{
+		Name:         "Alice",
+		Description:  "A helpful guide.",
+		FirstMes:     "Hello {{user}}!",
+		AltGreetings: []string{"Alt hello {{user}}!"},
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return svc, st, db, ch.ID
+}
+
+func TestChatCreateSendAndAgentRun(t *testing.T) {
+	ctx := context.Background()
+	svc, st, db, charID := setupChatTest(t)
+
+	svc.stream = func(_ context.Context, _ *model.Connection, _ llm.Request) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 4)
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventReasoning, Text: "thinking..."}
+			ch <- llm.Event{Kind: llm.EventText, Text: "Reply part 1 "}
+			ch <- llm.Event{Kind: llm.EventText, Text: "part 2."}
+			ch <- llm.Event{
+				Kind: llm.EventDone,
+				Usage: model.TokenUsage{
+					Input:     100,
+					Output:    25,
+					CacheRead: 40,
+					Reasoning: 10,
+				},
+				Finish: "stop",
+			}
+		}()
+		return ch, nil
+	}
+
+	chat, err := svc.CreateChat(ctx, charID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	if chat.CurrentLeafID == nil {
+		t.Fatalf("expected CurrentLeafID set to greeting")
+	}
+
+	evCh, err := svc.Send(ctx, chat.ID, "Hi Alice!")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var deltas strings.Builder
+	var doneEv *Event
+	for ev := range evCh {
+		switch ev.Kind {
+		case "delta":
+			deltas.WriteString(ev.Text)
+		case "done":
+			c := ev
+			doneEv = &c
+		case "error":
+			t.Fatalf("unexpected error event: %v", ev.Err)
+		}
+	}
+	if deltas.String() != "Reply part 1 part 2." {
+		t.Fatalf("deltas = %q", deltas.String())
+	}
+	if doneEv == nil || doneEv.Message == nil || doneEv.Message.Role != "assistant" {
+		t.Fatalf("expected done event with saved assistant message, got %+v", doneEv)
+	}
+
+	updatedChat, err := st.GetChat(ctx, chat.ID)
+	if err != nil {
+		t.Fatalf("GetChat: %v", err)
+	}
+	if updatedChat.CurrentLeafID == nil || *updatedChat.CurrentLeafID != doneEv.Message.ID {
+		t.Fatalf("CurrentLeafID = %v, want %d", updatedChat.CurrentLeafID, doneEv.Message.ID)
+	}
+
+	branch, err := st.Branch(ctx, *updatedChat.CurrentLeafID)
+	if err != nil {
+		t.Fatalf("Branch: %v", err)
+	}
+	// Greeting (assistant) -> user -> assistant = 3 messages, with greeting preserving {{user}}.
+	if len(branch) != 3 || branch[0].Content != "Hello {{user}}!" || branch[1].Role != "user" || branch[2].Role != "assistant" {
+		t.Fatalf("unexpected branch: %+v", branch)
+	}
+
+	var run model.AgentRun
+	if err := db.Where("chat_id = ?", chat.ID).First(&run).Error; err != nil {
+		t.Fatalf("query AgentRun: %v", err)
+	}
+	if run.Status != "done" || run.Usage.Input != 100 || run.Usage.Output != 25 || run.Usage.CacheRead != 40 {
+		t.Fatalf("unexpected AgentRun: %+v", run)
+	}
+	if !strings.Contains(string(run.Steps), "thinking...") {
+		t.Fatalf("expected reasoning in AgentRun.Steps, got %q", run.Steps)
+	}
+}
+
+func TestChatRegenerateSwipe(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	replyNum := 0
+	svc.stream = func(_ context.Context, _ *model.Connection, _ llm.Request) (<-chan llm.Event, error) {
+		replyNum++
+		text := "First swipe"
+		if replyNum == 2 {
+			text = "Second swipe"
+		}
+		ch := make(chan llm.Event, 2)
+		ch <- llm.Event{Kind: llm.EventText, Text: text}
+		ch <- llm.Event{Kind: llm.EventDone, Usage: model.TokenUsage{Output: 5}}
+		close(ch)
+		return ch, nil
+	}
+
+	chat, err := svc.CreateChat(ctx, charID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	ch1, err := svc.Send(ctx, chat.ID, "Hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var firstReply *model.Message
+	for ev := range ch1 {
+		if ev.Kind == "done" {
+			firstReply = ev.Message
+		}
+	}
+
+	ch2, err := svc.Regenerate(ctx, chat.ID)
+	if err != nil {
+		t.Fatalf("Regenerate: %v", err)
+	}
+	var secondReply *model.Message
+	for ev := range ch2 {
+		if ev.Kind == "done" {
+			secondReply = ev.Message
+		}
+	}
+	if secondReply == nil || secondReply.ID == firstReply.ID {
+		t.Fatalf("expected new assistant swipe message")
+	}
+
+	swipes, err := st.Children(ctx, firstReply.ParentID, chat.ID)
+	if err != nil {
+		t.Fatalf("Children: %v", err)
+	}
+	if len(swipes) != 2 || swipes[0].Content != "First swipe" || swipes[1].Content != "Second swipe" {
+		t.Fatalf("unexpected swipes: %+v", swipes)
+	}
+
+	updatedChat, _ := st.GetChat(ctx, chat.ID)
+	if updatedChat.CurrentLeafID == nil || *updatedChat.CurrentLeafID != secondReply.ID {
+		t.Fatalf("CurrentLeafID = %v, want %d", updatedChat.CurrentLeafID, secondReply.ID)
+	}
+}
+
+func TestChatCancelDuringStream(t *testing.T) {
+	baseCtx := context.Background()
+	svc, st, db, charID := setupChatTest(t)
+
+	started := make(chan struct{})
+	svc.stream = func(ctx context.Context, _ *model.Connection, _ llm.Request) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 2)
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventText, Text: "partial"}
+			close(started)
+			<-ctx.Done()
+			ch <- llm.Event{Kind: llm.EventError, Err: ctx.Err()}
+		}()
+		return ch, nil
+	}
+
+	chat, err := svc.CreateChat(baseCtx, charID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	reqCtx, cancel := context.WithCancel(baseCtx)
+	evCh, err := svc.Send(reqCtx, chat.ID, "Hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	<-started
+	cancel()
+
+	for range evCh {
+	}
+
+	// Only greeting + user message should exist; no assistant reply saved.
+	var msgs []model.Message
+	if err := db.Where("chat_id = ?", chat.ID).Find(&msgs).Error; err != nil {
+		t.Fatalf("query messages: %v", err)
+	}
+	if len(msgs) != 2 || msgs[1].Role != "user" {
+		t.Fatalf("expected only greeting and user message after cancel, got %+v", msgs)
+	}
+	updatedChat, _ := st.GetChat(baseCtx, chat.ID)
+	if updatedChat.CurrentLeafID == nil || *updatedChat.CurrentLeafID != msgs[1].ID {
+		t.Fatalf("expected CurrentLeafID to stay on user message")
+	}
+
+	var run model.AgentRun
+	if err := db.Where("chat_id = ?", chat.ID).First(&run).Error; err != nil {
+		t.Fatalf("query AgentRun: %v", err)
+	}
+	if run.Status != "cancelled" {
+		t.Fatalf("AgentRun.Status = %q, want cancelled", run.Status)
+	}
+}
+
+func TestChatConcurrentSendBusy(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, charID := setupChatTest(t)
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var startOnce sync.Once
+	svc.stream = func(_ context.Context, _ *model.Connection, _ llm.Request) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 2)
+		go func() {
+			defer close(ch)
+			startOnce.Do(func() { close(started) })
+			<-release
+			ch <- llm.Event{Kind: llm.EventText, Text: "done"}
+			ch <- llm.Event{Kind: llm.EventDone}
+		}()
+		return ch, nil
+	}
+
+	chat, err := svc.CreateChat(ctx, charID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	evCh, err := svc.Send(ctx, chat.ID, "first")
+	if err != nil {
+		t.Fatalf("first Send: %v", err)
+	}
+	<-started
+
+	if _, err := svc.Send(ctx, chat.ID, "second"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("concurrent Send err = %v, want ErrBusy", err)
+	}
+
+	close(release)
+	for range evCh {
+	}
+
+	// Lock should be released once stream finishes.
+	done := make(chan error, 1)
+	go func() {
+		ch2, err := svc.Send(ctx, chat.ID, "after")
+		if err != nil {
+			done <- err
+			return
+		}
+		for range ch2 {
+		}
+		done <- nil
+	}()
+
+	// Re-open release immediately if needed — wait: release is already closed, so stream finishes immediately.
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Send after completion failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for post-completion Send")
+	}
+}

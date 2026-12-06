@@ -23,11 +23,12 @@ func (s *Store) FinishAgentRun(ctx context.Context, id uint64, status string, er
 	return s.db.WithContext(ctx).
 		Model(&model.AgentRun{}).
 		Where("id = ?", id).
-		Updates(map[string]any{
-			"status": status,
-			"error":  errMsg,
-			"steps":  steps,
-			"usage":  usage,
+		Select("status", "error", "steps", "usage").
+		Updates(&model.AgentRun{
+			Status: status,
+			Error:  errMsg,
+			Steps:  steps,
+			Usage:  usage,
 		}).Error
 }
 
