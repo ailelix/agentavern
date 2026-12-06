@@ -76,6 +76,16 @@ func (s *Store) UpdateSnapshot(ctx context.Context, id uint64, data model.LongTe
 		Update("data", data).Error
 }
 
+// CountSnapshotRefs counts how many messages in chatID point to snapshotID.
+func (s *Store) CountSnapshotRefs(ctx context.Context, chatID, snapshotID uint64) (int64, error) {
+	var cnt int64
+	err := s.db.WithContext(ctx).
+		Model(&model.Message{}).
+		Where("chat_id = ? AND state_snapshot_id = ?", chatID, snapshotID).
+		Count(&cnt).Error
+	return cnt, err
+}
+
 // GetVariables returns the variable bag JSON for (scope, ownerID), or "{}" when absent.
 func (s *Store) GetVariables(ctx context.Context, scope string, ownerID uint64) (json.RawMessage, error) {
 	var bag model.VariableBag

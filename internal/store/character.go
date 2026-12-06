@@ -189,3 +189,16 @@ func (s *Store) ListCardScripts(ctx context.Context, charID uint64) ([]model.Car
 	}
 	return scripts, nil
 }
+
+// ListCardScriptsWithContent returns CardScript rows including script content and buttons.
+func (s *Store) ListCardScriptsWithContent(ctx context.Context, charID uint64) ([]model.CardScript, error) {
+	var scripts []model.CardScript
+	if err := s.db.WithContext(ctx).
+		Omit("Raw").
+		Where("character_id = ?", charID).
+		Order("id asc").
+		Find(&scripts).Error; err != nil {
+		return nil, err
+	}
+	return scripts, nil
+}

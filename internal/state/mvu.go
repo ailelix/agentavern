@@ -64,6 +64,53 @@ func inferPlain(v *OrderedValue) *Node {
 	}
 }
 
+// MergeInferred merges newly discovered paths from val into existing without clobbering
+// existing descriptions, rules, min/max/enum constraints, or Extensible flags.
+func MergeInferred(existing Schema, val *OrderedValue) Schema {
+	if val == nil {
+		return existing
+	}
+	inferred := inferPlain(val)
+	return Schema{Root: mergeNode(existing.Root, inferred)}
+}
+
+func mergeNode(dst, src *Node) *Node {
+	if src == nil {
+		return dst
+	}
+	if dst == nil {
+		return src
+	}
+	if dst.Type == "" {
+		dst.Type = src.Type
+	}
+	if dst.Type == "object" && src.Type == "object" {
+		if dst.Properties == nil {
+			dst.Properties = make(map[string]*Node, len(src.Properties))
+		}
+		seen := make(map[string]bool, len(dst.Order))
+		for _, k := range dst.Order {
+			seen[k] = true
+		}
+		for _, k := range src.Order {
+			childSrc := src.Properties[k]
+			if existingChild, ok := dst.Properties[k]; ok {
+				dst.Properties[k] = mergeNode(existingChild, childSrc)
+			} else {
+				dst.Properties[k] = childSrc
+				if !seen[k] {
+					dst.Order = append(dst.Order, k)
+					seen[k] = true
+				}
+			}
+		}
+	}
+	if dst.Type == "array" && src.Type == "array" && src.Items != nil {
+		dst.Items = mergeNode(dst.Items, src.Items)
+	}
+	return dst
+}
+
 func convertMVU(v *OrderedValue, inheritedRecursiveExt bool, parentExplicitExt bool) (*OrderedValue, *Node, error) {
 	if v == nil {
 		return NewNull(), &Node{Type: "null"}, nil

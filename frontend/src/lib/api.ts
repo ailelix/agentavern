@@ -19,7 +19,9 @@ import type {
 	Persona,
 	PresetEntry,
 	PresetItem,
-	RegexScript
+	RawStatePayload,
+	RegexScript,
+	CardScriptFull
 } from './types';
 
 export class ApiError extends Error {
@@ -312,5 +314,46 @@ export const api = {
 		}),
 	getMessageRuns: (msgId: number) => apiFetch<AgentRun[]>(`/api/messages/${msgId}/runs`),
 	getMessageState: (msgId: number) =>
-		apiFetch<MessageStatePayload | null>(`/api/messages/${msgId}/state`)
+		apiFetch<MessageStatePayload | null>(`/api/messages/${msgId}/state`),
+	getMessageRawState: (msgId: number) =>
+		apiFetch<RawStatePayload>(`/api/messages/${msgId}/state/raw`),
+	putMessageRawState: (msgId: number, data: Record<string, unknown>) =>
+		apiFetch<RawStatePayload>(`/api/messages/${msgId}/state/raw`, {
+			method: 'PUT',
+			body: JSON.stringify({ data })
+		}),
+
+	getVariables: (scope: 'global' | 'character' | 'chat', owner = 0) =>
+		apiFetch<Record<string, unknown>>(`/api/variables?scope=${scope}&owner=${owner}`),
+	putVariables: (
+		scope: 'global' | 'character' | 'chat',
+		owner: number,
+		data: Record<string, unknown>
+	) =>
+		apiFetch<Record<string, unknown>>(`/api/variables?scope=${scope}&owner=${owner}`, {
+			method: 'PUT',
+			body: JSON.stringify(data)
+		}),
+
+	appendChatMessage: (chatId: number, role: 'user' | 'assistant' | 'system', content: string) =>
+		apiFetch<ChatMessage>(`/api/chats/${chatId}/messages`, {
+			method: 'POST',
+			body: JSON.stringify({ role, content })
+		}),
+
+	generateCompatText: (
+		chatId: number,
+		req: {
+			mode: 'generate' | 'raw';
+			user_input?: string;
+			prompts?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+		}
+	) =>
+		apiFetch<{ text: string }>(`/api/chats/${chatId}/generate`, {
+			method: 'POST',
+			body: JSON.stringify(req)
+		}),
+
+	listCharacterScripts: (charId: number) =>
+		apiFetch<CardScriptFull[]>(`/api/characters/${charId}/scripts`)
 };

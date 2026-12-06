@@ -428,6 +428,152 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	return out, nil
 }
 
+// PromptMessage represents a raw prompt message passed to Generate(mode="raw").
+type PromptMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// GenerateRequest configures a tool-free, non-persisted generation call for compat scripts.
+type GenerateRequest struct {
+	Mode      string          `json:"mode"` // "generate" | "raw"
+	UserInput string          `json:"user_input"`
+	Prompts   []PromptMessage `json:"prompts"`
+}
+
+// Generate performs a single-step, tool-free generation without persisting messages or runs.
+func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateRequest) (string, error) {
+	mode := strings.TrimSpace(req.Mode)
+	if mode != "generate" && mode != "raw" {
+		return "", fmt.Errorf("invalid generate mode %q", mode)
+	}
+
+	genCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	var conn *model.Connection
+	var llmReq llm.Request
+
+	if mode == "generate" {
+		tc, err := s.loadTurnContext(genCtx, chatID)
+		if err != nil {
+			return "", err
+		}
+		conn = tc.conn
+
+		var branch []model.Message
+		if tc.chat.CurrentLeafID != nil {
+			b, bErr := s.store.Branch(genCtx, *tc.chat.CurrentLeafID)
+			if bErr != nil {
+				return "", fmt.Errorf("load branch: %w", bErr)
+			}
+			branch = b
+		}
+		var activeMem *model.MemoryVersion
+		if tc.chat.CurrentLeafID != nil {
+			m, mErr := s.loadActiveMemory(genCtx, *tc.chat.CurrentLeafID)
+			if mErr != nil {
+				return "", mErr
+			}
+			activeMem = m
+		}
+		rawWindow := memory.RawWindow(branch, activeMem)
+		if strings.TrimSpace(req.UserInput) != "" {
+			rawWindow = append(rawWindow, model.Message{
+				Role:    "user",
+				Content: model.LongText(req.UserInput),
+			})
+		}
+
+		ws, err := s.loadWorkingState(genCtx, tc.char.ID, tc.stateSchema, branch)
+		if err != nil {
+			return "", err
+		}
+		var initData *state.OrderedValue
+		if ws != nil && ws.HasState() {
+			initData = ws.InitialData
+		}
+		renderFn, err := s.buildRenderer(genCtx, tc.chat.ID, initData)
+		if err != nil {
+			return "", err
+		}
+		built, err := s.resolveBuildFunc()(prompt.Input{
+			Character: tc.char,
+			Persona:   tc.persona,
+			Preset:    tc.preset,
+			Lore:      tc.lore,
+			Regex:     tc.regexes,
+			Branch:    rawWindow,
+			Memory:    activeMem,
+			StateView: agent.FormatStatePrompt(ws),
+			Render:    renderFn,
+		})
+		if err != nil {
+			return "", fmt.Errorf("build prompt: %w", err)
+		}
+		llmReq = built.Request
+	} else {
+		var err error
+		conn, err = s.loadMainConnection(genCtx)
+		if err != nil {
+			return "", err
+		}
+		if _, err := s.store.GetChat(genCtx, chatID); err != nil {
+			return "", fmt.Errorf("load chat: %w", err)
+		}
+		msgs := make([]llm.Message, 0, len(req.Prompts)+1)
+		for _, pm := range req.Prompts {
+			role := strings.TrimSpace(pm.Role)
+			if role != "system" && role != "user" && role != "assistant" {
+				return "", fmt.Errorf("invalid prompt role %q", pm.Role)
+			}
+			msgs = append(msgs, llm.Message{
+				Role:  role,
+				Parts: []llm.Part{{Text: pm.Content}},
+			})
+		}
+		if strings.TrimSpace(req.UserInput) != "" {
+			msgs = append(msgs, llm.Message{
+				Role:  "user",
+				Parts: []llm.Part{{Text: req.UserInput}},
+			})
+		}
+		if len(msgs) == 0 {
+			return "", errors.New("raw mode requires prompts or user_input")
+		}
+		llmReq = llm.Request{Messages: msgs}
+	}
+
+	evCh, err := s.resolveRunFunc()(genCtx, conn, llmReq, nil, 1, "none")
+	if err != nil {
+		return "", sanitizeConnError(err, conn.APIKey)
+	}
+
+	var out strings.Builder
+	for ev := range evCh {
+		switch ev.Kind {
+		case llm.EventText:
+			out.WriteString(ev.Text)
+		case llm.EventError:
+			return "", sanitizeConnError(ev.Err, conn.APIKey)
+		case llm.EventDone:
+			return out.String(), nil
+		}
+	}
+	return out.String(), nil
+}
+
+func sanitizeConnError(err error, apiKey string) error {
+	if err == nil || apiKey == "" {
+		return err
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, apiKey) {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
+}
+
 type turnContext struct {
 	chat             *model.Chat
 	char             *model.Character

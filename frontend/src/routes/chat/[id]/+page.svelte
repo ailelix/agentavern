@@ -662,6 +662,7 @@
 									{:else}
 										<FrameBlock
 											frame={seg.frame}
+											chatId={chat.id}
 											floor={msg.floor}
 											{depth}
 											renderDepth={chat.display?.render_depth ?? 5}

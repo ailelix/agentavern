@@ -5,6 +5,7 @@
 
 	interface Props {
 		frame: ExtractedFrame;
+		chatId: number;
 		floor: number;
 		depth: number;
 		renderDepth: number;
@@ -14,6 +15,7 @@
 
 	let {
 		frame,
+		chatId,
 		floor,
 		depth,
 		renderDepth,
@@ -154,7 +156,7 @@ window.addEventListener('unhandledrejection', function(e) {
 
 	onMount(() => {
 		if (frame.kind === 'html') {
-			void ensureCompatLoaded().then(() => {
+			void ensureCompatLoaded(chatId).then(() => {
 				compatReady = true;
 			});
 		}

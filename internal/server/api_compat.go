@@ -1,0 +1,370 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"github.com/ailelix/AgenTavern/internal/chat"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/state"
+)
+
+func parseVariableScopeOwner(c *gin.Context) (string, uint64, bool) {
+	scope := strings.TrimSpace(c.Query("scope"))
+	switch scope {
+	case "global":
+		rawOwner := strings.TrimSpace(c.Query("owner"))
+		if rawOwner == "" {
+			return scope, 0, true
+		}
+		id, err := strconv.ParseUint(rawOwner, 10, 64)
+		if err != nil {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "无效的 owner 参数")
+			return "", 0, false
+		}
+		return scope, id, true
+	case "character", "chat":
+		rawOwner := strings.TrimSpace(c.Query("owner"))
+		id, err := strconv.ParseUint(rawOwner, 10, 64)
+		if err != nil || id == 0 {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "character/chat 作用域必须提供有效的 owner ID")
+			return "", 0, false
+		}
+		return scope, id, true
+	default:
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "scope 只能为 global、character 或 chat")
+		return "", 0, false
+	}
+}
+
+func (s *Server) getVariables(c *gin.Context) {
+	scope, ownerID, ok := parseVariableScopeOwner(c)
+	if !ok {
+		return
+	}
+	raw, err := s.store.GetVariables(c.Request.Context(), scope, ownerID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
+}
+
+func (s *Server) putVariables(c *gin.Context) {
+	scope, ownerID, ok := parseVariableScopeOwner(c)
+	if !ok {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 4<<20))
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
+		return
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "变量请求体必须是 JSON 对象")
+		return
+	}
+	var check map[string]any
+	if err := json.Unmarshal(trimmed, &check); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求体不是合法 JSON 对象")
+		return
+	}
+	if err := s.store.PutVariables(c.Request.Context(), scope, ownerID, json.RawMessage(trimmed)); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", trimmed)
+}
+
+func (s *Server) getMessageRawState(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	var schema *state.Schema
+	if ss, err := s.store.GetStateSchema(ctx, msg.ChatID); err == nil && ss != nil && ss.Schema.Root != nil {
+		sc := ss.Schema
+		schema = &sc
+	} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	branch, err := s.store.Branch(ctx, msg.ID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	var snapID *uint64
+	for i := len(branch) - 1; i >= 0; i-- {
+		if branch[i].StateSnapshotID != nil {
+			id := *branch[i].StateSnapshotID
+			snapID = &id
+			break
+		}
+	}
+
+	if snapID == nil {
+		c.JSON(http.StatusOK, gin.H{
+			"data":   state.NewObject(),
+			"schema": schema,
+		})
+		return
+	}
+
+	snap, err := s.store.GetSnapshotByID(ctx, *snapID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	parsed, err := state.ParseJSON([]byte(snap.Data))
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"data":   parsed,
+		"schema": schema,
+	})
+}
+
+func (s *Server) putMessageRawState(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(bytes.TrimSpace(req.Data)) == 0 {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "必须提供 data 对象")
+		return
+	}
+	parsed, err := state.ParseJSON(req.Data)
+	if err != nil || parsed.Kind != state.KindObject {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "data 必须是合法 JSON 对象")
+		return
+	}
+
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	// Merge newly introduced paths into chat StateSchema without clobbering existing metadata.
+	var existingSchema state.Schema
+	if ss, err := s.store.GetStateSchema(ctx, msg.ChatID); err == nil && ss != nil {
+		existingSchema = ss.Schema
+	} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	mergedSchema := state.MergeInferred(existingSchema, parsed)
+	if err := s.store.SaveStateSchema(ctx, &model.StateSchema{
+		ChatID: msg.ChatID,
+		Schema: mergedSchema,
+	}); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	encoded, err := json.Marshal(parsed)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	// Copy-on-write snapshot semantics: only overwrite if owned exclusively by this message.
+	overwriteInPlace := false
+	if msg.StateSnapshotID != nil {
+		if snap, err := s.store.GetSnapshotByID(ctx, *msg.StateSnapshotID); err == nil && snap.MessageID == msg.ID {
+			if refs, cErr := s.store.CountSnapshotRefs(ctx, msg.ChatID, snap.ID); cErr == nil && refs <= 1 {
+				overwriteInPlace = true
+			}
+		}
+	}
+
+	if overwriteInPlace {
+		if err := s.store.UpdateSnapshot(ctx, *msg.StateSnapshotID, model.LongText(encoded)); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+	} else {
+		newSnap := &model.StateSnapshot{
+			ChatID:    msg.ChatID,
+			MessageID: msg.ID,
+			Data:      model.LongText(encoded),
+		}
+		if err := s.store.SaveSnapshot(ctx, newSnap); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+		if err := s.store.UpdateMessageSnapshot(ctx, msg.ID, &newSnap.ID); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"data":   parsed,
+		"schema": mergedSchema,
+	})
+}
+
+func (s *Server) appendChatMessage(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	if role != "user" && role != "assistant" && role != "system" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "role 只能为 user、assistant 或 system")
+		return
+	}
+
+	ctx := c.Request.Context()
+	ch, err := s.store.GetChat(ctx, chatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	var snapID *uint64
+	if ch.CurrentLeafID != nil {
+		branch, err := s.store.Branch(ctx, *ch.CurrentLeafID)
+		if err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+		for i := len(branch) - 1; i >= 0; i-- {
+			if branch[i].StateSnapshotID != nil {
+				id := *branch[i].StateSnapshotID
+				snapID = &id
+				break
+			}
+		}
+	}
+
+	msg := &model.Message{
+		ChatID:          ch.ID,
+		ParentID:        ch.CurrentLeafID,
+		Role:            role,
+		Content:         model.LongText(req.Content),
+		Status:          "committed",
+		StateSnapshotID: snapID,
+	}
+	if err := s.store.AppendMessage(ctx, msg); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	dto, err := s.buildSingleMessageDTO(ctx, ch.ID, *msg)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, dto)
+}
+
+func (s *Server) generateChatText(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req chat.GenerateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	if req.Mode != "generate" && req.Mode != "raw" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "mode 只能为 generate 或 raw")
+		return
+	}
+	if req.Mode == "raw" && len(req.Prompts) == 0 && strings.TrimSpace(req.UserInput) == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "raw 模式必须提供 prompts 或 user_input")
+		return
+	}
+
+	text, err := s.chat.Generate(c.Request.Context(), chatID, req)
+	if err != nil {
+		if strings.Contains(err.Error(), "invalid prompt role") || strings.Contains(err.Error(), "raw mode requires") {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
+			return
+		}
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"text": text})
+}
+
+type cardScriptFullDTO struct {
+	ID          uint64          `json:"id"`
+	CharacterID uint64          `json:"character_id"`
+	Name        string          `json:"name"`
+	Content     string          `json:"content"`
+	Enabled     bool            `json:"enabled"`
+	Buttons     json.RawMessage `json:"buttons"`
+	IsMVUBundle bool            `json:"is_mvu_bundle"`
+	IsMVUZod    bool            `json:"is_mvu_zod"`
+}
+
+func (s *Server) listCharacterScripts(c *gin.Context) {
+	charID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetCharacter(ctx, charID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	scripts, err := s.store.ListCardScriptsWithContent(ctx, charID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]cardScriptFullDTO, len(scripts))
+	for i, sc := range scripts {
+		buttons := sc.Buttons
+		if len(bytes.TrimSpace(buttons)) == 0 {
+			buttons = json.RawMessage("[]")
+		}
+		out[i] = cardScriptFullDTO{
+			ID:          sc.ID,
+			CharacterID: sc.CharacterID,
+			Name:        sc.Name,
+			Content:     string(sc.Content),
+			Enabled:     sc.Enabled,
+			Buttons:     buttons,
+			IsMVUBundle: sc.IsMVUBundle,
+			IsMVUZod:    sc.IsMVUZod,
+		}
+	}
+	c.JSON(http.StatusOK, out)
+}

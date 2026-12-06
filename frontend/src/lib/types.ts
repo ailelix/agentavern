@@ -49,6 +49,17 @@ export interface CardScriptSummary {
 	is_mvu_zod: boolean;
 }
 
+export interface CardScriptFull extends CardScriptSummary {
+	character_id: number;
+	content: string;
+	buttons: Array<{ name: string; visible?: boolean }>;
+}
+
+export interface RawStatePayload {
+	data: Record<string, unknown>;
+	schema: unknown;
+}
+
 export interface StateTemplateSummary {
 	field_count: number;
 	tuple_count: number;

@@ -101,6 +101,10 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/characters", s.listCharacters)
 	api.GET("/characters/:id", s.getCharacter)
 	api.DELETE("/characters/:id", s.deleteCharacter)
+	api.GET("/characters/:id/scripts", s.listCharacterScripts)
+
+	api.GET("/variables", s.getVariables)
+	api.PUT("/variables", s.putVariables)
 
 	api.GET("/lorebooks/:id/entries", s.listLorebookEntries)
 	api.PATCH("/lore-entries/:id", s.patchLoreEntry)
@@ -134,6 +138,8 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.DELETE("/chats/:id", s.deleteChat)
 	api.POST("/chats/:id/send", s.sendChatMessage)
 	api.POST("/chats/:id/regenerate", s.regenerateChat)
+	api.POST("/chats/:id/messages", s.appendChatMessage)
+	api.POST("/chats/:id/generate", s.generateChatText)
 	api.GET("/chats/:id/memory", s.getChatMemory)
 	api.GET("/chats/:id/jobs/events", s.streamChatJobEvents)
 
@@ -143,6 +149,8 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.POST("/messages/:id/polish", s.polishMessage)
 	api.GET("/messages/:id/runs", s.listMessageRuns)
 	api.GET("/messages/:id/state", s.getMessageState)
+	api.GET("/messages/:id/state/raw", s.getMessageRawState)
+	api.PUT("/messages/:id/state/raw", s.putMessageRawState)
 }
 
 func (s *Server) health(c *gin.Context) {
