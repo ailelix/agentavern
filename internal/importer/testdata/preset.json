@@ -1,0 +1,116 @@
+{
+  "name": "Clean Sample Preset",
+  "prompts": [
+    {
+      "identifier": "charDescription",
+      "name": "Char Description",
+      "role": "system",
+      "content": "",
+      "marker": true
+    },
+    {
+      "identifier": "agentTask",
+      "name": "Agent Task",
+      "role": "system",
+      "content": "",
+      "marker": true
+    },
+    {
+      "identifier": "chatHistory",
+      "name": "Chat History",
+      "role": "system",
+      "content": "",
+      "marker": true
+    },
+    {
+      "identifier": "cfg-vars",
+      "name": "Config Vars",
+      "role": "system",
+      "content": "{{// setup config variables\nmulti-line comment}}{{setvar::tone::warm\nand steady}}{{setvar::style::concise}}{{trim}}",
+      "injection_position": 0
+    },
+    {
+      "identifier": "sys-before",
+      "name": "System Before",
+      "role": "system",
+      "content": "You are {{char}} talking to {{user}}. Tone: {{getvar::tone}}.",
+      "injection_position": 0
+    },
+    {
+      "identifier": "inj-depth",
+      "name": "Depth Injection Before History",
+      "role": "system",
+      "content": "Depth reminder for {{char}}.",
+      "injection_position": 1
+    },
+    {
+      "identifier": "disabled-before",
+      "name": "Disabled Before",
+      "role": "system",
+      "content": "Disabled style={{getvar::style}} dynamic={{getvar::mood}}",
+      "injection_position": 0
+    },
+    {
+      "identifier": "after-1",
+      "name": "After One",
+      "role": "user",
+      "content": "Pick {{random::a::b}} now.",
+      "injection_position": 0
+    },
+    {
+      "identifier": "prefill-assistant",
+      "name": "Assistant Prefill",
+      "role": "assistant",
+      "content": "Understood.",
+      "injection_position": 0
+    }
+  ],
+  "prompt_order": [
+    {
+      "character_id": 100001,
+      "order": [
+        { "identifier": "charDescription", "enabled": true },
+        { "identifier": "agentTask", "enabled": true },
+        { "identifier": "cfg-vars", "enabled": true },
+        { "identifier": "sys-before", "enabled": true },
+        { "identifier": "inj-depth", "enabled": true },
+        { "identifier": "disabled-before", "enabled": false },
+        { "identifier": "chatHistory", "enabled": true },
+        { "identifier": "after-1", "enabled": true },
+        { "identifier": "prefill-assistant", "enabled": true }
+      ]
+    }
+  ],
+  "extensions": {
+    "regex_scripts": [
+      {
+        "scriptName": "TrimOldFloors",
+        "findRegex": "/.*/s",
+        "replaceString": "",
+        "trimStrings": [],
+        "placement": [2],
+        "markdownOnly": false,
+        "promptOnly": true,
+        "minDepth": 5,
+        "maxDepth": null,
+        "disabled": false,
+        "runOnEdit": false,
+        "substituteRegex": 0
+      },
+      {
+        "scriptName": "FormatDialogue",
+        "findRegex": "/\"([^\"]+)\"/g",
+        "replaceString": "「$1」",
+        "trimStrings": [],
+        "placement": [2],
+        "markdownOnly": true,
+        "promptOnly": false,
+        "minDepth": null,
+        "maxDepth": 2,
+        "disabled": false,
+        "runOnEdit": true,
+        "substituteRegex": 0
+      }
+    ]
+  }
+}
