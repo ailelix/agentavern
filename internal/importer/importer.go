@@ -255,6 +255,11 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 		}
 	}
 
+	if ptRep, ptWarns := buildPTReport(loreEntries, nil); ptRep != nil {
+		rb.report.PromptTemplate = ptRep
+		rb.addWarnings(ptWarns...)
+	}
+
 	report := rb.build()
 	if lbModel != nil {
 		lbModel.Report = report
@@ -337,6 +342,10 @@ func (im *Importer) importPreset(ctx context.Context, filename string, data []by
 	}
 
 	regexModels := toModelRegexScripts("preset", 0, p.RegexScripts)
+	if ptRep, ptWarns := buildPTReport(nil, entryModels); ptRep != nil {
+		rb.report.PromptTemplate = ptRep
+		rb.addWarnings(ptWarns...)
+	}
 	report := rb.build()
 
 	presetModel := &model.Preset{
@@ -390,6 +399,10 @@ func (im *Importer) importLorebook(ctx context.Context, filename string, data []
 		}
 	}
 
+	if ptRep, ptWarns := buildPTReport(entryModels, nil); ptRep != nil {
+		rb.report.PromptTemplate = ptRep
+		rb.addWarnings(ptWarns...)
+	}
 	report := rb.build()
 	lbModel := &model.Lorebook{
 		Name:    name,
@@ -488,4 +501,109 @@ func processPTInitialVariables(entries []model.LoreEntry, isMVU bool) (*model.St
 		Schema:  state.Infer(merged),
 		Initial: model.LongText(initialBytes),
 	}, warnings
+}
+
+func buildPTReport(lore []model.LoreEntry, preset []model.PresetEntry) (*model.PTReport, []string) {
+	type bucket struct {
+		feature  string
+		handling string
+		entries  []string
+	}
+	order := []string{}
+	buckets := map[string]*bucket{}
+	add := func(feature, handling, entryTitle string) {
+		key := handling + ":" + feature
+		b, ok := buckets[key]
+		if !ok {
+			b = &bucket{feature: feature, handling: handling}
+			buckets[key] = b
+			order = append(order, key)
+		}
+		if entryTitle != "" {
+			b.entries = append(b.entries, entryTitle)
+		}
+	}
+
+	hiddenRender := 0
+	for _, e := range lore {
+		pt := prompt.ParsePT(e.Title, e.Content)
+		if e.HasEJS || strings.Contains(pt.Body, "<%") {
+			add("EJS 模板", "兼容", e.Title)
+		}
+		if pt.Activate {
+			add("@@activate", "兼容", e.Title)
+		}
+		if pt.DontActivate {
+			add("@@dont_activate", "兼容", e.Title)
+		}
+		if pt.AlwaysEnabled {
+			add("@@always_enabled", "兼容", e.Title)
+		}
+		if pt.IfExpr != "" {
+			add("@@if", "兼容", e.Title)
+		}
+		if pt.Preprocess {
+			add("@@preprocessing / [Preprocessing]", "兼容", e.Title)
+		}
+		if pt.GenerateBefore {
+			add("@@generate_before / [GENERATE:BEFORE]", "兼容", e.Title)
+		}
+		if pt.GenerateAfter {
+			add("@@generate_after / [GENERATE:AFTER]", "兼容", e.Title)
+		}
+		if pt.Preload {
+			add("@@preload", "兼容", e.Title)
+		}
+		if pt.OnlyPreload {
+			add("@@only_preload", "兼容", e.Title)
+		}
+		if pt.DontPreload {
+			add("@@dont_preload", "兼容", e.Title)
+		}
+		if pt.Private {
+			add("@@private", "兼容", e.Title)
+		}
+		if pt.Initial {
+			add("[InitialVariables] / @@initial_variables", "已转换", e.Title)
+		}
+		if pt.Inject != nil {
+			add("@INJECT", "已转换", e.Title)
+		}
+		if pt.Generate.Mode == "index" {
+			add("[GENERATE:{idx}]", "已转换", e.Title)
+		}
+		if pt.Generate.Mode == "regex" {
+			add("[GENERATE:REGEX]", "已转换", e.Title)
+		}
+		if pt.Render {
+			hiddenRender++
+			add("楼层渲染 ([RENDER]/@@render_*/@@iframe/@@message_formatting)", "暂不显示", e.Title)
+		}
+	}
+	for _, e := range preset {
+		if e.HasEJS || strings.Contains(e.Content, "<%") {
+			add("预设 EJS 模板", "兼容", e.Name)
+		}
+	}
+
+	if len(order) == 0 && hiddenRender == 0 {
+		return nil, nil
+	}
+	rep := &model.PTReport{
+		HiddenRenderCount: hiddenRender,
+		Features:          make([]model.PTFeature, 0, len(order)),
+	}
+	for _, k := range order {
+		b := buckets[k]
+		rep.Features = append(rep.Features, model.PTFeature{
+			Feature:  b.feature,
+			Handling: b.handling,
+			Entries:  b.entries,
+		})
+	}
+	var warns []string
+	if hiddenRender > 0 {
+		warns = append(warns, fmt.Sprintf("楼层渲染条目暂不显示（%d 条）", hiddenRender))
+	}
+	return rep, warns
 }

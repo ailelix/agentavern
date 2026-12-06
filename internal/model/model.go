@@ -39,6 +39,20 @@ type ImportReport struct {
 	AssistantEntries  []string   `json:"assistant_entries,omitempty"`
 	DroppedRegex      []string   `json:"dropped_regex,omitempty"`
 	MVU               *MVUReport `json:"mvu,omitempty"`
+	PromptTemplate    *PTReport  `json:"prompt_template,omitempty"`
+}
+
+// PTFeature records a recognized ST-Prompt-Template feature and how AgenTavern handles it.
+type PTFeature struct {
+	Feature  string   `json:"feature"`
+	Handling string   `json:"handling"` // "兼容" | "已转换" | "暂不显示"
+	Entries  []string `json:"entries,omitempty"`
+}
+
+// PTReport summarizes Prompt Template features detected during import.
+type PTReport struct {
+	Features          []PTFeature `json:"features,omitempty"`
+	HiddenRenderCount int         `json:"hidden_render_count,omitempty"`
 }
 
 // MVUReport summarizes MVU signals and categorized entries/scripts found on a card.
