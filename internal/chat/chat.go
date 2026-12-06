@@ -3,6 +3,7 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
+	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
@@ -113,6 +115,33 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 		return nil, fmt.Errorf("create chat: %w", err)
 	}
 
+	var initStateData *state.OrderedValue
+	tpl, err := s.store.GetStateTemplate(ctx, ch.ID)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("load state template: %w", err)
+	}
+	if tpl != nil {
+		schema := tpl.Schema.Clone()
+		rawInitial := strings.TrimSpace(string(tpl.Initial))
+		if rawInitial == "" {
+			rawInitial = "{}"
+		}
+		data, err := state.ParseJSON([]byte(rawInitial))
+		if err != nil {
+			return nil, fmt.Errorf("parse initial state: %w", err)
+		}
+		if ops := tpl.GreetingOverrides[greeting]; len(ops) > 0 {
+			data, schema, _ = state.Apply(data, schema, ops)
+		}
+		if err := s.store.SaveStateSchema(ctx, &model.StateSchema{
+			ChatID: chat.ID,
+			Schema: schema,
+		}); err != nil {
+			return nil, fmt.Errorf("save state schema: %w", err)
+		}
+		initStateData = data
+	}
+
 	if greetingText != "" {
 		msg := &model.Message{
 			ChatID:  chat.ID,
@@ -122,6 +151,23 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 		}
 		if err := s.store.AppendMessage(ctx, msg); err != nil {
 			return nil, fmt.Errorf("append greeting: %w", err)
+		}
+		if initStateData != nil {
+			snapBytes, err := json.Marshal(initStateData)
+			if err != nil {
+				return nil, fmt.Errorf("marshal initial state: %w", err)
+			}
+			snap := &model.StateSnapshot{
+				ChatID:    chat.ID,
+				MessageID: msg.ID,
+				Data:      model.LongText(snapBytes),
+			}
+			if err := s.store.SaveSnapshot(ctx, snap); err != nil {
+				return nil, fmt.Errorf("save initial snapshot: %w", err)
+			}
+			if err := s.store.UpdateMessageSnapshot(ctx, msg.ID, &snap.ID); err != nil {
+				return nil, fmt.Errorf("link greeting snapshot: %w", err)
+			}
 		}
 		chat.CurrentLeafID = &msg.ID
 	}
@@ -148,16 +194,26 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string) (<-chan 
 		return nil, err
 	}
 
+	var userSnapID *uint64
+	if turnCtx.chat.CurrentLeafID != nil {
+		branch, err := s.store.Branch(ctx, *turnCtx.chat.CurrentLeafID)
+		if err != nil {
+			return nil, fmt.Errorf("load branch snapshot: %w", err)
+		}
+		userSnapID = latestSnapshotID(branch)
+	}
+
 	// Apply storage-side user regex (placement 1, promptSide=false) before persisting.
 	userRules := prompt.Select(turnCtx.regexes, 1, false)
 	storedText := prompt.ApplyScripts(userRules, text, 0, turnCtx.macros)
 
 	userMsg := &model.Message{
-		ChatID:   turnCtx.chat.ID,
-		ParentID: turnCtx.chat.CurrentLeafID,
-		Role:     "user",
-		Content:  model.LongText(storedText),
-		Status:   "committed",
+		ChatID:          turnCtx.chat.ID,
+		ParentID:        turnCtx.chat.CurrentLeafID,
+		Role:            "user",
+		Content:         model.LongText(storedText),
+		Status:          "committed",
+		StateSnapshotID: userSnapID,
 	}
 	if err := s.store.AppendMessage(ctx, userMsg); err != nil {
 		return nil, fmt.Errorf("append user message: %w", err)
@@ -280,6 +336,7 @@ type turnContext struct {
 	macros        prompt.Macros
 	maxSteps      int
 	reviewEnabled bool
+	stateSchema   *state.Schema
 }
 
 func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnContext, error) {
@@ -360,6 +417,14 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		reviewEnabled = lower == "true" || lower == "1"
 	}
 
+	var stateSchema *state.Schema
+	if ss, err := s.store.GetStateSchema(ctx, chat.ID); err == nil {
+		sc := ss.Schema.Clone()
+		stateSchema = &sc
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("load state schema: %w", err)
+	}
+
 	return &turnContext{
 		chat:          chat,
 		char:          char,
@@ -371,6 +436,7 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		macros:        prompt.Macros{Char: char.Name, User: userName},
 		maxSteps:      maxSteps,
 		reviewEnabled: reviewEnabled,
+		stateSchema:   stateSchema,
 	}, nil
 }
 
@@ -399,6 +465,11 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 		return nil, fmt.Errorf("load branch: %w", err)
 	}
 
+	ws, err := s.loadWorkingState(ctx, tc.char.ID, tc.stateSchema, branch)
+	if err != nil {
+		return nil, err
+	}
+
 	out := make(chan Event, 64)
 	go func() {
 		defer mu.Unlock()
@@ -420,11 +491,50 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			MaxSteps:      tc.maxSteps,
 			ReviewEnabled: tc.reviewEnabled,
 			Macros:        tc.macros,
+			State:         ws,
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
 		})
 	}()
 	return out, nil
+}
+
+func (s *Service) loadWorkingState(ctx context.Context, charID uint64, schema *state.Schema, branch []model.Message) (*agent.WorkingState, error) {
+	if schema == nil || schema.Root == nil {
+		return nil, nil
+	}
+	baseSnapID := latestSnapshotID(branch)
+	var data *state.OrderedValue
+	if baseSnapID != nil {
+		snap, err := s.store.GetSnapshotByID(ctx, *baseSnapID)
+		if err != nil {
+			return nil, fmt.Errorf("load state snapshot %d: %w", *baseSnapID, err)
+		}
+		parsed, err := state.ParseJSON([]byte(snap.Data))
+		if err != nil {
+			return nil, fmt.Errorf("parse state snapshot %d: %w", *baseSnapID, err)
+		}
+		data = parsed
+	} else if tpl, err := s.store.GetStateTemplate(ctx, charID); err == nil && strings.TrimSpace(string(tpl.Initial)) != "" {
+		parsed, err := state.ParseJSON([]byte(tpl.Initial))
+		if err != nil {
+			return nil, fmt.Errorf("parse fallback initial state: %w", err)
+		}
+		data = parsed
+	} else {
+		data = &state.OrderedValue{Kind: state.KindObject}
+	}
+	return agent.NewWorkingState(data, *schema, baseSnapID), nil
+}
+
+func latestSnapshotID(branch []model.Message) *uint64 {
+	for i := len(branch) - 1; i >= 0; i-- {
+		if branch[i].StateSnapshotID != nil {
+			id := *branch[i].StateSnapshotID
+			return &id
+		}
+	}
+	return nil
 }
 
 func (s *Service) resolveRunFunc() agent.RunFunc {

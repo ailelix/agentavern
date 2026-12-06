@@ -64,6 +64,7 @@ type TurnInput struct {
 	MaxSteps      int
 	ReviewEnabled bool
 	Macros        prompt.Macros
+	State         *WorkingState
 }
 
 type stepSummary struct {
@@ -273,9 +274,42 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		ToolEvents: model.LongText(toolEventsJSON),
 		Status:     "committed",
 	}
+	if in.State != nil && !in.State.Dirty && in.State.BaseSnapshotID != nil {
+		assistantMsg.StateSnapshotID = in.State.BaseSnapshotID
+	}
 	if err := in.Store.AppendMessage(ctx, assistantMsg); err != nil {
 		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
 		return
+	}
+	if in.State != nil && in.State.HasState() && (in.State.Dirty || in.State.BaseSnapshotID == nil) {
+		snapBytes, err := in.State.MarshalData()
+		if err != nil {
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			return
+		}
+		snap := &model.StateSnapshot{
+			ChatID:    in.Chat.ID,
+			MessageID: assistantMsg.ID,
+			Data:      model.LongText(snapBytes),
+		}
+		if err := in.Store.SaveSnapshot(ctx, snap); err != nil {
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			return
+		}
+		if err := in.Store.UpdateMessageSnapshot(ctx, assistantMsg.ID, &snap.ID); err != nil {
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			return
+		}
+		assistantMsg.StateSnapshotID = &snap.ID
+		if in.State.SchemaChanged {
+			if err := in.Store.SaveStateSchema(ctx, &model.StateSchema{
+				ChatID: in.Chat.ID,
+				Schema: in.State.Schema,
+			}); err != nil {
+				finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+				return
+			}
+		}
 	}
 
 	stepsBytes, _ := json.Marshal(turnRunSteps{

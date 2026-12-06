@@ -36,6 +36,15 @@ func (s *Store) SaveStateSchema(ctx context.Context, ss *model.StateSchema) erro
 	}).Create(ss).Error
 }
 
+// GetStateSchema loads the StateSchema for chatID.
+func (s *Store) GetStateSchema(ctx context.Context, chatID uint64) (*model.StateSchema, error) {
+	var ss model.StateSchema
+	if err := s.db.WithContext(ctx).Where("chat_id = ?", chatID).First(&ss).Error; err != nil {
+		return nil, err
+	}
+	return &ss, nil
+}
+
 // SaveSnapshot creates a StateSnapshot record.
 func (s *Store) SaveSnapshot(ctx context.Context, snap *model.StateSnapshot) error {
 	return s.db.WithContext(ctx).Create(snap).Error
@@ -48,6 +57,23 @@ func (s *Store) GetSnapshot(ctx context.Context, messageID uint64) (*model.State
 		return nil, err
 	}
 	return &snap, nil
+}
+
+// GetSnapshotByID loads a StateSnapshot by its primary key ID.
+func (s *Store) GetSnapshotByID(ctx context.Context, id uint64) (*model.StateSnapshot, error) {
+	var snap model.StateSnapshot
+	if err := s.db.WithContext(ctx).First(&snap, id).Error; err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+// UpdateSnapshot overwrites the Data payload of an existing StateSnapshot.
+func (s *Store) UpdateSnapshot(ctx context.Context, id uint64, data model.LongText) error {
+	return s.db.WithContext(ctx).
+		Model(&model.StateSnapshot{}).
+		Where("id = ?", id).
+		Update("data", data).Error
 }
 
 // GetVariables returns the variable bag JSON for (scope, ownerID), or "{}" when absent.

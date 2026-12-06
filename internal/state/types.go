@@ -29,3 +29,38 @@ type PatchOp struct {
 	Key   json.RawMessage `json:"key,omitempty"`
 	Value json.RawMessage `json:"value,omitempty"`
 }
+
+// Clone returns a deep copy of Schema.
+func (s Schema) Clone() Schema {
+	if s.Root == nil {
+		return Schema{}
+	}
+	return Schema{Root: s.Root.Clone()}
+}
+
+// Clone returns a deep copy of Node.
+func (n *Node) Clone() *Node {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	if n.Required != nil {
+		cp.Required = append([]string(nil), n.Required...)
+	}
+	if n.Order != nil {
+		cp.Order = append([]string(nil), n.Order...)
+	}
+	if n.Template != nil {
+		cp.Template = append(json.RawMessage(nil), n.Template...)
+	}
+	if n.Properties != nil {
+		cp.Properties = make(map[string]*Node, len(n.Properties))
+		for k, v := range n.Properties {
+			cp.Properties[k] = v.Clone()
+		}
+	}
+	if n.Items != nil {
+		cp.Items = n.Items.Clone()
+	}
+	return &cp
+}

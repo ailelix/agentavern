@@ -102,3 +102,11 @@ func (s *Store) UpdateMessageContent(ctx context.Context, messageID uint64, cont
 		Where("id = ?", messageID).
 		Update("content", content).Error
 }
+
+// UpdateMessageSnapshot updates a message's StateSnapshotID.
+func (s *Store) UpdateMessageSnapshot(ctx context.Context, messageID uint64, snapshotID *uint64) error {
+	return s.db.WithContext(ctx).
+		Model(&model.Message{}).
+		Where("id = ?", messageID).
+		Update("state_snapshot_id", snapshotID).Error
+}
