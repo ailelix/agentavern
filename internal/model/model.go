@@ -1,0 +1,295 @@
+// Package model defines all GORM persistence models and schema migration.
+package model
+
+import (
+	"encoding/json"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
+
+	"github.com/ailelix/AgenTavern/internal/state"
+)
+
+// LongText maps to longtext on MySQL (whose text is capped at 64KB) and text elsewhere.
+type LongText string
+
+// GormDataType returns the generic GORM data type.
+func (LongText) GormDataType() string { return "text" }
+
+// GormDBDataType returns the dialect-specific column type for migrations.
+func (LongText) GormDBDataType(db *gorm.DB, _ *schema.Field) string {
+	if db.Dialector.Name() == "mysql" {
+		return "longtext"
+	}
+	return "text"
+}
+
+// MacroHit records a non-static macro encountered during import.
+type MacroHit struct {
+	Location string `json:"location"`
+	Macro    string `json:"macro"`
+}
+
+// ImportReport captures warnings and transformation details produced during import.
+type ImportReport struct {
+	Warnings          []string   `json:"warnings,omitempty"`
+	UnsupportedMacros []MacroHit `json:"unsupported_macros,omitempty"`
+	SkippedMarkers    []string   `json:"skipped_markers,omitempty"`
+	AssistantEntries  []string   `json:"assistant_entries,omitempty"`
+	DroppedRegex      []string   `json:"dropped_regex,omitempty"`
+	MVU               *MVUReport `json:"mvu,omitempty"`
+}
+
+// MVUReport summarizes MVU signals and categorized entries/scripts found on a card.
+type MVUReport struct {
+	Signals             []string `json:"signals,omitempty"`
+	InitVarEntries      []string `json:"init_var_entries,omitempty"`
+	RuleEntries         []string `json:"rule_entries,omitempty"`
+	OutputFormatEntries []string `json:"output_format_entries,omitempty"`
+	BundleScripts       []string `json:"bundle_scripts,omitempty"`
+	ZodScripts          []string `json:"zod_scripts,omitempty"`
+}
+
+type Character struct {
+	ID                      uint64       `gorm:"primaryKey"`
+	CreatedAt               time.Time
+	UpdatedAt               time.Time
+	Name                    string       `gorm:"size:255"`
+	Description             string       `gorm:"type:text"`
+	Personality             string       `gorm:"type:text"`
+	Scenario                string       `gorm:"type:text"`
+	FirstMes                string       `gorm:"type:text"`
+	AltGreetings            []string     `gorm:"serializer:json;type:text"`
+	MesExample              string       `gorm:"type:text"`
+	SystemPrompt            string       `gorm:"type:text"`
+	PostHistoryInstructions string       `gorm:"type:text"`
+	CreatorNotes            string       `gorm:"type:text"`
+	Tags                    []string     `gorm:"serializer:json;type:text"`
+	AvatarPath              string       `gorm:"size:512"`
+	SourceFormat            string       `gorm:"size:32"`
+	RawJSON                 LongText     `gorm:"type:text"`
+	LorebookID              *uint64      `gorm:"index"`
+	FooterWidget            string       `gorm:"size:255"`
+	Report                  ImportReport `gorm:"serializer:json;type:text"`
+}
+
+type Lorebook struct {
+	ID          uint64       `gorm:"primaryKey"`
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	Name        string       `gorm:"size:255"`
+	CharacterID *uint64      `gorm:"index"`
+	RawJSON     LongText     `gorm:"type:text"`
+	Report      ImportReport `gorm:"serializer:json;type:text"`
+}
+
+type LoreEntry struct {
+	ID            uint64   `gorm:"primaryKey"`
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	LorebookID    uint64   `gorm:"index"`
+	SourceUID     int
+	Title         string   `gorm:"size:512"`
+	Content       string   `gorm:"type:text"`
+	Keys          []string `gorm:"serializer:json;type:text"`
+	SecondaryKeys []string `gorm:"serializer:json;type:text"`
+	Constant      bool
+	Enabled       bool
+	Zone          string   `gorm:"size:32"` // prefix | tail | search
+	Order         int
+	HasEJS        bool
+	MVURole       string   `gorm:"size:32"` // "" | initvar | rule | output_format
+}
+
+type Preset struct {
+	ID        uint64       `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Name      string       `gorm:"size:255"`
+	RawJSON   LongText     `gorm:"type:text"`
+	Report    ImportReport `gorm:"serializer:json;type:text"`
+}
+
+type PresetEntry struct {
+	ID           uint64 `gorm:"primaryKey"`
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	PresetID     uint64 `gorm:"index"`
+	Identifier   string `gorm:"size:255"`
+	Name         string `gorm:"size:512"`
+	Content      string `gorm:"type:text"`
+	Enabled      bool
+	Order        int
+	Zone         string `gorm:"size:32"` // before | after
+	OriginalRole string `gorm:"size:32"`
+	HasEJS       bool
+}
+
+type RegexScript struct {
+	ID              uint64   `gorm:"primaryKey"`
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	Scope           string   `gorm:"size:32;index:idx_regex_scope_owner"` // global | preset | character
+	OwnerID         uint64   `gorm:"index:idx_regex_scope_owner"`
+	Name            string   `gorm:"size:255"`
+	FindRegex       string   `gorm:"type:text"`
+	ReplaceString   string   `gorm:"type:text"`
+	TrimStrings     []string `gorm:"serializer:json;type:text"`
+	Placement       []int    `gorm:"serializer:json;type:text"`
+	DisplayOnly     bool
+	PromptOnly      bool
+	MinDepth        *int
+	MaxDepth        *int
+	Disabled        bool
+	RunOnEdit       bool
+	SubstituteRegex int
+	Order           int
+}
+
+type Persona struct {
+	ID          uint64 `gorm:"primaryKey"`
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	Name        string `gorm:"size:255"`
+	Description string `gorm:"type:text"`
+	AvatarPath  string `gorm:"size:512"`
+	IsDefault   bool
+}
+
+type CardScript struct {
+	ID          uint64          `gorm:"primaryKey"`
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	CharacterID uint64          `gorm:"index"`
+	Name        string          `gorm:"size:255"`
+	Content     LongText        `gorm:"type:text"`
+	Enabled     bool
+	Buttons     json.RawMessage `gorm:"serializer:json;type:text"`
+	Raw         json.RawMessage `gorm:"serializer:json;type:text"`
+	IsMVUBundle bool
+	IsMVUZod    bool
+}
+
+type StateTemplate struct {
+	ID                uint64                    `gorm:"primaryKey"`
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	CharacterID       uint64                    `gorm:"uniqueIndex"`
+	Schema            state.Schema              `gorm:"serializer:json;type:text"`
+	Initial           LongText                  `gorm:"type:text"`
+	GreetingOverrides map[int][]state.PatchOp   `gorm:"serializer:json;type:text"`
+}
+
+type Chat struct {
+	ID            uint64  `gorm:"primaryKey"`
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	CharacterID   uint64  `gorm:"index"`
+	PersonaID     *uint64 `gorm:"index"`
+	Title         string  `gorm:"size:255"`
+	CurrentLeafID *uint64
+}
+
+type Message struct {
+	ID              uint64  `gorm:"primaryKey"`
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	ChatID          uint64  `gorm:"index"`
+	ParentID        *uint64 `gorm:"index"`
+	Role            string  `gorm:"size:32"` // user | assistant | system
+	Content         LongText `gorm:"type:text"`
+	Status          string  `gorm:"size:32"` // draft | committed
+	Scratch         LongText `gorm:"type:text"`
+	ToolEvents      LongText `gorm:"type:text"`
+	StateSnapshotID *uint64
+	MemoryVersionID *uint64
+}
+
+type StateSchema struct {
+	ID        uint64       `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	ChatID    uint64       `gorm:"uniqueIndex"`
+	Schema    state.Schema `gorm:"serializer:json;type:text"`
+}
+
+type StateSnapshot struct {
+	ID        uint64   `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	ChatID    uint64   `gorm:"index"`
+	MessageID uint64   `gorm:"index"`
+	Data      LongText `gorm:"type:text"`
+}
+
+type VariableBag struct {
+	ID        uint64   `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Scope     string   `gorm:"size:32;uniqueIndex:idx_var_scope_owner"` // global | character | chat
+	OwnerID   uint64   `gorm:"uniqueIndex:idx_var_scope_owner"`
+	Data      LongText `gorm:"type:text"`
+}
+
+type MemoryVersion struct {
+	ID              uint64   `gorm:"primaryKey"`
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	ChatID          uint64   `gorm:"index"`
+	AnchorMessageID uint64   `gorm:"index"`
+	Abstract        LongText `gorm:"type:text"`
+	Profiles        LongText `gorm:"type:text"`
+	Relationships   LongText `gorm:"type:text"`
+	Timeline        LongText `gorm:"type:text"`
+	Items           LongText `gorm:"type:text"`
+}
+
+type Connection struct {
+	ID        uint64         `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Name      string         `gorm:"size:255"`
+	Provider  string         `gorm:"size:32"` // openai_chat | openai_responses | anthropic | gemini
+	BaseURL   string         `gorm:"size:512"`
+	APIKey    string         `gorm:"size:512" json:"-"`
+	Model     string         `gorm:"size:255"`
+	Params    map[string]any `gorm:"serializer:json;type:text"`
+}
+
+type Setting struct {
+	ID        uint64 `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Key       string `gorm:"size:191;uniqueIndex"`
+	Value     string `gorm:"type:text"`
+}
+
+// TokenUsage records token consumption for an AgentRun.
+type TokenUsage struct {
+	Input      int64 `json:"input"`
+	Output     int64 `json:"output"`
+	CacheRead  int64 `json:"cache_read"`
+	CacheWrite int64 `json:"cache_write"`
+	Reasoning  int64 `json:"reasoning"`
+}
+
+type AgentRun struct {
+	ID        uint64     `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	ChatID    uint64     `gorm:"index"`
+	MessageID *uint64    `gorm:"index"`
+	Kind      string     `gorm:"size:32"` // turn | polish | fix | compaction | state_extract | memory_update
+	Status    string     `gorm:"size:32"`
+	Error     string     `gorm:"type:text"`
+	Steps     LongText   `gorm:"type:text"`
+	Usage     TokenUsage `gorm:"serializer:json;type:text"`
+}
+
+type SchemaVersion struct {
+	ID        uint64 `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Version   int
+}
