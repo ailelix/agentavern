@@ -29,12 +29,13 @@ func ScanKeywordsWithRender(branch []model.Message, lore []model.LoreEntry, rend
 
 // ScanKeywordsWithMacros behaves like ScanKeywordsWithRender and expands static/dynamic macros before EJS rendering.
 func ScanKeywordsWithMacros(branch []model.Message, lore []model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error)) *llm.ToolStep {
-	return ScanKeywordsWithPT(branch, lore, macros, render, nil)
+	return ScanKeywordsWithPT(branch, nil, lore, macros, render, nil)
 }
 
 // ScanKeywordsWithPT executes PT preprocessing, scans keywords (including preprocessing output),
 // evaluates @@if, and merges activewi activations into a synthetic lore_read ToolStep.
-func ScanKeywordsWithPT(branch []model.Message, lore []model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), ptRT *prompt.PTRuntime) *llm.ToolStep {
+// When dedupWindow is non-nil, only ToolEvents inside dedupWindow count as already loaded; nil defaults to branch.
+func ScanKeywordsWithPT(branch, dedupWindow []model.Message, lore []model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), ptRT *prompt.PTRuntime) *llm.ToolStep {
 	if len(branch) == 0 || len(lore) == 0 {
 		return nil
 	}
@@ -58,7 +59,10 @@ func ScanKeywordsWithPT(branch []model.Message, lore []model.LoreEntry, macros p
 	}
 	scanText := strings.ToLower(scanBuf.String())
 
-	alreadyLoaded := CollectLoadedLoreIDs(branch)
+	if dedupWindow == nil {
+		dedupWindow = branch
+	}
+	alreadyLoaded := CollectLoadedLoreIDs(dedupWindow)
 
 	var matched []model.LoreEntry
 	matchedIDs := make(map[uint64]bool)
@@ -278,20 +282,35 @@ func CollectLoadedLoreIDs(branch []model.Message) map[uint64]bool {
 			continue
 		}
 		for _, step := range te.Steps {
-			for _, call := range step.Calls {
-				if call.Name != "lore_read" {
-					continue
-				}
-				var args struct {
-					ID uint64 `json:"id"`
-				}
-				if err := json.Unmarshal(call.Input, &args); err == nil && args.ID > 0 {
-					loaded[args.ID] = true
+			collectLoreIDsFromStep(step, loaded)
+		}
+	}
+	return loaded
+}
+
+func collectLoreIDsFromStep(step llm.ToolStep, loaded map[uint64]bool) {
+	if loaded == nil {
+		return
+	}
+	for _, call := range step.Calls {
+		if call.Name != "lore_read" {
+			continue
+		}
+		var args struct {
+			ID  uint64   `json:"id"`
+			IDS []uint64 `json:"ids"`
+		}
+		if err := json.Unmarshal(call.Input, &args); err == nil {
+			if args.ID > 0 {
+				loaded[args.ID] = true
+			}
+			for _, id := range args.IDS {
+				if id > 0 {
+					loaded[id] = true
 				}
 			}
 		}
 	}
-	return loaded
 }
 
 func anyKeyHit(lowerText string, keys []string) bool {

@@ -156,9 +156,10 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	if in.PromptBranch != nil {
 		rawWindow = in.PromptBranch
 	}
+	var kwStep *llm.ToolStep
 	var kwPlaceholder *model.Message
 	var kwSummary *stepSummary
-	if kwStep := ScanKeywordsWithPT(in.Branch, in.Lore, staticMacros, renderFn, ptRT); kwStep != nil {
+	if kwStep = ScanKeywordsWithPT(in.Branch, rawWindow, in.Lore, staticMacros, renderFn, ptRT); kwStep != nil {
 		retainedSteps = append(retainedSteps, *kwStep)
 		kwTools, kwCalls := buildCallSummaries(kwStep.Calls, kwStep.Results)
 		kwSummary = &stepSummary{
@@ -209,6 +210,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		return
 	}
 
+	effectiveWindow := rawWindow
 	if in.MaxContextTokens > 0 {
 		fixedTokens := memory.EstimateTokens(built.Prefix) +
 			memory.EstimateTokens(memory.Format(in.Memory)) +
@@ -250,6 +252,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					emit(Event{Kind: "error", Err: fmt.Errorf("rebuild truncated prompt: %w", err)})
 					return
 				}
+				effectiveWindow = trimmed
 			}
 		}
 	}
@@ -268,6 +271,8 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
 	defer cancel()
 
+	inContext := collectInContextLoreIDs(effectiveWindow, kwStep, in.Lore, ptRT, renderFn)
+
 	tb := &Toolbox{
 		Character:    in.Character,
 		Lore:         in.Lore,
@@ -275,6 +280,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		State:        in.State,
 		StaticMacros: staticMacros,
 		Render:       renderFn,
+		InContext:    inContext,
 	}
 	mainTools := tb.MainTurnTools()
 
@@ -807,4 +813,47 @@ func dropOldestTurn(w []model.Message) ([]model.Message, bool) {
 		return w, false
 	}
 	return w[i:], true
+}
+
+func collectInContextLoreIDs(rawWindow []model.Message, kwStep *llm.ToolStep, lore []model.LoreEntry, ptRT *prompt.PTRuntime, render func(string) (string, error)) map[uint64]bool {
+	inCtx := CollectLoadedLoreIDs(rawWindow)
+	if kwStep != nil {
+		collectLoreIDsFromStep(*kwStep, inCtx)
+	}
+	for i, e := range lore {
+		if e.ID == 0 {
+			continue
+		}
+		pt := ptMetaFor(ptRT, i, e)
+		if pt.Render || pt.Initial || pt.OnlyPreload || pt.DontActivate {
+			continue
+		}
+		if pt.Generate.Mode == "regex" || (pt.Inject != nil && pt.Inject.Mode == "regex") {
+			continue
+		}
+		if !(e.Enabled || pt.AlwaysEnabled) {
+			continue
+		}
+		if !(e.Constant || pt.Activate) {
+			continue
+		}
+		if pt.IfExpr != "" && (ptRT == nil || !ptRT.EvalIf(i)) {
+			continue
+		}
+		if pt.GenerateBefore || pt.GenerateAfter {
+			continue
+		}
+		zone := e.Zone
+		if pt.Activate && zone == "search" && (e.Position == 0 || e.Position == 1) {
+			zone = "prefix"
+		}
+		if zone != "prefix" {
+			continue
+		}
+		if e.HasEJS && render == nil {
+			continue
+		}
+		inCtx[e.ID] = true
+	}
+	return inCtx
 }

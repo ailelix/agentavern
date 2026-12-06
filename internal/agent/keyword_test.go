@@ -106,7 +106,7 @@ func TestScanKeywordsWithPTPreprocessingAndActiveWI(t *testing.T) {
 	rt := prompt.NewPTRuntime(r, "", lore, prompt.StaticMacros{})
 	branch := []model.Message{{ID: 1, Role: "user", Content: "hi"}}
 
-	step := ScanKeywordsWithPT(branch, lore, prompt.StaticMacros{}, r.Render, rt)
+	step := ScanKeywordsWithPT(branch, nil, lore, prompt.StaticMacros{}, r.Render, rt)
 	if step == nil || len(step.Results) != 2 {
 		t.Fatalf("expected 2 pseudo-calls (keyword from preprocessing + activewi), got %+v", step)
 	}
@@ -143,7 +143,7 @@ func TestScanKeywordsWithPTRegexMatchedMessage(t *testing.T) {
 		{ID: 2, Role: "user", Content: "This is URGENT news"},
 	}
 
-	step := ScanKeywordsWithPT(branch, lore, prompt.StaticMacros{}, r.Render, rt)
+	step := ScanKeywordsWithPT(branch, nil, lore, prompt.StaticMacros{}, r.Render, rt)
 	if step == nil || len(step.Results) != 2 {
 		t.Fatalf("expected 2 regex pseudo-calls, got %+v", step)
 	}
@@ -152,5 +152,40 @@ func TestScanKeywordsWithPTRegexMatchedMessage(t *testing.T) {
 	}
 	if step.Results[1].Output != "assistant:Hello traveler" && step.Results[1].Output != "INJ_RE:assistant:Hello traveler" {
 		t.Fatalf("unexpected @INJECT regex output: %q", step.Results[1].Output)
+	}
+}
+
+func TestScanKeywordsReloadsEntryOutsideRawWindow(t *testing.T) {
+	prevEvents, _ := json.Marshal(llm.ToolEvents{
+		Steps: []llm.ToolStep{{
+			Calls: []llm.ToolCall{{
+				ID:    "call_old",
+				Name:  "lore_read",
+				Input: json.RawMessage(`{"ids":[1,2]}`),
+			}},
+		}},
+	})
+	branch := []model.Message{
+		{ID: 1, Role: "assistant", Content: "Old compacted turn.", ToolEvents: model.LongText(prevEvents)},
+		{ID: 2, Role: "assistant", Content: "Recent reply."},
+		{ID: 3, Role: "user", Content: "The dragon flies over the harbor."},
+	}
+	lore := []model.LoreEntry{
+		{ID: 1, Title: "Dragon", Keys: []string{"dragon"}, Zone: "search", Enabled: true, Order: 1, Content: "Red dragon."},
+		{ID: 2, Title: "Harbor", Keys: []string{"harbor"}, Zone: "search", Enabled: true, Order: 2, Content: "Busy harbor."},
+	}
+
+	// If whole branch is checked, both ID 1 and ID 2 are skipped.
+	if full := ScanKeywords(branch, lore); full != nil {
+		t.Fatalf("expected nil when full branch includes ids [1,2], got %+v", full)
+	}
+
+	// Only rawWindow (branch[1:]) is checked for dedup: entries loaded only outside rawWindow must reload.
+	step := ScanKeywordsWithPT(branch, branch[1:], lore, prompt.StaticMacros{}, nil, nil)
+	if step == nil || len(step.Calls) != 2 {
+		t.Fatalf("expected 2 reloaded keyword calls outside rawWindow, got %+v", step)
+	}
+	if step.Calls[0].ID != "kw_3_1" || step.Calls[1].ID != "kw_3_2" {
+		t.Fatalf("unexpected call IDs: %+v", step.Calls)
 	}
 }

@@ -474,3 +474,111 @@ func TestRunPolishInPlaceAndRecordsOriginal(t *testing.T) {
 
 // Sanity check that prompt.Build accepts keyword placeholder branch directly.
 var _ = prompt.Build
+
+func TestTurnLoreInContextAndOutsideRawWindow(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, baseLore, chat, conn := setupTurnTest(t)
+
+	// Add a constant prefix entry to verify constant prefix entries are also marked in-context.
+	prefixEntry := model.LoreEntry{
+		ID:         999,
+		LorebookID: baseLore[0].LorebookID,
+		Title:      "World Rules",
+		Content:    "Always active prefix rule.",
+		Enabled:    true,
+		Constant:   true,
+		Zone:       "prefix",
+		Order:      0,
+	}
+	lore := append(baseLore, prefixEntry)
+
+	marshalRead := func(id uint64) model.LongText {
+		in, _ := json.Marshal(struct {
+			ID uint64 `json:"id"`
+		}{ID: id})
+		b, _ := json.Marshal(llm.ToolEvents{
+			Steps: []llm.ToolStep{{
+				Calls: []llm.ToolCall{{
+					ID:    "read_call",
+					Name:  "lore_read",
+					Input: in,
+				}},
+			}},
+		})
+		return model.LongText(b)
+	}
+
+	// Old turn (outside raw window) loaded baseLore[0].ID ("Clocktower").
+	u0 := &model.Message{ChatID: chat.ID, Role: "user", Content: "Old turn.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u0)
+	a0 := &model.Message{ChatID: chat.ID, ParentID: &u0.ID, Role: "assistant", Content: "Old reply.", ToolEvents: marshalRead(baseLore[0].ID), Status: "committed"}
+	_ = st.AppendMessage(ctx, a0)
+
+	// Recent turn (inside raw window) loaded baseLore[1].ID ("Harbor").
+	u1 := &model.Message{ChatID: chat.ID, ParentID: &a0.ID, Role: "user", Content: "Recent turn.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u1)
+	a1 := &model.Message{ChatID: chat.ID, ParentID: &u1.ID, Role: "assistant", Content: "Recent reply.", ToolEvents: marshalRead(baseLore[1].ID), Status: "committed"}
+	_ = st.AppendMessage(ctx, a1)
+
+	u2 := &model.Message{ChatID: chat.ID, ParentID: &a1.ID, Role: "user", Content: "Next turn.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u2)
+
+	fullBranch, _ := st.Branch(ctx, u2.ID)
+	promptBranch := fullBranch[2:] // excludes u0, a0
+
+	var readWinOut, readPrefixOut, readOutOfWin1, readOutOfWin2 string
+	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 4)
+		go func() {
+			defer close(out)
+			var readTool llm.Tool
+			for _, tl := range tools {
+				if tl.Name == "lore_read" {
+					readTool = tl
+					break
+				}
+			}
+			marshalID := func(id uint64) json.RawMessage {
+				b, _ := json.Marshal(struct {
+					ID uint64 `json:"id"`
+				}{ID: id})
+				return b
+			}
+			readWinOut, _ = readTool.Execute(context.Background(), marshalID(lore[1].ID))
+			readPrefixOut, _ = readTool.Execute(context.Background(), marshalID(lore[2].ID))
+			readOutOfWin1, _ = readTool.Execute(context.Background(), marshalID(lore[0].ID))
+			readOutOfWin2, _ = readTool.Execute(context.Background(), marshalID(lore[0].ID))
+
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Done."}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false, Text: "Done."}
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	RunTurn(ctx, TurnInput{
+		Store:        st,
+		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:        fakeRun,
+		Chat:         chat,
+		Character:    ch,
+		Lore:         lore,
+		Branch:       fullBranch,
+		PromptBranch: promptBranch,
+		Connection:   conn,
+		ParentMsgID:  u2.ID,
+	}, func(Event) {})
+
+	if !strings.Contains(readWinOut, "已在上文中，无需重复读取") {
+		t.Fatalf("expected in-window lore_read to return notice, got %q", readWinOut)
+	}
+	if !strings.Contains(readPrefixOut, "已在上文中，无需重复读取") {
+		t.Fatalf("expected constant prefix lore_read to return notice, got %q", readPrefixOut)
+	}
+	if readOutOfWin1 != "Silver clocktower." {
+		t.Fatalf("expected out-of-window lore_read to return full content, got %q", readOutOfWin1)
+	}
+	if !strings.Contains(readOutOfWin2, "已在上文中，无需重复读取") {
+		t.Fatalf("expected second read of same entry in same turn to return notice, got %q", readOutOfWin2)
+	}
+}

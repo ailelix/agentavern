@@ -208,3 +208,60 @@ func TestLoreKeywordAndReadWithEJSRenderer(t *testing.T) {
 		t.Fatalf("expected rendered lore_read output, got %q", readOut)
 	}
 }
+
+func TestLoreReadBatchAndInContextNotice(t *testing.T) {
+	tb := &Toolbox{
+		Lore: []model.LoreEntry{
+			{ID: 1, Title: "Ancient City", Keys: []string{"city"}, Content: "Stone towers.", Enabled: true},
+			{ID: 2, Title: "Clocktower", Keys: []string{"tower"}, Content: "Silver bell.", Enabled: true},
+			{ID: 3, Title: "Harbor", Keys: []string{"harbor"}, Content: "Busy docks.", Enabled: true},
+		},
+	}
+	readTool := tb.loreReadTool()
+	searchTool := tb.loreSearchTool()
+
+	// Validation: empty or >8 ids rejected.
+	if _, err := readTool.Execute(context.Background(), json.RawMessage(`{}`)); err == nil {
+		t.Fatal("expected error for empty lore_read input")
+	}
+	if _, err := readTool.Execute(context.Background(), json.RawMessage(`{"ids":[1,2,3,4,5,6,7,8,9]}`)); err == nil {
+		t.Fatal("expected error for >8 ids")
+	}
+
+	// Batch read concatenates in order with 【#id 标题】 headers.
+	batchOut, err := readTool.Execute(context.Background(), json.RawMessage(`{"ids":[2,1]}`))
+	if err != nil {
+		t.Fatalf("batch lore_read failed: %v", err)
+	}
+	wantPrefix := "【#2 Clocktower】\nSilver bell.\n\n【#1 Ancient City】\nStone towers."
+	if batchOut != wantPrefix {
+		t.Fatalf("batchOut = %q, want %q", batchOut, wantPrefix)
+	}
+
+	// Re-reading an already-read entry returns the in-context notice instead of full content.
+	dupOut, err := readTool.Execute(context.Background(), json.RawMessage(`{"id":1}`))
+	if err != nil {
+		t.Fatalf("duplicate lore_read failed: %v", err)
+	}
+	if dupOut != "#1「Ancient City」已在上文中，无需重复读取。" {
+		t.Fatalf("dupOut = %q, want in-context notice", dupOut)
+	}
+
+	// Unread entry still returns full content.
+	freshOut, err := readTool.Execute(context.Background(), json.RawMessage(`{"id":3}`))
+	if err != nil {
+		t.Fatalf("fresh lore_read failed: %v", err)
+	}
+	if freshOut != "Busy docks." {
+		t.Fatalf("freshOut = %q, want Busy docks.", freshOut)
+	}
+
+	// lore_search annotates entries already in context.
+	searchOut, err := searchTool.Execute(context.Background(), json.RawMessage(`{"query":"tower"}`))
+	if err != nil {
+		t.Fatalf("lore_search failed: %v", err)
+	}
+	if !strings.Contains(searchOut, "[2] Clocktower（已在上文）：") {
+		t.Fatalf("expected （已在上文） annotation in lore_search, got %q", searchOut)
+	}
+}

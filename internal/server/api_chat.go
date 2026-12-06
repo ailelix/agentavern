@@ -977,13 +977,28 @@ func summarizeToolStep(c llm.ToolCall, r llm.ToolResult, loreTitles map[uint64]s
 	switch c.Name {
 	case "lore_read":
 		var args struct {
-			ID uint64 `json:"id"`
+			ID  uint64   `json:"id"`
+			IDS []uint64 `json:"ids"`
 		}
-		if json.Unmarshal(c.Input, &args) == nil && args.ID > 0 {
-			if title := loreTitles[args.ID]; title != "" {
-				return "lore_read：" + title
+		if json.Unmarshal(c.Input, &args) == nil {
+			var labels []string
+			addLabel := func(id uint64) {
+				if id == 0 {
+					return
+				}
+				if title := loreTitles[id]; title != "" {
+					labels = append(labels, title)
+				} else {
+					labels = append(labels, fmt.Sprintf("#%d", id))
+				}
 			}
-			return fmt.Sprintf("lore_read：#%d", args.ID)
+			addLabel(args.ID)
+			for _, id := range args.IDS {
+				addLabel(id)
+			}
+			if len(labels) > 0 {
+				return "lore_read：" + strings.Join(labels, "、")
+			}
 		}
 	case "lore_search", "history_search":
 		var args struct {

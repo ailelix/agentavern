@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/ailelix/AgenTavern/internal/dice"
@@ -19,6 +20,7 @@ import (
 const (
 	maxLoreSearchResults    = 8
 	maxLoreFallbackTitles   = 50
+	maxLoreReadBatch        = 8
 	maxHistorySearchResults = 10
 	maxHistoryReadCount     = 20
 	maxHistoryReadRunes     = 12000
@@ -32,10 +34,33 @@ type Toolbox struct {
 	State        *WorkingState
 	StaticMacros prompt.StaticMacros
 	Render       func(tpl string) (string, error)
+	InContext    map[uint64]bool
 	Draft        *string
 	Committed    bool
 	OnEdit       func(oldText, newText string)
+	mu           sync.Mutex
 	randIntN     func(n int) int // optional test hook; defaults to rand.IntN
+}
+
+func (tb *Toolbox) isInContext(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	return tb.InContext[id]
+}
+
+func (tb *Toolbox) markInContext(id uint64) {
+	if id == 0 {
+		return
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	if tb.InContext == nil {
+		tb.InContext = make(map[uint64]bool)
+	}
+	tb.InContext[id] = true
 }
 
 // MainTurnTools returns the tools exposed during the main narrative generation loop.
@@ -110,15 +135,19 @@ func (tb *Toolbox) loreSearchTool() llm.Tool {
 				if !(e.Enabled || pt.AlwaysEnabled) {
 					continue
 				}
+				tag := ""
+				if tb.isInContext(e.ID) {
+					tag = "（已在上文）"
+				}
 				if len(allTitles) < maxLoreFallbackTitles {
-					allTitles = append(allTitles, fmt.Sprintf("[%d] %s", e.ID, e.Title))
+					allTitles = append(allTitles, fmt.Sprintf("[%d] %s%s", e.ID, e.Title, tag))
 				}
 				if q == "" {
 					continue
 				}
 				if loreMatches(e, q) {
 					if len(hits) < maxLoreSearchResults {
-						hits = append(hits, fmt.Sprintf("[%d] %s：%s", e.ID, e.Title, truncateRunes(pt.Body, 80)))
+						hits = append(hits, fmt.Sprintf("[%d] %s%s：%s", e.ID, e.Title, tag, truncateRunes(pt.Body, 80)))
 					}
 				}
 			}
@@ -152,24 +181,83 @@ func loreMatches(e model.LoreEntry, lowerQuery string) bool {
 func (tb *Toolbox) loreReadTool() llm.Tool {
 	return llm.Tool{
 		Name:        "lore_read",
-		Description: "按世界书条目 ID 读取完整正文内容。",
-		Schema:      json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer","description":"世界书条目 ID"}},"required":["id"]}`),
+		Description: "按世界书条目 ID 读取完整正文内容，支持单条（id）或批量（ids，最多 8 条）。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer","description":"单条世界书条目 ID"},"ids":{"type":"array","items":{"type":"integer"},"maxItems":8,"description":"批量读取的世界书条目 ID 列表（最多 8 个）"}}}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			var args struct {
-				ID int `json:"id"`
+				ID  int   `json:"id"`
+				IDS []int `json:"ids"`
 			}
 			if err := json.Unmarshal(input, &args); err != nil {
 				return "", fmt.Errorf("参数格式错误：%v", err)
 			}
-			if args.ID <= 0 {
+			if args.ID < 0 {
 				return "", errors.New("参数 id 必须为正整数")
 			}
-			for _, e := range tb.Lore {
-				if e.ID == uint64(args.ID) {
-					return renderLoreEntryWithMacros(e, tb.StaticMacros, tb.Render, true), nil
+			if len(args.IDS) > maxLoreReadBatch {
+				return "", fmt.Errorf("参数 ids 最多支持 %d 个条目", maxLoreReadBatch)
+			}
+			for _, id := range args.IDS {
+				if id <= 0 {
+					return "", errors.New("参数 ids 中的每个条目必须为正整数")
 				}
 			}
-			return "", fmt.Errorf("未找到 ID 为 %d 的世界书条目", args.ID)
+
+			var targetIDs []uint64
+			seen := make(map[uint64]bool)
+			if args.ID > 0 {
+				uid := uint64(args.ID)
+				seen[uid] = true
+				targetIDs = append(targetIDs, uid)
+			}
+			for _, id := range args.IDS {
+				uid := uint64(id)
+				if !seen[uid] {
+					seen[uid] = true
+					targetIDs = append(targetIDs, uid)
+				}
+			}
+			if len(targetIDs) == 0 {
+				return "", errors.New("请提供 id 或 ids（正整数）")
+			}
+			if len(targetIDs) > maxLoreReadBatch {
+				return "", fmt.Errorf("单次最多读取 %d 个条目", maxLoreReadBatch)
+			}
+
+			byID := make(map[uint64]model.LoreEntry, len(tb.Lore))
+			for _, e := range tb.Lore {
+				byID[e.ID] = e
+			}
+
+			if len(targetIDs) == 1 {
+				id := targetIDs[0]
+				e, ok := byID[id]
+				if !ok {
+					return "", fmt.Errorf("未找到 ID 为 %d 的世界书条目", id)
+				}
+				if tb.isInContext(e.ID) {
+					return fmt.Sprintf("#%d「%s」已在上文中，无需重复读取。", e.ID, e.Title), nil
+				}
+				tb.markInContext(e.ID)
+				return renderLoreEntryWithMacros(e, tb.StaticMacros, tb.Render, true), nil
+			}
+
+			parts := make([]string, 0, len(targetIDs))
+			for _, id := range targetIDs {
+				e, ok := byID[id]
+				if !ok {
+					parts = append(parts, fmt.Sprintf("【#%d】未找到该世界书条目。", id))
+					continue
+				}
+				if tb.isInContext(e.ID) {
+					parts = append(parts, fmt.Sprintf("【#%d %s】\n#%d「%s」已在上文中，无需重复读取。", e.ID, e.Title, e.ID, e.Title))
+					continue
+				}
+				tb.markInContext(e.ID)
+				body := renderLoreEntryWithMacros(e, tb.StaticMacros, tb.Render, true)
+				parts = append(parts, fmt.Sprintf("【#%d %s】\n%s", e.ID, e.Title, body))
+			}
+			return strings.Join(parts, "\n\n"), nil
 		},
 	}
 }
