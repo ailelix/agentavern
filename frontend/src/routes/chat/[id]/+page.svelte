@@ -35,9 +35,10 @@
 	let editContent = $state('');
 	let savingEdit = $state(false);
 
-	// /fix prompt box
-	let fixTargetId = $state<number | null>(null);
-	let fixInstruction = $state('');
+	// /polish & /fix prompt box
+	let promptMsgId = $state<number | null>(null);
+	let promptMode = $state<'polish' | 'fix'>('polish');
+	let promptInstruction = $state('');
 
 	// AgentRun details per message
 	let runsByMsg = $state<Record<number, AgentRun[] | 'loading'>>({});
@@ -423,11 +424,22 @@
 		void runSSEStream('regenerate', `/api/chats/${chat.id}/regenerate`, undefined);
 	}
 
-	function handlePolish(m: ChatMessage, instruction = '') {
+	function openPolishBox(m: ChatMessage, mode: 'polish' | 'fix') {
+		if (promptMsgId === m.id && promptMode === mode) {
+			promptMsgId = null;
+			return;
+		}
+		promptMsgId = m.id;
+		promptMode = mode;
+		promptInstruction = '';
+	}
+
+	function handlePolish(m: ChatMessage, mode: 'polish' | 'fix', instruction = '') {
 		if (!chat || generating) return;
-		fixTargetId = null;
-		fixInstruction = '';
-		const body = instruction ? { instruction } : {};
+		if (mode === 'fix' && !instruction.trim()) return;
+		promptMsgId = null;
+		promptInstruction = '';
+		const body = { mode, instruction: instruction.trim() };
 		lastRetryAction = () => {
 			void runSSEStream('polish', `/api/messages/${m.id}/polish`, body, undefined, m);
 		};
@@ -645,34 +657,37 @@
 								{#if msg.floor > 0}
 									<button type="button" class="small" onclick={handleRegenerate}>重新生成</button>
 								{/if}
-								<button type="button" class="small" onclick={() => handlePolish(msg)}>润色</button>
-								<button
-									type="button"
-									class="small"
-									onclick={() => {
-										fixTargetId = fixTargetId === msg.id ? null : msg.id;
-										fixInstruction = '';
-									}}
-								>
+								<button type="button" class="small" onclick={() => openPolishBox(msg, 'polish')}>
+									润色
+								</button>
+								<button type="button" class="small" onclick={() => openPolishBox(msg, 'fix')}>
 									修改…
 								</button>
 							</div>
-							{#if fixTargetId === msg.id}
+							{#if promptMsgId === msg.id}
 								<form
 									class="fix-form"
 									onsubmit={(e) => {
 										e.preventDefault();
-										if (fixInstruction.trim()) handlePolish(msg, fixInstruction.trim());
+										handlePolish(msg, promptMode, promptInstruction);
 									}}
 								>
 									<input
 										type="text"
-										bind:value={fixInstruction}
-										placeholder="输入修改要求（/fix），例如：把语气改得更克制一些"
-										required
+										bind:value={promptInstruction}
+										placeholder={promptMode === 'polish'
+											? '可选：例如 节奏更紧凑、少用比喻'
+											: '例如：第二段他的名字写错了'}
+										required={promptMode === 'fix'}
 									/>
-									<button type="submit" class="primary small">提交修改</button>
-									<button type="button" class="small" onclick={() => (fixTargetId = null)}>
+									<button
+										type="submit"
+										class="primary small"
+										disabled={promptMode === 'fix' && !promptInstruction.trim()}
+									>
+										{promptMode === 'polish' ? '开始润色' : '提交修改'}
+									</button>
+									<button type="button" class="small" onclick={() => (promptMsgId = null)}>
 										取消
 									</button>
 								</form>

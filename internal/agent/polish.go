@@ -23,25 +23,26 @@ const (
 
 // PolishInput supplies the context needed to run /polish or /fix on an existing assistant message.
 type PolishInput struct {
-	Store       *store.Store
-	Log         *slog.Logger
-	RunFn       RunFunc
-	BuildFn     BuildFunc
-	Chat        *model.Chat
-	Character   *model.Character
-	Persona     *model.Persona
-	Preset      []model.PresetEntry
-	Lore        []model.LoreEntry
-	Regex       []model.RegexScript
+	Store        *store.Store
+	Log          *slog.Logger
+	RunFn        RunFunc
+	BuildFn      BuildFunc
+	Chat         *model.Chat
+	Character    *model.Character
+	Persona      *model.Persona
+	Preset       []model.PresetEntry
+	Lore         []model.LoreEntry
+	Regex        []model.RegexScript
 	Branch       []model.Message // root -> target assistant message (inclusive)
 	PromptBranch []model.Message // raw window slice for ③ context; defaults to Branch when nil
 	Memory       *model.MemoryVersion
-	Connection  *model.Connection
-	TargetMsg   *model.Message
-	Instruction string // empty => /polish; non-empty => /fix
-	Macros      prompt.Macros
-	StateView   string
-	Render      func(tpl string) (string, error)
+	Connection   *model.Connection
+	TargetMsg    *model.Message
+	Mode         string // "polish" | "fix" (empty falls back to instruction presence)
+	Instruction  string
+	Macros       prompt.Macros
+	StateView    string
+	Render       func(tpl string) (string, error)
 }
 
 type polishEdit struct {
@@ -70,12 +71,26 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		buildFn = prompt.Build
 	}
 
+	mode := strings.TrimSpace(in.Mode)
+	rawInst := strings.TrimSpace(in.Instruction)
+	if mode == "" {
+		if rawInst == "" {
+			mode = "polish"
+		} else {
+			mode = "fix"
+		}
+	}
+
 	kind := "polish"
-	inst := strings.TrimSpace(in.Instruction)
-	if inst == "" {
-		inst = defaultPolishInst
-	} else {
+	var inst string
+	if mode == "fix" {
 		kind = "fix"
+		inst = rawInst
+	} else {
+		inst = defaultPolishInst
+		if rawInst != "" {
+			inst = defaultPolishInst + "\n\n额外要求：" + rawInst
+		}
 	}
 
 	original := string(in.TargetMsg.Content)

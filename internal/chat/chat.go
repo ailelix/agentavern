@@ -332,9 +332,20 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64) (<-chan Event, 
 	return ch, nil
 }
 
-// Polish edits an existing assistant message in place using draft tools (/polish when instruction
-// is empty, /fix otherwise).
-func (s *Service) Polish(ctx context.Context, messageID uint64, instruction string) (<-chan Event, error) {
+// Polish edits an existing assistant message in place using draft tools.
+// mode is "polish" (instruction optional) or "fix" (instruction required).
+func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instruction string) (<-chan Event, error) {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		mode = "polish"
+	}
+	if mode != "polish" && mode != "fix" {
+		return nil, fmt.Errorf("invalid polish mode %q", mode)
+	}
+	if mode == "fix" && strings.TrimSpace(instruction) == "" {
+		return nil, errors.New("chat: fix mode requires instruction")
+	}
+
 	targetMsg, err := s.store.GetMessage(ctx, messageID)
 	if err != nil {
 		return nil, fmt.Errorf("load message: %w", err)
@@ -403,6 +414,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, instruction stri
 			Memory:       activeMem,
 			Connection:   turnCtx.conn,
 			TargetMsg:    targetMsg,
+			Mode:         mode,
 			Instruction:  instruction,
 			Macros:       turnCtx.macros,
 			StateView:    agent.FormatStatePrompt(ws),

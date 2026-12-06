@@ -383,10 +383,23 @@ func (s *Server) polishMessage(c *gin.Context) {
 		return
 	}
 	var req struct {
+		Mode        string `json:"mode"`
 		Instruction string `json:"instruction"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = "polish"
+	}
+	if mode != "polish" && mode != "fix" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "mode 只能为 polish 或 fix")
+		return
+	}
+	if mode == "fix" && strings.TrimSpace(req.Instruction) == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "修改模式下必须填写修改要求")
 		return
 	}
 	msg, err := s.store.GetMessage(c.Request.Context(), msgID)
@@ -394,7 +407,7 @@ func (s *Server) polishMessage(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	evCh, err := s.chat.Polish(c.Request.Context(), msgID, req.Instruction)
+	evCh, err := s.chat.Polish(c.Request.Context(), msgID, mode, req.Instruction)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
