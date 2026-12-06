@@ -9,10 +9,14 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ailelix/AgenTavern/internal/assets"
 	"github.com/ailelix/AgenTavern/internal/conf"
 	"github.com/ailelix/AgenTavern/internal/db"
+	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/logx"
+	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/server"
+	"github.com/ailelix/AgenTavern/internal/store"
 	"github.com/ailelix/AgenTavern/web"
 )
 
@@ -27,6 +31,16 @@ func Run(ctx context.Context, cfg conf.Config) error {
 	if sqlDB, err := gdb.DB(); err == nil {
 		defer sqlDB.Close()
 	}
+	if err := model.Migrate(gdb); err != nil {
+		return fmt.Errorf("migrate database: %w", err)
+	}
+
+	assetStore, err := assets.New(cfg.Storage.Dir)
+	if err != nil {
+		return fmt.Errorf("init asset store: %w", err)
+	}
+	stStore := store.New(gdb)
+	_ = importer.New(stStore, assetStore, log)
 
 	srv := &http.Server{
 		Addr:              cfg.Server.Addr(),
