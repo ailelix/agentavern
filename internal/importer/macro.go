@@ -75,7 +75,7 @@ func FoldPreset(entries []st.PresetEntry) (out []st.PresetEntry, unsupported []m
 
 	// Pass 1: strip comments and collect {{setvar}} from enabled entries.
 	for i := range out {
-		if !out[i].Enabled {
+		if out[i].Marker || !out[i].Enabled {
 			continue
 		}
 		text := reMacroComment.ReplaceAllString(out[i].Content, "")
@@ -96,6 +96,11 @@ func FoldPreset(entries []st.PresetEntry) (out []st.PresetEntry, unsupported []m
 	}
 
 	for i := range out {
+		if out[i].Marker {
+			out[i].Content = ""
+			out[i].HasEJS = false
+			continue
+		}
 		text := out[i].Content
 		if !out[i].Enabled {
 			text = reMacroComment.ReplaceAllString(text, "")

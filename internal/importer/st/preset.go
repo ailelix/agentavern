@@ -23,10 +23,22 @@ type PresetEntry struct {
 	Name         string
 	Content      string
 	Enabled      bool
+	Marker       bool
 	Order        int
 	Zone         string // before | after
 	OriginalRole string
 	HasEJS       bool
+}
+
+var knownMarkers = map[string]bool{
+	"chatHistory":        true,
+	"worldInfoBefore":    true,
+	"worldInfoAfter":     true,
+	"charDescription":    true,
+	"charPersonality":    true,
+	"scenario":           true,
+	"personaDescription": true,
+	"dialogueExamples":   true,
 }
 
 type rawPreset struct {
@@ -79,18 +91,21 @@ func ParsePreset(data []byte) (*Preset, error) {
 
 	seenChatHistory := false
 	for idx, item := range orderItems {
-		if item.Identifier == "chatHistory" {
-			seenChatHistory = true
-			out.SkippedMarkers = append(out.SkippedMarkers, item.Identifier)
-			continue
-		}
 		p, ok := promptMap[item.Identifier]
 		if !ok {
+			if item.Identifier == "chatHistory" {
+				out.Entries = append(out.Entries, PresetEntry{
+					Identifier: item.Identifier,
+					Name:       "Chat History",
+					Enabled:    item.Enabled,
+					Marker:     true,
+					Order:      idx,
+					Zone:       "before",
+				})
+				seenChatHistory = true
+				continue
+			}
 			out.Warnings = append(out.Warnings, fmt.Sprintf("预设排序中引用的条目 %q 不存在，已跳过", item.Identifier))
-			continue
-		}
-		if p.Marker {
-			out.SkippedMarkers = append(out.SkippedMarkers, item.Identifier)
 			continue
 		}
 
@@ -99,11 +114,33 @@ func ParsePreset(data []byte) (*Preset, error) {
 			zone = "after"
 		}
 
+		isMarker := p.Marker || item.Identifier == "chatHistory"
+		if isMarker {
+			if !knownMarkers[item.Identifier] {
+				out.SkippedMarkers = append(out.SkippedMarkers, item.Identifier)
+			}
+			out.Entries = append(out.Entries, PresetEntry{
+				Identifier:   item.Identifier,
+				Name:         p.Name,
+				Content:      "",
+				Enabled:      item.Enabled,
+				Marker:       true,
+				Order:        idx,
+				Zone:         zone,
+				OriginalRole: p.Role,
+			})
+			if item.Identifier == "chatHistory" {
+				seenChatHistory = true
+			}
+			continue
+		}
+
 		out.Entries = append(out.Entries, PresetEntry{
 			Identifier:   item.Identifier,
 			Name:         p.Name,
 			Content:      p.Content,
 			Enabled:      item.Enabled,
+			Marker:       false,
 			Order:        idx,
 			Zone:         zone,
 			OriginalRole: p.Role,

@@ -159,6 +159,7 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 				Constant:      e.Constant,
 				Enabled:       e.Enabled,
 				Zone:          zone,
+				Position:      e.Position,
 				Order:         e.Order,
 			})
 		}
@@ -183,6 +184,7 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 				Constant: true,
 				Enabled:  true,
 				Zone:     "tail",
+				Position: 4,
 			})
 		}
 	}
@@ -307,7 +309,7 @@ func (im *Importer) importPreset(ctx context.Context, filename string, data []by
 
 	entryModels := make([]model.PresetEntry, len(folded))
 	for i, e := range folded {
-		if e.OriginalRole == "assistant" {
+		if !e.Marker && e.OriginalRole == "assistant" {
 			rb.report.AssistantEntries = append(rb.report.AssistantEntries, e.Name)
 			rb.addWarning(fmt.Sprintf("预设条目 %q 原为 assistant 角色（预填充），已保留文本但不作为预填充发送", e.Name))
 		}
@@ -316,6 +318,7 @@ func (im *Importer) importPreset(ctx context.Context, filename string, data []by
 			Name:         e.Name,
 			Content:      e.Content,
 			Enabled:      e.Enabled,
+			Marker:       e.Marker,
 			Order:        e.Order,
 			Zone:         e.Zone,
 			OriginalRole: e.OriginalRole,
@@ -371,6 +374,7 @@ func (im *Importer) importLorebook(ctx context.Context, filename string, data []
 			Constant:      e.Constant,
 			Enabled:       e.Enabled,
 			Zone:          zone,
+			Position:      e.Position,
 			Order:         e.Order,
 			HasEJS:        hasEJS,
 		}

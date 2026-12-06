@@ -157,16 +157,24 @@ func TestParsePresetCleanSample(t *testing.T) {
 		t.Fatalf("ParsePreset: %v", err)
 	}
 
-	wantSkipped := []string{"charDescription", "agentTask", "chatHistory"}
+	wantSkipped := []string{"agentTask"}
 	if !slices.Equal(p.SkippedMarkers, wantSkipped) {
 		t.Fatalf("SkippedMarkers = %v, want %v", p.SkippedMarkers, wantSkipped)
 	}
 
 	zones := map[string]string{}
 	roles := map[string]string{}
+	markers := map[string]bool{}
 	for _, e := range p.Entries {
 		zones[e.Identifier] = e.Zone
 		roles[e.Identifier] = e.OriginalRole
+		markers[e.Identifier] = e.Marker
+	}
+	if !markers["charDescription"] || !markers["agentTask"] || !markers["chatHistory"] {
+		t.Fatalf("expected all marker entries retained with Marker=true, got %v", markers)
+	}
+	if markers["sys-before"] || markers["after-1"] {
+		t.Fatalf("expected non-marker entries to have Marker=false")
 	}
 	if zones["cfg-vars"] != "before" || zones["sys-before"] != "before" || zones["disabled-before"] != "before" {
 		t.Fatalf("expected pre-history entries in before zone, got %v", zones)

@@ -183,8 +183,8 @@ func TestImportCleanPreset(t *testing.T) {
 	if !slices.Equal(p.Report.DroppedRegex, []string{"TrimOldFloors"}) {
 		t.Fatalf("DroppedRegex = %v", p.Report.DroppedRegex)
 	}
-	if !slices.Contains(p.Report.SkippedMarkers, "agentTask") {
-		t.Fatalf("expected agentTask in SkippedMarkers: %v", p.Report.SkippedMarkers)
+	if !slices.Equal(p.Report.SkippedMarkers, []string{"agentTask"}) {
+		t.Fatalf("SkippedMarkers = %v, want [agentTask]", p.Report.SkippedMarkers)
 	}
 
 	entries, err := stStore.ListPresetEntries(ctx, p.ID)
@@ -194,6 +194,9 @@ func TestImportCleanPreset(t *testing.T) {
 	byID := map[string]model.PresetEntry{}
 	for _, e := range entries {
 		byID[e.Identifier] = e
+	}
+	if !byID["charDescription"].Marker || !byID["chatHistory"].Marker || !byID["agentTask"].Marker {
+		t.Fatalf("expected marker entries preserved in preset_entries")
 	}
 	if byID["sys-before"].Zone != "before" || !strings.Contains(byID["sys-before"].Content, "Tone: warm\nand steady.") {
 		t.Fatalf("unexpected sys-before entry: %+v", byID["sys-before"])
@@ -316,19 +319,20 @@ func TestImportGoldenCard(t *testing.T) {
 		t.Fatalf("expected 10 lore entries, got %d", len(entries))
 	}
 	wantZones := map[int]struct {
-		zone    string
-		enabled bool
+		zone     string
+		position int
+		enabled  bool
 	}{
-		0:      {"prefix", true},
-		1:      {"prefix", true},
-		2:      {"prefix", true},
-		3:      {"prefix", true},
-		8:      {"prefix", false},
-		6:      {"tail", true},
-		7:      {"tail", true},
-		815533: {"tail", true},
-		4:      {"search", true},
-		5:      {"search", true},
+		0:      {"prefix", 0, true},
+		1:      {"prefix", 0, true},
+		2:      {"prefix", 0, true},
+		3:      {"prefix", 0, true},
+		8:      {"prefix", 0, false},
+		6:      {"tail", 4, true},
+		7:      {"tail", 4, true},
+		815533: {"tail", 4, true},
+		4:      {"search", 0, true},
+		5:      {"search", 1, true},
 	}
 	for _, e := range entries {
 		if e.HasEJS {
@@ -339,9 +343,9 @@ func TestImportGoldenCard(t *testing.T) {
 			t.Errorf("unexpected SourceUID %d", e.SourceUID)
 			continue
 		}
-		if e.Zone != w.zone || e.Enabled != w.enabled {
-			t.Errorf("entry %d: got (zone=%q, enabled=%v), want (zone=%q, enabled=%v)",
-				e.SourceUID, e.Zone, e.Enabled, w.zone, w.enabled)
+		if e.Zone != w.zone || e.Position != w.position || e.Enabled != w.enabled {
+			t.Errorf("entry %d: got (zone=%q, position=%d, enabled=%v), want (zone=%q, position=%d, enabled=%v)",
+				e.SourceUID, e.Zone, e.Position, e.Enabled, w.zone, w.position, w.enabled)
 		}
 	}
 
@@ -405,11 +409,7 @@ func TestImportGoldenPreset(t *testing.T) {
 		t.Errorf("Preset.Name = %q", p.Name)
 	}
 
-	wantMarkers := []string{
-		"personaDescription", "worldInfoBefore", "charDescription", "charPersonality",
-		"worldInfoAfter", "scenario", "dialogueExamples", "agentTask",
-		"chatHistory", "agentSystemPrompt", "agentResults",
-	}
+	wantMarkers := []string{"agentTask", "agentSystemPrompt", "agentResults"}
 	if !slices.Equal(p.Report.SkippedMarkers, wantMarkers) {
 		t.Errorf("SkippedMarkers = %v, want %v", p.Report.SkippedMarkers, wantMarkers)
 	}
@@ -418,13 +418,20 @@ func TestImportGoldenPreset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPresetEntries: %v", err)
 	}
-	if len(entries) != 51 {
-		t.Fatalf("expected 51 preset entries, got %d", len(entries))
+	if len(entries) != 62 {
+		t.Fatalf("expected 62 preset entries (51 regular + 11 markers), got %d", len(entries))
 	}
 
-	var beforeTotal, beforeEnabled, afterTotal, afterEnabled int
+	var markerCnt, beforeTotal, beforeEnabled, afterTotal, afterEnabled int
 	var foundRuleEnd, foundVarEntry bool
 	for _, e := range entries {
+		if e.Marker {
+			markerCnt++
+			if e.Content != "" {
+				t.Errorf("marker entry %q should have empty Content, got len=%d", e.Identifier, len(e.Content))
+			}
+			continue
+		}
 		switch e.Zone {
 		case "before":
 			beforeTotal++
@@ -458,6 +465,9 @@ func TestImportGoldenPreset(t *testing.T) {
 				t.Errorf("🛡️ 变量（别动） should be blank after folding, got len=%d", len(strings.TrimSpace(e.Content)))
 			}
 		}
+	}
+	if markerCnt != 11 {
+		t.Errorf("marker count = %d, want 11", markerCnt)
 	}
 	if beforeTotal != 10 || beforeEnabled != 8 || afterTotal != 41 || afterEnabled != 15 {
 		t.Errorf("zone counts = before(%d/%d) after(%d/%d), want before(10/8) after(41/15)",

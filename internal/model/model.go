@@ -97,6 +97,7 @@ type LoreEntry struct {
 	Constant      bool
 	Enabled       bool
 	Zone          string `gorm:"size:32"` // prefix | tail | search
+	Position      int
 	Order         int
 	HasEJS        bool
 	MVURole       string `gorm:"size:32"` // "" | initvar | rule | output_format
@@ -120,6 +121,7 @@ type PresetEntry struct {
 	Name         string `gorm:"size:512"`
 	Content      string `gorm:"type:text"`
 	Enabled      bool
+	Marker       bool
 	Order        int
 	Zone         string `gorm:"size:32"` // before | after
 	OriginalRole string `gorm:"size:32"`
