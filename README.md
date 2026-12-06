@@ -44,3 +44,9 @@ make backend           # 单独编译 bin/agentavern
 ```
 
 前端热更新：一个终端运行 `make dev`，另一个终端运行 `cd frontend && npm run dev`（`/api` 会代理到后端）。
+
+## 致谢与兼容说明
+
+- **JS-Slash-Runner（酒馆助手）**：本项目的同源 iframe 兼容层（`TavernHelper`、变量、`getChatMessages`/`setChatMessages`、事件总线、`generate`/`generateRaw` 等）为独立实现，仅对齐公开 API 名称与参数语义，未复制其源码或类型定义文件。
+- **Based on LittleWhiteBox by biex**（Apache-2.0）：消息显示侧正则与同源代码块切分、深度限制（`render_depth`）、`/xbgetvar` / `/xbsetvar` 等斜杠命令及兼容生成接口的设计参考并基于 LittleWhiteBox。
+- **MagVarUpdate（MVU）**：兼容 MVU 变量格式（`[value, description]` 元组、`$meta` 模板/规则）及 Zod v4 `registerMvuSchema` 精确 schema 提取；内置运行时依赖 `DOMPurify`、`jQuery`、`Lodash`、`toastr`、`yaml` 与 `zod` 均随对应许可证一同打包于 `/compat/vendor/`。
