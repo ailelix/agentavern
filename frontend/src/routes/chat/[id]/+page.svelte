@@ -2,7 +2,7 @@
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { page } from '$app/state';
 	import { api, ApiError, postSSE, subscribeJobs } from '#lib/api.ts';
-	import { compatReport } from '#lib/compatReport.ts';
+	import { compatReport, type CompatReportSnapshot } from '#lib/compatReport.ts';
 	import {
 		emitIfCompatLoaded,
 		ensureCompatLoaded,
@@ -38,8 +38,15 @@
 	let renamingTitle = $state(false);
 	let titleDraft = $state('');
 
-	// Responsive side drawer
+	// Responsive side drawer & tabs
 	let drawerOpen = $state(false);
+	let sideTab = $state<'state' | 'compat'>('state');
+	let compatSnap = $state<CompatReportSnapshot>(compatReport.snapshot());
+	let compatCopied = $state(false);
+	let unsubCompat: (() => void) | null = null;
+	let compatIssueCount = $derived(
+		compatSnap.unimplemented.length + compatSnap.errors.length + compatSnap.writeFailures.length
+	);
 
 	// Message editing
 	let editingMsgId = $state<number | null>(null);
@@ -237,6 +244,9 @@
 	}
 
 	onMount(() => {
+		unsubCompat = compatReport.subscribe((s) => {
+			compatSnap = s;
+		});
 		void loadChat();
 		if (chatId && !Number.isNaN(chatId)) {
 			unsubJobs = subscribeJobs(chatId, (jobs) => {
@@ -250,7 +260,21 @@
 		}
 	});
 
+	async function copyCompatReport() {
+		const txt = compatReport.formatAsText();
+		try {
+			await navigator.clipboard.writeText(txt);
+			compatCopied = true;
+			setTimeout(() => {
+				compatCopied = false;
+			}, 1500);
+		} catch {
+			pushCompatToast('warning', '复制失败，请检查剪贴板权限');
+		}
+	}
+
 	onDestroy(() => {
+		if (unsubCompat) unsubCompat();
 		if (unsubJobs) unsubJobs();
 		if (abortCtrl) abortCtrl.abort();
 		if (flashTimer) clearTimeout(flashTimer);
@@ -964,92 +988,189 @@
 
 	<aside class="side-panel" class:open={drawerOpen} aria-label="状态与记忆面板">
 		<div class="side-head">
-			<strong>状态与记忆</strong>
+			<strong>{sideTab === 'state' ? '状态与记忆' : '兼容性'}</strong>
 			<button type="button" class="ghost small drawer-close" onclick={() => (drawerOpen = false)}>
 				✕
 			</button>
 		</div>
 
-		{#if stateData}
+		<div class="side-tabs" role="tablist">
+			<button
+				type="button"
+				role="tab"
+				aria-selected={sideTab === 'state'}
+				class:active={sideTab === 'state'}
+				onclick={() => (sideTab = 'state')}
+			>
+				状态与记忆
+			</button>
+			<button
+				type="button"
+				role="tab"
+				aria-selected={sideTab === 'compat'}
+				class:active={sideTab === 'compat'}
+				onclick={() => (sideTab = 'compat')}
+			>
+				兼容性{#if compatIssueCount > 0} ({compatIssueCount}){/if}
+			</button>
+		</div>
+
+		{#if sideTab === 'state'}
+			{#if stateData}
+				<section class="side-section">
+					<h3>状态</h3>
+					<pre class="state-pre">{stateData.view || '（空）'}</pre>
+				</section>
+			{/if}
+
 			<section class="side-section">
-				<h3>状态</h3>
-				<pre class="state-pre">{stateData.view || '（空）'}</pre>
-			</section>
-		{/if}
+				<div class="mem-head">
+					<h3>记忆</h3>
+					{#if memoryData?.latest?.pending}
+						<span class="badge warn">待合并</span>
+					{/if}
+				</div>
 
-		<section class="side-section">
-			<div class="mem-head">
-				<h3>记忆</h3>
-				{#if memoryData?.latest?.pending}
-					<span class="badge warn">待合并</span>
-				{/if}
-			</div>
-
-			{#if memoryData?.effective}
-				{@const doc = memoryData.effective.document}
-				{#if doc.abstract}
-					<div class="mem-block">
-						<strong>摘要</strong>
-						<p>{doc.abstract}</p>
-					</div>
-				{/if}
-				{#if doc.profiles?.length}
-					<div class="mem-block">
-						<strong>人物档案</strong>
-						<ul>
-							{#each doc.profiles as p}
-								<li><strong>{p.name}</strong>：{p.traits}</li>
-							{/each}
-						</ul>
-					</div>
-				{/if}
-				{#if doc.relationships?.length}
-					<div class="mem-block">
-						<strong>人物关系</strong>
-						<ul>
-							{#each doc.relationships as r}
-								<li>{r.a} 与 {r.b}：{r.relation}</li>
-							{/each}
-						</ul>
-					</div>
-				{/if}
-				{#if doc.timeline?.length}
-					<div class="mem-block">
-						<strong>时间线大纲</strong>
-						<ul>
-							{#each doc.timeline as ch}
-								{#each ch.entries as e}
+				{#if memoryData?.effective}
+					{@const doc = memoryData.effective.document}
+					{#if doc.abstract}
+						<div class="mem-block">
+							<strong>摘要</strong>
+							<p>{doc.abstract}</p>
+						</div>
+					{/if}
+					{#if doc.profiles?.length}
+						<div class="mem-block">
+							<strong>人物档案</strong>
+							<ul>
+								{#each doc.profiles as p}
+									<li><strong>{p.name}</strong>：{p.traits}</li>
+								{/each}
+							</ul>
+						</div>
+					{/if}
+					{#if doc.relationships?.length}
+						<div class="mem-block">
+							<strong>人物关系</strong>
+							<ul>
+								{#each doc.relationships as r}
+									<li>{r.a} 与 {r.b}：{r.relation}</li>
+								{/each}
+							</ul>
+						</div>
+					{/if}
+					{#if doc.timeline?.length}
+						<div class="mem-block">
+							<strong>时间线大纲</strong>
+							<ul>
+								{#each doc.timeline as ch}
+									{#each ch.entries as e}
+										<li>
+											{#if ch.chapter}[{ch.chapter}] {/if}{e.summary}（#{e.from}–#{e.to}）
+										</li>
+									{/each}
+								{/each}
+							</ul>
+						</div>
+					{/if}
+					{#if doc.items?.length}
+						<div class="mem-block">
+							<strong>道具汇总</strong>
+							<ul>
+								{#each doc.items as it}
 									<li>
-										{#if ch.chapter}[{ch.chapter}] {/if}{e.summary}（#{e.from}–#{e.to}）
+										{it.name}{#if it.holder}（{it.holder}）{/if}{#if it.note}：{it.note}{/if}
 									</li>
 								{/each}
-							{/each}
-						</ul>
-					</div>
+							</ul>
+						</div>
+					{/if}
+				{:else}
+					<p class="muted">尚无已生效的压缩记忆。</p>
 				{/if}
-				{#if doc.items?.length}
-					<div class="mem-block">
-						<strong>道具汇总</strong>
-						<ul>
-							{#each doc.items as it}
-								<li>
-									{it.name}{#if it.holder}（{it.holder}）{/if}{#if it.note}：{it.note}{/if}
-								</li>
-							{/each}
-						</ul>
-					</div>
-				{/if}
-			{:else}
-				<p class="muted">尚无已生效的压缩记忆。</p>
-			{/if}
 
-			{#if memoryData?.latest?.pending}
-				<details class="pending-details">
-					<summary>查看最新待合并记忆</summary>
-					<pre class="state-pre">{memoryData.latest.formatted || memoryData.latest.document.abstract}</pre>
-				</details>
-			{/if}
-		</section>
+				{#if memoryData?.latest?.pending}
+					<details class="pending-details">
+						<summary>查看最新待合并记忆</summary>
+						<pre class="state-pre">{memoryData.latest.formatted || memoryData.latest.document.abstract}</pre>
+					</details>
+				{/if}
+			</section>
+		{:else}
+			<section class="side-section compat-panel">
+				<div class="compat-actions">
+					<button type="button" class="secondary small" onclick={copyCompatReport}>
+						{compatCopied ? '已复制' : '复制为文本'}
+					</button>
+					{#if compatIssueCount > 0}
+						<button type="button" class="ghost small" onclick={() => compatReport.reset()}>
+							清空
+						</button>
+					{/if}
+				</div>
+
+				{#if compatIssueCount === 0}
+					<p class="muted">当前会话未记录到兼容性问题。</p>
+				{:else}
+					<div class="compat-block">
+						<h4>未实现 API ({compatSnap.unimplemented.length})</h4>
+						{#if compatSnap.unimplemented.length === 0}
+							<p class="muted">（无）</p>
+						{:else}
+							<ul class="compat-list">
+								{#each compatSnap.unimplemented as item (`${item.card}:${item.api}`)}
+									<li>
+										<code>{item.api}</code>
+										<span class="muted">({item.card}) ×{item.count}</span>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					</div>
+
+					<div class="compat-block">
+						<h4>脚本 / iframe 错误 ({compatSnap.errors.length})</h4>
+						{#if compatSnap.errors.length === 0}
+							<p class="muted">（无）</p>
+						{:else}
+							<ul class="compat-list">
+								{#each compatSnap.errors as err, idx (idx)}
+									<li>
+										<div>
+											<strong>[{err.time}] {err.source}</strong>
+											{#if err.floor !== undefined}<span class="muted"> #{err.floor}</span>{/if}
+										</div>
+										<div class="err-msg">{err.message}</div>
+										{#if err.stack}
+											<details class="pending-details">
+												<summary>堆栈</summary>
+												<pre class="state-pre">{err.stack}</pre>
+											</details>
+										{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					</div>
+
+					<div class="compat-block">
+						<h4>写回失败 ({compatSnap.writeFailures.length})</h4>
+						{#if compatSnap.writeFailures.length === 0}
+							<p class="muted">（无）</p>
+						{:else}
+							<ul class="compat-list">
+								{#each compatSnap.writeFailures as wf, idx (idx)}
+									<li>
+										<div><strong>[{wf.time}] {wf.op}</strong></div>
+										<div class="err-msg">{wf.message}</div>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					</div>
+				{/if}
+			</section>
+		{/if}
 	</aside>
 </div>
 
@@ -1409,6 +1530,54 @@
 		cursor: pointer;
 		color: var(--warn);
 		margin-bottom: 6px;
+	}
+	.side-tabs {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 4px;
+		background: var(--bg);
+		padding: 4px;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border);
+	}
+	.side-tabs button {
+		padding: 6px 8px;
+		font-size: 13px;
+		background: transparent;
+		border: none;
+		color: var(--text-muted);
+		border-radius: 4px;
+		cursor: pointer;
+	}
+	.side-tabs button.active {
+		background: var(--surface);
+		color: var(--text);
+		font-weight: 600;
+	}
+	.compat-actions {
+		display: flex;
+		gap: 8px;
+		align-items: center;
+		margin-bottom: 12px;
+	}
+	.compat-block {
+		margin-bottom: 14px;
+	}
+	.compat-block h4 {
+		margin: 0 0 6px;
+		font-size: 13px;
+	}
+	.compat-list {
+		margin: 0;
+		padding-left: 16px;
+		font-size: 12px;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+	}
+	.err-msg {
+		color: var(--danger);
+		word-break: break-word;
 	}
 
 	@keyframes editFlash {
