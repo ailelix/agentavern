@@ -1,0 +1,383 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/state"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+func TestMVUStateLifecycleIntegration(t *testing.T) {
+	ctx := context.Background()
+
+	dsn := filepath.Join(t.TempDir(), "mvu_chat.db")
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	st := store.New(db)
+	mainConn := &model.Connection{Name: "Main", Provider: "openai_chat", APIKey: "sk-main", Model: "gpt-main"}
+	bgConn := &model.Connection{Name: "BG", Provider: "openai_chat", APIKey: "sk-bg", Model: "gpt-bg"}
+	if err := st.CreateConnection(ctx, mainConn); err != nil {
+		t.Fatalf("CreateConnection main: %v", err)
+	}
+	if err := st.CreateConnection(ctx, bgConn); err != nil {
+		t.Fatalf("CreateConnection bg: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(mainConn.ID, 10)); err != nil {
+		t.Fatalf("PutSetting main: %v", err)
+	}
+
+	cardBytes, err := os.ReadFile(filepath.Join("..", "importer", "testdata", "mvu_card.json"))
+	if err != nil {
+		t.Fatalf("read mvu_card.json: %v", err)
+	}
+	res, err := importer.New(st, nil, nil).ImportFile(ctx, "mvu_card.json", cardBytes)
+	if err != nil {
+		t.Fatalf("ImportFile: %v", err)
+	}
+
+	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// 1. Create chat with alt greeting (greeting=1): overrides applied and <UpdateVariable> stripped.
+	chatObj, err := svc.CreateChat(ctx, res.ID, nil, 1)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	if chatObj.CurrentLeafID == nil {
+		t.Fatalf("expected greeting leaf message")
+	}
+	greetMsg, err := st.GetMessage(ctx, *chatObj.CurrentLeafID)
+	if err != nil {
+		t.Fatalf("GetMessage greeting: %v", err)
+	}
+	if strings.Contains(string(greetMsg.Content), "<UpdateVariable>") || !strings.Contains(string(greetMsg.Content), "Good afternoon.") {
+		t.Fatalf("unexpected greeting content: %q", greetMsg.Content)
+	}
+	if greetMsg.StateSnapshotID == nil {
+		t.Fatalf("expected initial StateSnapshotID on greeting message")
+	}
+	greetSnap, err := st.GetSnapshotByID(ctx, *greetMsg.StateSnapshotID)
+	if err != nil {
+		t.Fatalf("GetSnapshotByID greeting: %v", err)
+	}
+	assertTuple(t, greetSnap.Data, "好感度", float64(20), "对user的好感度")
+	assertTuple(t, greetSnap.Data, "日期", "03月16日", "当前日期")
+
+	// 2. Main turn executes state_patch(好感度 -> 35), creating new snapshot keeping description.
+	var sawTailState bool
+	svc.run = func(ctx context.Context, _ *model.Connection, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		tail := lastUserTailText(req)
+		sawTailState = strings.Contains(tail, "【当前状态】") &&
+			strings.Contains(tail, "好感度: 20") &&
+			strings.Contains(tail, "【状态更新规则】")
+
+		var patchTool llm.Tool
+		for _, tl := range tools {
+			if tl.Name == "state_patch" {
+				patchTool = tl
+			}
+		}
+		if patchTool.Name == "" {
+			t.Fatalf("expected state_patch in main turn tools")
+		}
+		patchIn := json.RawMessage(`{"ops":[{"op":"set","path":"好感度","value":35}]}`)
+		out, err := patchTool.Execute(ctx, patchIn)
+		if err != nil {
+			t.Fatalf("state_patch execute: %v", err)
+		}
+
+		ch := make(chan llm.Event, 4)
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "tc_1", Name: "state_patch", Input: patchIn}}
+			ch <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "tc_1", Name: "state_patch", Output: out}}
+			ch <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+			ch <- llm.Event{Kind: llm.EventText, Step: 2, Text: "She smiles warmly."}
+			ch <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false}
+			ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return ch, nil
+	}
+
+	evCh, err := svc.Send(ctx, chatObj.ID, "How are you?")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assistantMsg1 := drainDoneMessage(t, evCh)
+	if !sawTailState {
+		t.Fatalf("expected tail to include initial state view and update rules")
+	}
+	if assistantMsg1.ParentID == nil {
+		t.Fatalf("expected assistantMsg1 ParentID")
+	}
+	userMsg1, err := st.GetMessage(ctx, *assistantMsg1.ParentID)
+	if err != nil {
+		t.Fatalf("load userMsg1: %v", err)
+	}
+	if userMsg1.StateSnapshotID == nil || *userMsg1.StateSnapshotID != *greetMsg.StateSnapshotID {
+		t.Fatalf("expected userMsg1 to reuse greeting snapshot %d, got %v", *greetMsg.StateSnapshotID, userMsg1.StateSnapshotID)
+	}
+	if assistantMsg1.StateSnapshotID == nil || *assistantMsg1.StateSnapshotID == *userMsg1.StateSnapshotID {
+		t.Fatalf("expected assistantMsg1 to create new snapshot, got %v (user=%v)", assistantMsg1.StateSnapshotID, userMsg1.StateSnapshotID)
+	}
+	if !strings.Contains(string(assistantMsg1.ToolEvents), "state_patch") {
+		t.Fatalf("expected ToolEvents to retain state_patch: %q", assistantMsg1.ToolEvents)
+	}
+	snap1, err := st.GetSnapshotByID(ctx, *assistantMsg1.StateSnapshotID)
+	if err != nil {
+		t.Fatalf("GetSnapshotByID snap1: %v", err)
+	}
+	assertTuple(t, snap1.Data, "好感度", float64(35), "对user的好感度")
+
+	// 3. Regenerate rolls back to userMsg1's snapshot (20) and reuses userMsg1.StateSnapshotID when unpatched.
+	var regenSawRolledBack bool
+	svc.run = func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		regenSawRolledBack = strings.Contains(lastUserTailText(req), "好感度: 20")
+		ch := make(chan llm.Event, 2)
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventText, Text: "Alternative calm reply."}
+			ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return ch, nil
+	}
+	regenCh, err := svc.Regenerate(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("Regenerate: %v", err)
+	}
+	assistantSwipe2 := drainDoneMessage(t, regenCh)
+	if !regenSawRolledBack {
+		t.Fatalf("expected Regenerate to roll back state to 好感度: 20")
+	}
+	if assistantSwipe2.StateSnapshotID == nil || *assistantSwipe2.StateSnapshotID != *userMsg1.StateSnapshotID {
+		t.Fatalf("expected unpatched swipe to reuse user snapshot %d, got %v", *userMsg1.StateSnapshotID, assistantSwipe2.StateSnapshotID)
+	}
+
+	// 4a. Enable background state_extract with reused snapshot -> creates new snapshot via bg connection.
+	if err := st.PutSetting(ctx, store.SettingStateExtractorEnabled, "true"); err != nil {
+		t.Fatalf("enable extractor: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingBackgroundConnection, strconv.FormatUint(bgConn.ID, 10)); err != nil {
+		t.Fatalf("set bg conn: %v", err)
+	}
+
+	var extractorUsedBGConn bool
+	svc.run = func(ctx context.Context, conn *model.Connection, req llm.Request, tools []llm.Tool, maxSteps int, _ string) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 2)
+		if len(tools) == 2 && maxSteps == 4 {
+			extractorUsedBGConn = conn.ID == bgConn.ID
+			var patchTool llm.Tool
+			for _, tl := range tools {
+				if tl.Name == "state_patch" {
+					patchTool = tl
+				}
+			}
+			_, err := patchTool.Execute(ctx, json.RawMessage(`{"ops":[{"op":"add","path":"好感度","value":7}]}`))
+			if err != nil {
+				t.Fatalf("extractor state_patch: %v", err)
+			}
+			go func() {
+				defer close(ch)
+				ch <- llm.Event{Kind: llm.EventText, Text: "已补充好感度"}
+				ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+			}()
+			return ch, nil
+		}
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventText, Text: "We walked in the garden."}
+			ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return ch, nil
+	}
+
+	send2Ch, err := svc.Send(ctx, chatObj.ID, "Walk together?")
+	if err != nil {
+		t.Fatalf("Send 2: %v", err)
+	}
+	assistantMsg2 := drainDoneMessage(t, send2Ch)
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := svc.WaitJobs(waitCtx, chatObj.ID); err != nil {
+		t.Fatalf("WaitJobs: %v", err)
+	}
+	if !extractorUsedBGConn {
+		t.Fatalf("expected extractor to use background connection %d", bgConn.ID)
+	}
+
+	updatedMsg2, err := st.GetMessage(ctx, assistantMsg2.ID)
+	if err != nil {
+		t.Fatalf("reload assistantMsg2: %v", err)
+	}
+	if updatedMsg2.StateSnapshotID == nil || *updatedMsg2.StateSnapshotID == *userMsg1.StateSnapshotID {
+		t.Fatalf("expected extractor to create dedicated snapshot for assistantMsg2, got %v", updatedMsg2.StateSnapshotID)
+	}
+	snap2, err := st.GetSnapshotByID(ctx, *updatedMsg2.StateSnapshotID)
+	if err != nil {
+		t.Fatalf("GetSnapshotByID snap2: %v", err)
+	}
+	assertTuple(t, snap2.Data, "好感度", float64(27), "对user的好感度")
+
+	var extractRuns int64
+	db.Model(&model.AgentRun{}).Where("chat_id = ? AND kind = ? AND status = ?", chatObj.ID, "state_extract", "done").Count(&extractRuns)
+	if extractRuns != 1 {
+		t.Fatalf("expected 1 completed state_extract AgentRun, got %d", extractRuns)
+	}
+
+	// 4b. When main turn already owns a snapshot (patched +3 -> 30), extractor (+2 -> 32) overwrites it in place.
+	svc.run = func(ctx context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, maxSteps int, _ string) (<-chan llm.Event, error) {
+		var patchTool llm.Tool
+		for _, tl := range tools {
+			if tl.Name == "state_patch" {
+				patchTool = tl
+			}
+		}
+		delta := `{"ops":[{"op":"add","path":"好感度","value":3}]}`
+		if len(tools) == 2 && maxSteps == 4 {
+			delta = `{"ops":[{"op":"add","path":"好感度","value":2}]}`
+		}
+		if _, err := patchTool.Execute(ctx, json.RawMessage(delta)); err != nil {
+			t.Fatalf("patch execute: %v", err)
+		}
+		ch := make(chan llm.Event, 2)
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventText, Text: "ok"}
+			ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return ch, nil
+	}
+
+	send3Ch, err := svc.Send(ctx, chatObj.ID, "One more round")
+	if err != nil {
+		t.Fatalf("Send 3: %v", err)
+	}
+	assistantMsg3 := drainDoneMessage(t, send3Ch)
+	origSnapID3 := *assistantMsg3.StateSnapshotID
+	if err := svc.WaitJobs(waitCtx, chatObj.ID); err != nil {
+		t.Fatalf("WaitJobs 3: %v", err)
+	}
+	reloadedMsg3, err := st.GetMessage(ctx, assistantMsg3.ID)
+	if err != nil {
+		t.Fatalf("reload assistantMsg3: %v", err)
+	}
+	if reloadedMsg3.StateSnapshotID == nil || *reloadedMsg3.StateSnapshotID != origSnapID3 {
+		t.Fatalf("expected extractor to overwrite existing snapshot %d, got %v", origSnapID3, reloadedMsg3.StateSnapshotID)
+	}
+	snap3, err := st.GetSnapshotByID(ctx, origSnapID3)
+	if err != nil {
+		t.Fatalf("GetSnapshotByID snap3: %v", err)
+	}
+	assertTuple(t, snap3.Data, "好感度", float64(32), "对user的好感度")
+}
+
+func assertTuple(t *testing.T, rawJSON model.LongText, key string, wantVal any, wantDesc string) {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &m); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	arr, ok := m[key].([]any)
+	if !ok || len(arr) != 2 {
+		t.Fatalf("expected 2-tuple for %q, got %#v", key, m[key])
+	}
+	if arr[0] != wantVal || arr[1] != wantDesc {
+		t.Fatalf("key %q = [%v, %v], want [%v, %v]", key, arr[0], arr[1], wantVal, wantDesc)
+	}
+}
+
+func lastUserTailText(req llm.Request) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" && len(req.Messages[i].Parts) >= 2 {
+			return req.Messages[i].Parts[len(req.Messages[i].Parts)-1].Text
+		}
+	}
+	return ""
+}
+
+func drainDoneMessage(t *testing.T, ch <-chan Event) *model.Message {
+	t.Helper()
+	var msg *model.Message
+	for ev := range ch {
+		if ev.Kind == "error" {
+			t.Fatalf("unexpected turn error: %v", ev.Err)
+		}
+		if ev.Kind == "done" {
+			msg = ev.Message
+		}
+	}
+	if msg == nil {
+		t.Fatalf("missing done message")
+	}
+	return msg
+}
+
+func TestCreateChatGreetingEJSRendered(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := setupChatTest(t)
+
+	ch := &model.Character{
+		Name:     "RendererChar",
+		FirstMes: "Hello",
+		AltGreetings: []string{
+			`Favor=<%= getvar("stat_data.好感度")[0] %>, weather=<%= getvar("weather", {defaults:"sunny"}) %>`,
+		},
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{
+		Character: ch,
+		StateTemplate: &model.StateTemplate{
+			Schema: state.Schema{
+				Root: &state.Node{
+					Type: "object",
+					Properties: map[string]*state.Node{
+						"好感度": {Type: "number", Described: true, Description: "favor"},
+					},
+				},
+			},
+			Initial: `{"好感度":[10,"favor"]}`,
+			GreetingOverrides: map[int][]state.PatchOp{
+				1: {{Op: "set", Path: "好感度", Value: json.RawMessage("45")}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, 1)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	msg, err := st.GetMessage(ctx, *chatObj.CurrentLeafID)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if string(msg.Content) != "Favor=45, weather=sunny" {
+		t.Fatalf("expected rendered greeting in DB, got %q", msg.Content)
+	}
+}
