@@ -62,7 +62,8 @@ func setupTurnTest(t *testing.T) (*store.Store, *gorm.DB, *model.Character, []mo
 
 func TestTurnScratchAndToolEvents(t *testing.T) {
 	ctx := context.Background()
-	st, _, ch, lore, chat, conn := setupTurnTest(t)
+	st, db, ch, lore, chat, conn := setupTurnTest(t)
+	lore[1].Content = strings.Repeat("海", 600)
 
 	userMsg := &model.Message{ChatID: chat.ID, Role: "user", Content: "Tell me about the harbor.", Status: "committed"}
 	if err := st.AppendMessage(ctx, userMsg); err != nil {
@@ -84,6 +85,12 @@ func TestTurnScratchAndToolEvents(t *testing.T) {
 			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "c1", Name: "lore_search", Input: callIn}}
 			resText, err := tools[0].Execute(context.Background(), callIn)
 			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "c1", Name: "lore_search", Output: resText, IsError: err != nil}}
+			readIn, _ := json.Marshal(struct {
+				ID uint64 `json:"id"`
+			}{ID: lore[1].ID})
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "c2", Name: "lore_read", Input: readIn}}
+			readText, readErr := tools[1].Execute(context.Background(), readIn)
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "c2", Name: "lore_read", Output: readText, IsError: readErr != nil}}
 			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true, Text: "Let me check..."}
 			out <- llm.Event{Kind: llm.EventText, Step: 2, Text: "Final narrative."}
 			out <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false, Text: "Final narrative."}
@@ -126,8 +133,24 @@ func TestTurnScratchAndToolEvents(t *testing.T) {
 	if err := json.Unmarshal([]byte(doneMsg.ToolEvents), &te); err != nil {
 		t.Fatalf("unmarshal ToolEvents: %v", err)
 	}
-	if len(te.Steps) != 1 || len(te.Steps[0].Calls) != 1 || te.Steps[0].Calls[0].Name != "lore_search" {
+	if len(te.Steps) != 1 || len(te.Steps[0].Calls) != 2 || te.Steps[0].Calls[0].Name != "lore_search" {
 		t.Fatalf("unexpected ToolEvents: %+v", te)
+	}
+
+	var run model.AgentRun
+	if err := db.Where("kind = ? AND message_id = ?", "turn", userMsg2.ID).First(&run).Error; err != nil {
+		t.Fatalf("query turn AgentRun: %v", err)
+	}
+	var runSteps turnRunSteps
+	if err := json.Unmarshal([]byte(run.Steps), &runSteps); err != nil {
+		t.Fatalf("unmarshal AgentRun.Steps: %v", err)
+	}
+	if len(runSteps.Steps) != 2 || len(runSteps.Steps[0].Calls) != 2 {
+		t.Fatalf("expected 2 steps with 2 calls in step 1, got %+v", runSteps)
+	}
+	readCall := runSteps.Steps[0].Calls[1]
+	if readCall.Name != "lore_read" || !strings.HasSuffix(readCall.Output, "…") || len([]rune(readCall.Output)) != callOutputMaxRunes+1 {
+		t.Fatalf("expected truncated lore_read output (%d runes + …), got len=%d output=%q", callOutputMaxRunes, len([]rune(readCall.Output)), readCall.Output)
 	}
 }
 
@@ -189,7 +212,7 @@ func TestTurnMaxStepsFallback(t *testing.T) {
 
 func TestTurnKeywordStepZeroAndNoReloadNextTurn(t *testing.T) {
 	ctx := context.Background()
-	st, _, ch, lore, chat, conn := setupTurnTest(t)
+	st, db, ch, lore, chat, conn := setupTurnTest(t)
 
 	u1 := &model.Message{ChatID: chat.ID, Role: "user", Content: "Meet at the clocktower.", Status: "committed"}
 	_ = st.AppendMessage(ctx, u1)
@@ -242,6 +265,18 @@ func TestTurnKeywordStepZeroAndNoReloadNextTurn(t *testing.T) {
 	}
 	if !sawToolResultInReq1 {
 		t.Fatalf("expected keyword tool result in turn 1 request")
+	}
+
+	var run1 model.AgentRun
+	if err := db.Where("kind = ? AND message_id = ?", "turn", u1.ID).First(&run1).Error; err != nil {
+		t.Fatalf("query turn 1 AgentRun: %v", err)
+	}
+	var run1Steps turnRunSteps
+	if err := json.Unmarshal([]byte(run1.Steps), &run1Steps); err != nil {
+		t.Fatalf("unmarshal turn 1 AgentRun.Steps: %v", err)
+	}
+	if len(run1Steps.Steps) < 2 || !run1Steps.Steps[0].Pseudo || run1Steps.Steps[0].Step != 0 || len(run1Steps.Steps[0].Calls) != 1 {
+		t.Fatalf("expected step 0 pseudo call in AgentRun.Steps, got %+v", run1Steps.Steps)
 	}
 
 	// Turn 2 mentions "clocktower" again: must replay step 0 from a1 and NOT add another kw_ step.

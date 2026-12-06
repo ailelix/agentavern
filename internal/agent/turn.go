@@ -21,9 +21,11 @@ import (
 )
 
 const (
-	defaultMaxSteps = 6
-	reviewMaxSteps  = 6
-	streamTimeout   = 10 * time.Minute
+	defaultMaxSteps    = 6
+	reviewMaxSteps     = 6
+	streamTimeout      = 10 * time.Minute
+	callInputMaxRunes  = 300
+	callOutputMaxRunes = 500
 )
 
 const reviewInstruction = "请审稿并核对上一轮生成的草稿：核对角色设定、过往历史（必要时使用 history_search / history_read / lore_search / lore_read），如发现设定冲突、剧情前后矛盾或文笔问题请用 edit_draft 修改；确认无误后调用 commit_draft 提交。"
@@ -89,11 +91,20 @@ type TurnInput struct {
 	OnCommitted      func(TurnCommit)
 }
 
+type callSummary struct {
+	Name   string `json:"name"`
+	Input  string `json:"input,omitempty"`
+	Output string `json:"output,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
 type stepSummary struct {
-	Step         int      `json:"step"`
-	HadToolCalls bool     `json:"had_tool_calls"`
-	Tools        []string `json:"tools,omitempty"`
-	TextLen      int      `json:"text_len"`
+	Step         int           `json:"step"`
+	Pseudo       bool          `json:"pseudo,omitempty"`
+	HadToolCalls bool          `json:"had_tool_calls"`
+	Tools        []string      `json:"tools,omitempty"`
+	Calls        []callSummary `json:"calls,omitempty"`
+	TextLen      int           `json:"text_len"`
 }
 
 type turnRunSteps struct {
@@ -146,8 +157,17 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		rawWindow = in.PromptBranch
 	}
 	var kwPlaceholder *model.Message
+	var kwSummary *stepSummary
 	if kwStep := ScanKeywordsWithPT(in.Branch, in.Lore, staticMacros, renderFn, ptRT); kwStep != nil {
 		retainedSteps = append(retainedSteps, *kwStep)
+		kwTools, kwCalls := buildCallSummaries(kwStep.Calls, kwStep.Results)
+		kwSummary = &stepSummary{
+			Step:         0,
+			Pseudo:       true,
+			HadToolCalls: true,
+			Tools:        kwTools,
+			Calls:        kwCalls,
+		}
 		kwJSON, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
 		kwPlaceholder = &model.Message{
 			Role:       "assistant",
@@ -258,17 +278,21 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 	mainTools := tb.MainTurnTools()
 
+	var stepSummaries []stepSummary
+	if kwSummary != nil {
+		stepSummaries = append(stepSummaries, *kwSummary)
+	}
+
 	// Step 2: Main Agent loop.
 	evCh, err := runFn(streamCtx, in.Connection, built.Request, mainTools, maxSteps, "auto")
 	if err != nil {
-		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, nil, "", err, emit)
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, "", err, emit)
 		return
 	}
 
 	var (
 		totalUsage       model.TokenUsage
 		reasoningBuf     strings.Builder
-		stepSummaries    []stepSummary
 		scratchParts     []string
 		loopTranscript   []llm.Message
 		draft            string
@@ -280,7 +304,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		forwardTool: true,
 	})
 	if err != nil {
-		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, res.summaries, res.reasoning, err, emit)
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, append(stepSummaries, res.summaries...), res.reasoning, err, emit)
 		return
 	}
 	totalUsage = addUsage(totalUsage, res.usage)
@@ -309,10 +333,10 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		}
 		fbRes, err := consumeLoopEvents(fallbackCh, emit, consumeOpts{
 			forwardText: true,
-			stepOffset:  len(stepSummaries),
+			stepOffset:  nextStepOffset(stepSummaries),
 		})
 		if err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String()+fbRes.reasoning, err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, append(stepSummaries, fbRes.summaries...), reasoningBuf.String()+fbRes.reasoning, err, emit)
 			return
 		}
 		totalUsage = addUsage(totalUsage, fbRes.usage)
@@ -350,10 +374,10 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		revRes, err := consumeLoopEvents(revCh, emit, consumeOpts{
 			forwardText: false,
 			forwardTool: true,
-			stepOffset:  len(stepSummaries),
+			stepOffset:  nextStepOffset(stepSummaries),
 		})
 		if err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String()+revRes.reasoning, err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, append(stepSummaries, revRes.summaries...), reasoningBuf.String()+revRes.reasoning, err, emit)
 			return
 		}
 		totalUsage = addUsage(totalUsage, revRes.usage)
@@ -508,14 +532,12 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 		if text == "" {
 			text = cur.text.String()
 		}
-		var toolNames []string
-		for _, c := range cur.calls {
-			toolNames = append(toolNames, c.Name)
-		}
+		toolNames, calls := buildCallSummaries(cur.calls, cur.results)
 		out.summaries = append(out.summaries, stepSummary{
 			Step:         opts.stepOffset + step,
 			HadToolCalls: hadTools,
 			Tools:        toolNames,
+			Calls:        calls,
 			TextLen:      utf8.RuneCountInString(text),
 		})
 
@@ -644,6 +666,63 @@ func isRetainedToolName(name string) bool {
 		strings.HasPrefix(name, "history_") ||
 		strings.HasPrefix(name, "state_") ||
 		name == "dice_roll"
+}
+
+func nextStepOffset(summaries []stepSummary) int {
+	if len(summaries) == 0 {
+		return 0
+	}
+	return summaries[len(summaries)-1].Step
+}
+
+func buildCallSummaries(calls []llm.ToolCall, results []llm.ToolResult) ([]string, []callSummary) {
+	if len(calls) == 0 {
+		return nil, nil
+	}
+	resByID := make(map[string]llm.ToolResult, len(results))
+	for _, r := range results {
+		if r.CallID != "" {
+			resByID[r.CallID] = r
+		}
+	}
+	names := make([]string, 0, len(calls))
+	out := make([]callSummary, 0, len(calls))
+	for idx, c := range calls {
+		names = append(names, c.Name)
+		cs := callSummary{
+			Name:  c.Name,
+			Input: truncateWithEllipsis(strings.TrimSpace(string(c.Input)), callInputMaxRunes),
+		}
+		var tr llm.ToolResult
+		var ok bool
+		if c.ID != "" {
+			tr, ok = resByID[c.ID]
+		}
+		if !ok && idx < len(results) {
+			tr, ok = results[idx], true
+		}
+		if ok {
+			if tr.IsError {
+				errText := strings.TrimSpace(tr.Output)
+				if errText == "" {
+					errText = "tool error"
+				}
+				cs.Error = truncateWithEllipsis(errText, callOutputMaxRunes)
+			} else {
+				cs.Output = truncateWithEllipsis(tr.Output, callOutputMaxRunes)
+			}
+		}
+		out = append(out, cs)
+	}
+	return names, out
+}
+
+func truncateWithEllipsis(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "…"
 }
 
 func summarizeToolCall(tc llm.ToolCall) string {

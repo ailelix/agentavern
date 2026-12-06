@@ -13,6 +13,7 @@
 	import { runDisplayPipeline } from '#lib/display/pipeline.ts';
 	import { shadowHtml } from '#lib/display/shadow.ts';
 	import FrameBlock from '#lib/display/FrameBlock.svelte';
+	import RunDetails from '#lib/RunDetails.svelte';
 	import type {
 		AgentRun,
 		CardScriptFull,
@@ -762,15 +763,17 @@
 															<div class="run-top">
 																<span class="badge accent">{run.kind}</span>
 																<span class="badge">{run.status}</span>
-																<span class="muted">
-																	输入 {run.usage.input} · 缓存命中 {run.usage.cache_read} · 输出 {run.usage.output} · 推理 {run.usage.reasoning}
-																</span>
+																{#if !run.steps || (run.kind !== 'turn' && run.kind !== 'state_extract')}
+																	<span class="muted">
+																		输入 {run.usage.input} · 缓存命中 {run.usage.cache_read} · 输出 {run.usage.output} · 推理 {run.usage.reasoning}
+																	</span>
+																{/if}
 															</div>
 															{#if run.error}
 																<div class="err-inline">{run.error}</div>
 															{/if}
 															{#if run.steps}
-																<pre class="steps-pre">{JSON.stringify(run.steps, null, 2)}</pre>
+																<RunDetails {run} />
 															{/if}
 														</div>
 													{/each}
@@ -1377,14 +1380,6 @@
 	.err-inline {
 		color: #f8a7b2;
 		margin-top: 4px;
-	}
-	.steps-pre {
-		margin: 6px 0 0;
-		max-height: 180px;
-		overflow: auto;
-		font-family: var(--font-mono);
-		font-size: 11px;
-		color: var(--text-muted);
 	}
 	.edit-box {
 		display: flex;
