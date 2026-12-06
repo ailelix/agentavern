@@ -82,6 +82,23 @@ func New(st *store.Store, log *slog.Logger) *Service {
 	}
 }
 
+// Jobs returns the background job queue used by the service.
+func (s *Service) Jobs() *jobs.Queue {
+	return s.jobs
+}
+
+// ScheduleCompaction enqueues a background compaction check for chatID.
+func (s *Service) ScheduleCompaction(chatID uint64) {
+	if s.jobs == nil {
+		return
+	}
+	runFn := s.resolveRunFunc()
+	s.jobs.Submit(chatID, "memory_compaction", func(jobCtx context.Context) error {
+		compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
+		return compactor.MaybeCompact(jobCtx, chatID)
+	})
+}
+
 // WaitJobs blocks until all pending background jobs for chatID complete or ctx expires.
 func (s *Service) WaitJobs(ctx context.Context, chatID uint64) error {
 	if s.jobs == nil {
@@ -644,7 +661,11 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 				}
 				if s.jobs != nil && c.AssistantMsg != nil {
 					msgID := c.AssistantMsg.ID
-					s.jobs.Submit(tc.chat.ID, "memory", func(jobCtx context.Context) error {
+					jobName := "memory_compaction"
+					if mode, err := s.store.GetSetting(ctx, store.SettingMemoryUpdateMode); err == nil && strings.TrimSpace(mode) == "every_reply" {
+						jobName = "memory_update"
+					}
+					s.jobs.Submit(tc.chat.ID, jobName, func(jobCtx context.Context) error {
 						compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
 						return compactor.ProcessAfterTurn(jobCtx, tc.chat.ID, msgID)
 					})
