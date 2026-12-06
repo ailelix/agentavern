@@ -14,6 +14,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
+	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
@@ -45,6 +46,15 @@ type Event struct {
 	Err     error
 }
 
+// TurnCommit carries post-commit details passed to TurnInput.OnCommitted before Event "done".
+type TurnCommit struct {
+	AssistantMsg     *model.Message
+	UserText         string
+	InitialStateView string
+	BaseSnapshotID   *uint64
+	MainPatches      []state.PatchOp
+}
+
 // TurnInput supplies all context required to execute one Agent narrative turn.
 type TurnInput struct {
 	Store         *store.Store
@@ -66,6 +76,7 @@ type TurnInput struct {
 	Macros        prompt.Macros
 	State         *WorkingState
 	StateView     string
+	OnCommitted   func(TurnCommit)
 }
 
 type stepSummary struct {
@@ -326,6 +337,31 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	})
 	if err := in.Store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsBytes), totalUsage); err != nil {
 		log.Warn("finish agent run failed", "run_id", run.ID, "err", err)
+	}
+
+	if in.OnCommitted != nil {
+		var userText string
+		for i := len(in.Branch) - 1; i >= 0; i-- {
+			if in.Branch[i].Role == "user" {
+				userText = string(in.Branch[i].Content)
+				break
+			}
+		}
+		var baseSnapID *uint64
+		var initView string
+		var patches []state.PatchOp
+		if in.State != nil {
+			baseSnapID = in.State.BaseSnapshotID
+			initView = in.State.InitialView(4000)
+			patches = append([]state.PatchOp(nil), in.State.AppliedPatches...)
+		}
+		in.OnCommitted(TurnCommit{
+			AssistantMsg:     assistantMsg,
+			UserText:         userText,
+			InitialStateView: initView,
+			BaseSnapshotID:   baseSnapID,
+			MainPatches:      patches,
+		})
 	}
 
 	emit(Event{

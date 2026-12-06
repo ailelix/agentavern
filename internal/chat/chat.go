@@ -10,16 +10,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"gorm.io/gorm"
 
 	"github.com/ailelix/AgenTavern/internal/agent"
+	"github.com/ailelix/AgenTavern/internal/jobs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
+
+const backgroundWaitTimeout = 90 * time.Second
 
 var (
 	// ErrNoConnection is returned when SettingMainConnection is missing or invalid.
@@ -56,6 +60,7 @@ type BuildFunc func(in prompt.Input) (prompt.Built, error)
 type Service struct {
 	store  *store.Store
 	log    *slog.Logger
+	jobs   *jobs.Queue
 	stream StreamFunc
 	run    agent.RunFunc
 	build  BuildFunc
@@ -70,7 +75,27 @@ func New(st *store.Store, log *slog.Logger) *Service {
 	return &Service{
 		store: st,
 		log:   log,
+		jobs:  jobs.NewQueue(log),
 		build: prompt.Build,
+	}
+}
+
+// WaitJobs blocks until all pending background jobs for chatID complete or ctx expires.
+func (s *Service) WaitJobs(ctx context.Context, chatID uint64) error {
+	if s.jobs == nil {
+		return nil
+	}
+	return s.jobs.Wait(ctx, chatID)
+}
+
+func (s *Service) waitPendingJobs(ctx context.Context, chatID uint64) {
+	if s.jobs == nil {
+		return
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, backgroundWaitTimeout)
+	defer cancel()
+	if err := s.jobs.Wait(waitCtx, chatID); err != nil {
+		s.log.Warn("wait for background jobs timed out or canceled", "chat_id", chatID, "err", err)
 	}
 }
 
@@ -189,6 +214,8 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string) (<-chan 
 		}
 	}()
 
+	s.waitPendingJobs(ctx, chatID)
+
 	turnCtx, err := s.loadTurnContext(ctx, chatID)
 	if err != nil {
 		return nil, err
@@ -241,6 +268,8 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64) (<-chan Event, 
 		}
 	}()
 
+	s.waitPendingJobs(ctx, chatID)
+
 	turnCtx, err := s.loadTurnContext(ctx, chatID)
 	if err != nil {
 		return nil, err
@@ -287,6 +316,8 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, instruction stri
 		}
 	}()
 
+	s.waitPendingJobs(ctx, targetMsg.ChatID)
+
 	turnCtx, err := s.loadTurnContext(ctx, targetMsg.ChatID)
 	if err != nil {
 		return nil, err
@@ -326,17 +357,19 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, instruction stri
 }
 
 type turnContext struct {
-	chat          *model.Chat
-	char          *model.Character
-	persona       *model.Persona
-	preset        []model.PresetEntry
-	lore          []model.LoreEntry
-	regexes       []model.RegexScript
-	conn          *model.Connection
-	macros        prompt.Macros
-	maxSteps      int
-	reviewEnabled bool
-	stateSchema   *state.Schema
+	chat             *model.Chat
+	char             *model.Character
+	persona          *model.Persona
+	preset           []model.PresetEntry
+	lore             []model.LoreEntry
+	regexes          []model.RegexScript
+	conn             *model.Connection
+	bgConn           *model.Connection
+	macros           prompt.Macros
+	maxSteps         int
+	reviewEnabled    bool
+	extractorEnabled bool
+	stateSchema      *state.Schema
 }
 
 func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnContext, error) {
@@ -411,11 +444,9 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		}
 	}
 
-	reviewEnabled := false
-	if revStr, err := s.store.GetSetting(ctx, store.SettingReviewEnabled); err == nil {
-		lower := strings.ToLower(strings.TrimSpace(revStr))
-		reviewEnabled = lower == "true" || lower == "1"
-	}
+	reviewEnabled := s.boolSetting(ctx, store.SettingReviewEnabled)
+	extractorEnabled := s.boolSetting(ctx, store.SettingStateExtractorEnabled)
+	bgConn := s.loadBackgroundConnection(ctx, conn)
 
 	var stateSchema *state.Schema
 	if ss, err := s.store.GetStateSchema(ctx, chat.ID); err == nil {
@@ -426,18 +457,46 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 	}
 
 	return &turnContext{
-		chat:          chat,
-		char:          char,
-		persona:       persona,
-		preset:        presetEntries,
-		lore:          lore,
-		regexes:       allRegex,
-		conn:          conn,
-		macros:        prompt.Macros{Char: char.Name, User: userName},
-		maxSteps:      maxSteps,
-		reviewEnabled: reviewEnabled,
-		stateSchema:   stateSchema,
+		chat:             chat,
+		char:             char,
+		persona:          persona,
+		preset:           presetEntries,
+		lore:             lore,
+		regexes:          allRegex,
+		conn:             conn,
+		bgConn:           bgConn,
+		macros:           prompt.Macros{Char: char.Name, User: userName},
+		maxSteps:         maxSteps,
+		reviewEnabled:    reviewEnabled,
+		extractorEnabled: extractorEnabled,
+		stateSchema:      stateSchema,
 	}, nil
+}
+
+func (s *Service) boolSetting(ctx context.Context, key string) bool {
+	val, err := s.store.GetSetting(ctx, key)
+	if err != nil {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(val))
+	return lower == "true" || lower == "1"
+}
+
+func (s *Service) loadBackgroundConnection(ctx context.Context, fallback *model.Connection) *model.Connection {
+	idStr, err := s.store.GetSetting(ctx, store.SettingBackgroundConnection)
+	if err != nil || strings.TrimSpace(idStr) == "" {
+		return fallback
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
+	if err != nil || id == 0 {
+		return fallback
+	}
+	conn, err := s.store.ConnectionWithKey(ctx, id)
+	if err != nil {
+		s.log.Warn("load background connection failed, falling back to main", "conn_id", id, "err", err)
+		return fallback
+	}
+	return conn
 }
 
 func (s *Service) loadMainConnection(ctx context.Context) (*model.Connection, error) {
@@ -494,6 +553,31 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Macros:        tc.macros,
 			State:         ws,
 			StateView:     stateView,
+			OnCommitted: func(c agent.TurnCommit) {
+				if !tc.extractorEnabled || tc.stateSchema == nil || s.jobs == nil {
+					return
+				}
+				bgConn := tc.bgConn
+				if bgConn == nil {
+					bgConn = tc.conn
+				}
+				runFn := s.resolveRunFunc()
+				s.jobs.Submit(tc.chat.ID, "state_extract", func(jobCtx context.Context) error {
+					return agent.RunStateExtract(jobCtx, agent.ExtractInput{
+						Store:            s.store,
+						Log:              s.log,
+						RunFn:            runFn,
+						ChatID:           tc.chat.ID,
+						AssistantMsgID:   c.AssistantMsg.ID,
+						ParentSnapshotID: c.BaseSnapshotID,
+						Connection:       bgConn,
+						InitialStateView: c.InitialStateView,
+						MainPatches:      c.MainPatches,
+						UserText:         c.UserText,
+						AssistantText:    string(c.AssistantMsg.Content),
+					})
+				})
+			},
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
 		})
