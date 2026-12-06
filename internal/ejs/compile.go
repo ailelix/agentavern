@@ -16,9 +16,10 @@ const (
 	trimAllWhitespace
 )
 
-// Compile translates an EJS template into a JavaScript function expression:
-// (function(__append, __escape, print) { ... }).
+// Compile translates an EJS template into an async JavaScript function expression:
+// (async function(__append, __escape, print, __locals) { with (__locals || {}) { ... } }).
 func Compile(tpl string) (string, error) {
+	tpl = preprocessEscapeEJS(tpl)
 	var body strings.Builder
 	var lit strings.Builder
 	var pendingTrim trimMode
@@ -142,10 +143,41 @@ func Compile(tpl string) (string, error) {
 	flushLit()
 
 	var fn strings.Builder
-	fn.WriteString("(function(__append, __escape, print) {\n")
+	fn.WriteString("(async function(__append, __escape, print, __locals) {\nwith (__locals || {}) {\n")
 	fn.WriteString(body.String())
-	fn.WriteString("})")
+	fn.WriteString("}\n})")
 	return fn.String(), nil
+}
+
+func preprocessEscapeEJS(tpl string) string {
+	const openTag = "<#escape-ejs>"
+	const closeTag = "<#/escape-ejs>"
+	if !strings.Contains(tpl, openTag) {
+		return tpl
+	}
+	var b strings.Builder
+	b.Grow(len(tpl))
+	pos := 0
+	for pos < len(tpl) {
+		start := strings.Index(tpl[pos:], openTag)
+		if start < 0 {
+			b.WriteString(tpl[pos:])
+			break
+		}
+		b.WriteString(tpl[pos : pos+start])
+		innerStart := pos + start + len(openTag)
+		end := strings.Index(tpl[innerStart:], closeTag)
+		if end < 0 {
+			b.WriteString(tpl[pos+start:])
+			break
+		}
+		inner := tpl[innerStart : innerStart+end]
+		inner = strings.ReplaceAll(inner, "<%", "<%%")
+		inner = strings.ReplaceAll(inner, "%>", "%%>")
+		b.WriteString(inner)
+		pos = innerStart + end + len(closeTag)
+	}
+	return b.String()
 }
 
 func applyLeadingTrim(s string, mode trimMode) string {

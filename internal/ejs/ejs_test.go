@@ -278,3 +278,99 @@ func TestMacroHelpersGetvAndFmtv(t *testing.T) {
 		t.Fatalf("expected empty string for missing __fmtv, got %q err=%v", missingFmtv, err)
 	}
 }
+
+func TestPTVariablesMergeScopesAndSetvarEphemeral(t *testing.T) {
+	env := Env{
+		Global: map[string]any{
+			"cfg":    map[string]any{"a": 1, "b": 2},
+			"arr":    []any{1, 2},
+			"scalar": "g",
+		},
+		Chat: map[string]any{
+			"cfg":    map[string]any{"b": 20, "c": 30},
+			"scalar": "c",
+		},
+		Message: map[string]any{
+			"cfg": map[string]any{"c": 300},
+			"arr": []any{9},
+		},
+		Initial: map[string]any{
+			"hp": 100,
+		},
+		UserName: "Traveler",
+		CharName: "Alice",
+	}
+
+	r1, err := NewRenderer(env)
+	if err != nil {
+		t.Fatalf("NewRenderer 1: %v", err)
+	}
+
+	out, err := r1.Render(`<%- variables.cfg.a %>|<%- variables.cfg.b %>|<%- variables.cfg.c %>|<%- JSON.stringify(variables.arr) %>|<%- getvar('scalar') %>|<%- getvar('scalar', 'global') %>|<%- getGlobalVar('scalar') %>|<%- getLocalVar('cfg.b') %>|<%- getvar('hp', 'initial') %>|<%- getvar('missing', {defaults: 'fb'}) %>|<%- JSON.stringify(getvar(null).cfg) %>|<%- runType %>|<%- is_user %>|<%- is_system %>|<%- SillyTavern.name1 %>|<%- SillyTavern.name2 %>`)
+	if err != nil {
+		t.Fatalf("Render merge/scopes: %v", err)
+	}
+	want := `1|20|300|[9,2]|c|g|g|20|100|fb|{"a":1,"b":20,"c":300}|generate|false|false|Traveler|Alice`
+	if out != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+
+	// setvar, incvar, decvar, delvar, insvar mutate only this renderer's copy.
+	mutOut, err := r1.Render(`<% setvar('tmp', 10); setvar('tmp', 99, 'nx'); incvar('tmp', 5); decvar('tmp', 2); setvar('list', ['x']); insvar('list', 'y'); delvar('list', 0); %><%- getvar('tmp') %>|<%- variables.tmp %>|<%- JSON.stringify(getvar('list')) %>`)
+	if err != nil {
+		t.Fatalf("Render mutations: %v", err)
+	}
+	if mutOut != `13|13|["y"]` {
+		t.Fatalf("unexpected mutation output: %q", mutOut)
+	}
+
+	// Fresh renderer sees none of the ephemeral mutations.
+	r2, err := NewRenderer(env)
+	if err != nil {
+		t.Fatalf("NewRenderer 2: %v", err)
+	}
+	cleanOut, err := r2.Render(`<%- getvar('tmp', {defaults: 'gone'}) %>`)
+	if err != nil || cleanOut != "gone" {
+		t.Fatalf("expected unpersisted tmp, got %q err=%v", cleanOut, err)
+	}
+}
+
+func TestPTGetChatMessagesDefineAsyncAndMissingFunc(t *testing.T) {
+	r, err := NewRenderer(Env{
+		Message: map[string]any{"hp": 77},
+		Messages: []EnvMessage{
+			{Role: "assistant", Content: "Greet"},
+			{Role: "user", Content: "U1"},
+			{Role: "assistant", Content: "A1"},
+			{Role: "user", Content: "U2 target"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	// getChatMessages overloads + .message compatibility + matchChatMessages
+	msgOut, err := r.Render(`<%- JSON.stringify(getChatMessages(2)) %>|<%- JSON.stringify(getChatMessages(-1, 'user')) %>|<%- JSON.stringify(getChatMessages(0, 1)) %>|<%- JSON.stringify(getChatMessages(-1, -1, 'assistant')) %>|<%- getChatMessages(-1, -1, 'user')[0].message %>|<%- getChatMessage(-2, 'assistant') %>|<%- matchChatMessages('target') %>`)
+	if err != nil {
+		t.Fatalf("Render getChatMessages: %v", err)
+	}
+	wantMsg := `["A1","U2 target"]|["U2 target"]|["Greet","U1"]|["A1"]|U2 target|Greet|true`
+	if msgOut != wantMsg {
+		t.Fatalf("getChatMessages = %q, want %q", msgOut, wantMsg)
+	}
+
+	// define + this.getvar + async/await
+	defOut, err := r.Render(`<% define('readHP', function() { return this.getvar('hp'); }); %><%- await Promise.resolve(readHP()) %>|<%- defines.readHP() %>`)
+	if err != nil {
+		t.Fatalf("Render define/async: %v", err)
+	}
+	if defOut != "77|77" {
+		t.Fatalf("define/async = %q, want 77|77", defOut)
+	}
+
+	// Unimplemented PT function raises ReferenceError containing its name and increments ErrorCount.
+	_, err = r.Render(`<%- getpreset('x') %>`)
+	if err == nil || !strings.Contains(err.Error(), "getpreset") || r.ErrorCount() == 0 {
+		t.Fatalf("expected ReferenceError mentioning getpreset, got err=%v errCount=%d", err, r.ErrorCount())
+	}
+}

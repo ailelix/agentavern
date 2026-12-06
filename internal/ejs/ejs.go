@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -32,7 +33,7 @@ const (
 // ErrOutputLimitExceeded is returned when rendered EJS output exceeds 64KB.
 var ErrOutputLimitExceeded = errors.New("ejs: output exceeds 64KB limit")
 
-// EnvMessage is a minimal branch message view exposed to EJS macro helpers.
+// EnvMessage is a minimal branch message view exposed to EJS macro and PT helpers.
 type EnvMessage struct {
 	Role    string
 	Content string
@@ -42,11 +43,19 @@ type EnvMessage struct {
 type Env struct {
 	Message   map[string]any // message-level namespace (e.g. {"stat_data": stateRoot})
 	Chat      map[string]any // chat-level variables
-	Global    map[string]any // global-level variables
 	Character map[string]any // character-level variables
+	Global    map[string]any // global-level variables
+	Initial   map[string]any // initial variables (e.g. from InitialVariables / StateTemplate)
 	Messages  []EnvMessage   // current branch messages in original text, ending with this turn's user message
 	ChatID    uint64         // seed for deterministic __pick
 	Now       time.Time      // injected clock; defaults to time.Now() when zero
+	UserName  string         // SillyTavern.name1 (defaults to "User")
+	CharName  string         // SillyTavern.name2
+}
+
+type renderBudget struct {
+	totalBytes int
+	limitErr   error
 }
 
 // Renderer executes EJS templates inside a single goja runtime.
@@ -56,10 +65,12 @@ type Renderer struct {
 	vm        *goja.Runtime
 	log       *slog.Logger
 	loggedSet bool
+	errCount  atomic.Int64
+	budget    *renderBudget
 }
 
-// NewRenderer creates a Renderer preloaded with lodash 4.17.21 and variable helpers.
-// Any mutations via setvar/incvar/decvar affect only the in-memory copy held by this Renderer.
+// NewRenderer creates a Renderer preloaded with lodash 4.17.21 and PT/macro helpers.
+// Any mutations via setvar/incvar/decvar/delvar/insvar affect only the in-memory copy held by this Renderer.
 func NewRenderer(env Env) (*Renderer, error) {
 	vm := goja.New()
 	if _, err := vm.RunString(lodashJS); err != nil {
@@ -87,79 +98,93 @@ func NewRenderer(env Env) (*Renderer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ejs: marshal global env: %w", err)
 	}
+	initialJSON, err := marshalNamespace(env.Initial)
+	if err != nil {
+		return nil, fmt.Errorf("ejs: marshal initial env: %w", err)
+	}
+
+	type jsMsg struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	jsMsgs := make([]jsMsg, len(env.Messages))
+	for i, m := range env.Messages {
+		jsMsgs[i] = jsMsg{Role: m.Role, Content: m.Content}
+	}
+	msgsJSON, err := json.Marshal(jsMsgs)
+	if err != nil {
+		return nil, fmt.Errorf("ejs: marshal messages env: %w", err)
+	}
+
+	userName := env.UserName
+	if userName == "" {
+		userName = "User"
+	}
 
 	now := env.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
 
-	if err := vm.Set("__msgJSON", string(msgJSON)); err != nil {
-		return nil, err
+	sets := []struct {
+		name string
+		val  any
+	}{
+		{"__msgJSON", string(msgJSON)},
+		{"__chatJSON", string(chatJSON)},
+		{"__charJSON", string(charJSON)},
+		{"__globalJSON", string(globalJSON)},
+		{"__initialJSON", string(initialJSON)},
+		{"__messagesJSON", string(msgsJSON)},
+		{"__userName", userName},
+		{"__charName", env.CharName},
+		{"__randInt", func(n int) int {
+			if n <= 1 {
+				return 0
+			}
+			return rand.IntN(n)
+		}},
+		{"__pickIdx", func(n int, key string) int {
+			if n <= 1 {
+				return 0
+			}
+			return pickIndex(n, env.ChatID, key)
+		}},
+		{"__roll", func(expr string) (int, error) {
+			res, err := dice.Eval(expr, dice.DefaultMaxCount, dice.MacroMaxSides, nil)
+			if err != nil {
+				return 0, err
+			}
+			return res.Total, nil
+		}},
+		{"__last", func(kind string) string {
+			return evalLast(env.Messages, kind)
+		}},
+		{"__now", func(kind string) string {
+			return evalNow(now, kind)
+		}},
+		{"__toYAML", func(rawJSON string) (string, error) {
+			ov, err := state.ParseJSON([]byte(rawJSON))
+			if err != nil {
+				return "", err
+			}
+			b, err := yaml.Marshal(ov.ToYAMLNode())
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimRight(string(b), "\n"), nil
+		}},
+		{"__onVarWrite", func(op, path string) {
+			if !r.loggedSet {
+				r.loggedSet = true
+				r.log.Debug("ejs variable write is ephemeral (not persisted)", "op", op, "path", path)
+			}
+		}},
 	}
-	if err := vm.Set("__chatJSON", string(chatJSON)); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__charJSON", string(charJSON)); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__globalJSON", string(globalJSON)); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__randInt", func(n int) int {
-		if n <= 1 {
-			return 0
+	for _, s := range sets {
+		if err := vm.Set(s.name, s.val); err != nil {
+			return nil, err
 		}
-		return rand.IntN(n)
-	}); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__pickIdx", func(n int, key string) int {
-		if n <= 1 {
-			return 0
-		}
-		return pickIndex(n, env.ChatID, key)
-	}); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__roll", func(expr string) (int, error) {
-		res, err := dice.Eval(expr, dice.DefaultMaxCount, dice.MacroMaxSides, nil)
-		if err != nil {
-			return 0, err
-		}
-		return res.Total, nil
-	}); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__last", func(kind string) string {
-		return evalLast(env.Messages, kind)
-	}); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__now", func(kind string) string {
-		return evalNow(now, kind)
-	}); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__toYAML", func(rawJSON string) (string, error) {
-		ov, err := state.ParseJSON([]byte(rawJSON))
-		if err != nil {
-			return "", err
-		}
-		b, err := yaml.Marshal(ov.ToYAMLNode())
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimRight(string(b), "\n"), nil
-	}); err != nil {
-		return nil, err
-	}
-	if err := vm.Set("__onVarWrite", func(op, path string) {
-		if !r.loggedSet {
-			r.loggedSet = true
-			r.log.Debug("ejs variable write is ephemeral (not persisted)", "op", op, "path", path)
-		}
-	}); err != nil {
-		return nil, err
 	}
 
 	if _, err := vm.RunString(runtimeHelpersJS); err != nil {
@@ -167,6 +192,35 @@ func NewRenderer(env Env) (*Renderer, error) {
 	}
 
 	return r, nil
+}
+
+// SetGlobal registers a Go value or function on the renderer's global JS object during setup.
+func (r *Renderer) SetGlobal(name string, val any) error {
+	if r == nil || r.vm == nil {
+		return errors.New("ejs: nil renderer")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.vm.Set(name, val)
+}
+
+// RunSetup executes initialization JS during setup (e.g. registering global aliases).
+func (r *Renderer) RunSetup(js string) error {
+	if r == nil || r.vm == nil {
+		return errors.New("ejs: nil renderer")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, err := r.vm.RunString(js)
+	return err
+}
+
+// ErrorCount returns the total number of render or evaluation errors recorded by this Renderer.
+func (r *Renderer) ErrorCount() int {
+	if r == nil {
+		return 0
+	}
+	return int(r.errCount.Load())
 }
 
 // Render compiles and executes tpl within a 200ms execution timeout and 64KB output limit.
@@ -177,23 +231,107 @@ func (r *Renderer) Render(tpl string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	budget := &renderBudget{}
+	r.budget = budget
+	timer := time.AfterFunc(renderTimeout, func() {
+		r.vm.Interrupt("ejs: render timeout (200ms)")
+	})
+	defer func() {
+		timer.Stop()
+		r.vm.ClearInterrupt()
+		r.budget = nil
+	}()
+
+	return r.renderLocked(tpl, nil)
+}
+
+// RenderNested executes tpl with optional local variables while sharing the active outer
+// Render call's lock, timeout, and 64KB output budget. When called outside an active Render,
+// it behaves like Render with locals.
+func (r *Renderer) RenderNested(tpl string, locals map[string]any) (string, error) {
+	if r == nil || r.vm == nil {
+		return "", errors.New("ejs: nil renderer")
+	}
+	if r.budget != nil {
+		return r.renderLocked(tpl, locals)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	budget := &renderBudget{}
+	r.budget = budget
+	timer := time.AfterFunc(renderTimeout, func() {
+		r.vm.Interrupt("ejs: render timeout (200ms)")
+	})
+	defer func() {
+		timer.Stop()
+		r.vm.ClearInterrupt()
+		r.budget = nil
+	}()
+	return r.renderLocked(tpl, locals)
+}
+
+// EvalBool evaluates a single-line JavaScript expression (such as @@if expr) as a boolean.
+func (r *Renderer) EvalBool(expr string) (bool, error) {
+	if r == nil || r.vm == nil {
+		return false, errors.New("ejs: nil renderer")
+	}
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return true, nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	timer := time.AfterFunc(renderTimeout, func() {
+		r.vm.Interrupt("ejs: eval timeout (200ms)")
+	})
+	defer func() {
+		timer.Stop()
+		r.vm.ClearInterrupt()
+	}()
+
+	src := "(async function() { return Boolean(" + trimmed + "\n); })()"
+	val, err := r.vm.RunString(src)
+	if err != nil {
+		r.errCount.Add(1)
+		return false, fmt.Errorf("ejs: eval bool error: %w", err)
+	}
+	resolved, err := unwrapPromise(val)
+	if err != nil {
+		r.errCount.Add(1)
+		return false, fmt.Errorf("ejs: eval bool error: %w", err)
+	}
+	if resolved == nil || goja.IsUndefined(resolved) || goja.IsNull(resolved) {
+		return false, nil
+	}
+	return resolved.ToBoolean(), nil
+}
+
+func (r *Renderer) renderLocked(tpl string, locals map[string]any) (string, error) {
 	fnSrc, err := Compile(tpl)
 	if err != nil {
+		r.errCount.Add(1)
 		return "", err
 	}
 
-	var out strings.Builder
-	var limitErr error
+	budget := r.budget
+	if budget == nil {
+		budget = &renderBudget{}
+	}
 
+	var out strings.Builder
 	appendStr := func(s string) {
-		if s == "" || limitErr != nil {
+		if s == "" || budget.limitErr != nil {
 			return
 		}
-		if out.Len()+len(s) > maxOutputBytes {
-			limitErr = ErrOutputLimitExceeded
+		if budget.totalBytes+len(s) > maxOutputBytes {
+			budget.limitErr = ErrOutputLimitExceeded
 			r.vm.Interrupt(ErrOutputLimitExceeded)
 			return
 		}
+		budget.totalBytes += len(s)
 		out.WriteString(s)
 	}
 
@@ -230,34 +368,62 @@ func (r *Renderer) Render(tpl string) (string, error) {
 		return goja.Undefined()
 	}
 
-	timer := time.AfterFunc(renderTimeout, func() {
-		r.vm.Interrupt("ejs: render timeout (200ms)")
-	})
-	defer func() {
-		timer.Stop()
-		r.vm.ClearInterrupt()
-	}()
-
 	fnVal, err := r.vm.RunString(fnSrc)
 	if err != nil {
-		if limitErr != nil {
-			return "", limitErr
+		if budget.limitErr != nil {
+			r.errCount.Add(1)
+			return "", budget.limitErr
 		}
+		r.errCount.Add(1)
 		return "", fmt.Errorf("ejs: compile error: %w", err)
 	}
 	fn, ok := goja.AssertFunction(fnVal)
 	if !ok {
+		r.errCount.Add(1)
 		return "", errors.New("ejs: compiled template is not a function")
 	}
 
-	_, err = fn(goja.Undefined(), r.vm.ToValue(appendCall), r.vm.ToValue(escapeCall), r.vm.ToValue(printCall))
-	if limitErr != nil {
-		return "", limitErr
+	var localsVal goja.Value = goja.Undefined()
+	if len(locals) > 0 {
+		localsVal = r.vm.ToValue(locals)
+	}
+
+	resVal, err := fn(goja.Undefined(), r.vm.ToValue(appendCall), r.vm.ToValue(escapeCall), r.vm.ToValue(printCall), localsVal)
+	if budget.limitErr != nil {
+		r.errCount.Add(1)
+		return "", budget.limitErr
 	}
 	if err != nil {
+		r.errCount.Add(1)
+		return "", fmt.Errorf("ejs: runtime error: %w", err)
+	}
+	if _, err := unwrapPromise(resVal); err != nil {
+		r.errCount.Add(1)
 		return "", fmt.Errorf("ejs: runtime error: %w", err)
 	}
 	return out.String(), nil
+}
+
+func unwrapPromise(val goja.Value) (goja.Value, error) {
+	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		return val, nil
+	}
+	p, ok := val.Export().(*goja.Promise)
+	if !ok {
+		return val, nil
+	}
+	switch p.State() {
+	case goja.PromiseStateFulfilled:
+		return p.Result(), nil
+	case goja.PromiseStateRejected:
+		res := p.Result()
+		if res != nil {
+			return nil, errors.New(res.String())
+		}
+		return nil, errors.New("promise rejected")
+	default:
+		return nil, errors.New("async promise remained pending")
+	}
 }
 
 func marshalNamespace(m map[string]any) ([]byte, error) {
@@ -360,19 +526,99 @@ var __message = JSON.parse(__msgJSON);
 var __chat = JSON.parse(__chatJSON);
 var __character = JSON.parse(__charJSON);
 var __global = JSON.parse(__globalJSON);
+var __initial = JSON.parse(__initialJSON);
+var __rawMessages = JSON.parse(__messagesJSON);
 var __MISSING = {};
 
-function __selectNamespace(opts) {
-	if (opts && opts.scope === 'chat') {
+var variables = _.merge({}, __global, __character, __chat, __message);
+var runType = 'generate';
+var is_user = false;
+var is_system = false;
+var userName = __userName;
+var charName = __charName;
+var defines = {};
+
+var SillyTavern = {
+	name1: __userName,
+	name2: __charName,
+	chat: __rawMessages.map(function(m) {
+		return {
+			is_user: m.role === 'user',
+			is_system: m.role === 'system',
+			mes: m.content,
+			name: m.role === 'user' ? __userName : __charName
+		};
+	})
+};
+
+var __FLAG_OPTS = { nx: true, xx: true, n: true, nxs: true, xxs: true };
+var __SCOPE_OPTS = { global: true, local: true, chat: true, message: true, cache: true, initial: true, character: true };
+var __RESULT_OPTS = { old: true, new: true, fullcache: true };
+
+function __normalizeVarOpts(opts, forcedScope) {
+	var o = {};
+	if (typeof opts === 'boolean') {
+		o.dryRun = opts;
+	} else if (typeof opts === 'string') {
+		if (__FLAG_OPTS[opts]) o.flags = opts;
+		else if (__SCOPE_OPTS[opts]) { o.scope = opts; o.inscope = opts; o.outscope = opts; }
+		else if (__RESULT_OPTS[opts]) o.results = opts;
+	} else if (opts && typeof opts === 'object') {
+		o = _.clone(opts);
+	}
+	if (forcedScope) {
+		o.scope = forcedScope;
+		o.outscope = forcedScope;
+	}
+	return o;
+}
+
+function __scopeObj(scope) {
+	switch (scope) {
+	case 'cache':
+		return variables;
+	case 'message':
+		return __message;
+	case 'local':
+	case 'chat':
 		return __chat;
-	}
-	if (opts && opts.scope === 'character') {
+	case 'character':
 		return __character;
-	}
-	if (opts && opts.scope === 'global') {
+	case 'global':
 		return __global;
+	case 'initial':
+		return __initial;
+	default:
+		return variables;
 	}
-	return __message;
+}
+
+function __setScopeObj(scope, obj) {
+	switch (scope) {
+	case 'cache':
+		variables = obj;
+		break;
+	case 'message':
+		__message = obj;
+		break;
+	case 'local':
+	case 'chat':
+		__chat = obj;
+		break;
+	case 'character':
+		__character = obj;
+		break;
+	case 'global':
+		__global = obj;
+		break;
+	case 'initial':
+		__initial = obj;
+		break;
+	}
+}
+
+function __selectNamespace(opts) {
+	return __scopeObj(opts && opts.scope ? opts.scope : 'message');
 }
 
 function __selectScopeObj(scope) {
@@ -380,11 +626,14 @@ function __selectScopeObj(scope) {
 	case 'message':
 		return __message;
 	case 'chat':
+	case 'local':
 		return __chat;
 	case 'character':
 		return __character;
 	case 'global':
 		return __global;
+	case 'initial':
+		return __initial;
 	default:
 		return undefined;
 	}
@@ -437,54 +686,311 @@ function __fmtv(scope, path) {
 	return __toYAML(JSON.stringify(val));
 }
 
-function getvar(path, opts) {
-	if (path === undefined || path === null || path === '') {
-		return opts && 'defaults' in opts ? opts.defaults : undefined;
+function getvar(key, opts) {
+	var o = __normalizeVarOpts(opts);
+	var scope = o.scope || 'cache';
+	var ns = __scopeObj(scope);
+	if (key === null) {
+		return o.clone ? _.cloneDeep(ns) : ns;
 	}
-	if (opts && opts.scope) {
-		var sv = _.get(__selectNamespace(opts), path, __MISSING);
-		if (sv !== __MISSING) {
-			return sv;
-		}
-		return 'defaults' in opts ? opts.defaults : undefined;
+	if (key === undefined || key === '') {
+		return 'defaults' in o ? o.defaults : undefined;
 	}
-	var scopes = [__message, __chat, __character, __global];
-	for (var i = 0; i < scopes.length; i++) {
-		var val = _.get(scopes[i], path, __MISSING);
-		if (val !== __MISSING) {
-			return val;
-		}
+	var val = _.get(ns, key, __MISSING);
+	if (val !== __MISSING) {
+		return o.clone ? _.cloneDeep(val) : val;
 	}
-	if (opts && 'defaults' in opts) {
-		return opts.defaults;
+	if ('defaults' in o) {
+		return o.defaults;
 	}
 	return undefined;
 }
+function getLocalVar(key, opts) { return getvar(key, __normalizeVarOpts(opts, 'local')); }
+function getGlobalVar(key, opts) { return getvar(key, __normalizeVarOpts(opts, 'global')); }
+function getMessageVar(key, opts) { return getvar(key, __normalizeVarOpts(opts, 'message')); }
 
-function setvar(path, value, opts) {
-	__onVarWrite('setvar', String(path));
-	var ns = __selectNamespace(opts);
-	_.set(ns, path, value);
-	return value;
+function __checkVarFlags(flags, key, ns) {
+	if (!flags || flags === 'n') return true;
+	var checkObj = (flags === 'nx' || flags === 'xx') ? variables : ns;
+	var exists = key === null ? (checkObj !== undefined) : (_.get(checkObj, key, __MISSING) !== __MISSING);
+	if (flags === 'nx' || flags === 'nxs') return !exists;
+	if (flags === 'xx' || flags === 'xxs') return exists;
+	return true;
 }
 
-function incvar(path, delta, opts) {
-	__onVarWrite('incvar', String(path));
-	var d = delta === undefined ? 1 : Number(delta);
-	var cur = Number(getvar(path, opts));
-	if (isNaN(cur)) cur = 0;
-	var next = cur + d;
-	_.set(__selectNamespace(opts), path, next);
-	return next;
+function __varResult(o, oldVal, newVal) {
+	switch (o.results) {
+	case 'old':
+		return oldVal;
+	case 'fullcache':
+		return variables;
+	default:
+		return newVal;
+	}
 }
 
-function decvar(path, delta, opts) {
-	__onVarWrite('decvar', String(path));
+function setvar(key, value, opts) {
+	var o = __normalizeVarOpts(opts);
+	var scope = o.scope || 'message';
+	var ns = __scopeObj(scope);
+	if (!__checkVarFlags(o.flags, key, ns)) {
+		return undefined;
+	}
+	__onVarWrite('setvar', String(key));
+	if (key === null) {
+		var oldRoot = _.cloneDeep(ns);
+		var nextRoot = o.merge && _.isPlainObject(ns) && _.isPlainObject(value) ? _.merge(_.cloneDeep(ns), value) : value;
+		__setScopeObj(scope, nextRoot);
+		if (scope !== 'cache') {
+			variables = o.merge && _.isPlainObject(variables) && _.isPlainObject(value) ? _.merge(variables, value) : _.merge({}, variables, value);
+		}
+		return __varResult(o, oldRoot, nextRoot);
+	}
+	var oldVal = _.get(ns, key, undefined);
+	if (o.merge && _.isPlainObject(oldVal) && _.isPlainObject(value)) {
+		var merged = _.merge(_.cloneDeep(oldVal), value);
+		_.set(ns, key, merged);
+		if (scope !== 'cache') {
+			var curCache = _.get(variables, key, undefined);
+			if (_.isPlainObject(curCache)) _.set(variables, key, _.merge(curCache, value));
+			else _.set(variables, key, _.cloneDeep(merged));
+		}
+		return __varResult(o, oldVal, merged);
+	}
+	_.set(ns, key, value);
+	if (scope !== 'cache') {
+		_.set(variables, key, _.cloneDeep(value));
+	}
+	return __varResult(o, oldVal, value);
+}
+function setLocalVar(key, value, opts) { return setvar(key, value, __normalizeVarOpts(opts, 'local')); }
+function setGlobalVar(key, value, opts) { return setvar(key, value, __normalizeVarOpts(opts, 'global')); }
+function setMessageVar(key, value, opts) { return setvar(key, value, __normalizeVarOpts(opts, 'message')); }
+
+function __stepvar(key, delta, sign, opts) {
+	var o = __normalizeVarOpts(opts);
+	var inscope = o.inscope || o.scope || 'cache';
+	var outscope = o.outscope || o.scope || 'message';
+	var outNs = __scopeObj(outscope);
+	if (!__checkVarFlags(o.flags, key, outNs)) {
+		return undefined;
+	}
+	__onVarWrite(sign > 0 ? 'incvar' : 'decvar', String(key));
 	var d = delta === undefined ? 1 : Number(delta);
-	var cur = Number(getvar(path, opts));
+	var inNs = __scopeObj(inscope);
+	var rawOld = _.get(inNs, key, __MISSING);
+	var baseVal = rawOld !== __MISSING ? rawOld : ('defaults' in o ? o.defaults : 0);
+	var cur = Number(baseVal);
 	if (isNaN(cur)) cur = 0;
-	var next = cur - d;
-	_.set(__selectNamespace(opts), path, next);
-	return next;
+	var next = cur + sign * d;
+	if (typeof o.min === 'number' && next < o.min) next = o.min;
+	if (typeof o.max === 'number' && next > o.max) next = o.max;
+	_.set(outNs, key, next);
+	if (outscope !== 'cache') {
+		_.set(variables, key, next);
+	}
+	return __varResult(o, rawOld === __MISSING ? undefined : rawOld, next);
+}
+
+function incvar(key, delta, opts) { return __stepvar(key, delta, 1, opts); }
+function incLocalVar(key, delta, opts) { return incvar(key, delta, __normalizeVarOpts(opts, 'local')); }
+function incGlobalVar(key, delta, opts) { return incvar(key, delta, __normalizeVarOpts(opts, 'global')); }
+function incMessageVar(key, delta, opts) { return incvar(key, delta, __normalizeVarOpts(opts, 'message')); }
+
+function decvar(key, delta, opts) { return __stepvar(key, delta, -1, opts); }
+function decLocalVar(key, delta, opts) { return decvar(key, delta, __normalizeVarOpts(opts, 'local')); }
+function decGlobalVar(key, delta, opts) { return decvar(key, delta, __normalizeVarOpts(opts, 'global')); }
+function decMessageVar(key, delta, opts) { return decvar(key, delta, __normalizeVarOpts(opts, 'message')); }
+
+function delvar(key, index, opts) {
+	var o = __normalizeVarOpts(opts);
+	var scope = o.scope || 'message';
+	var ns = __scopeObj(scope);
+	if (!__checkVarFlags(o.flags, key, ns)) {
+		return undefined;
+	}
+	__onVarWrite('delvar', String(key));
+	var applyDel = function(targetNs) {
+		if (index === undefined) {
+			var oldAll = _.get(targetNs, key, undefined);
+			_.unset(targetNs, key);
+			return { oldVal: oldAll, newVal: undefined };
+		}
+		var cur = _.get(targetNs, key, __MISSING);
+		if (cur === __MISSING) return { oldVal: undefined, newVal: undefined };
+		var oldCopy = _.cloneDeep(cur);
+		if (Array.isArray(cur)) {
+			if (typeof index === 'number' || /^\d+$/.test(String(index))) {
+				var idx = Number(index);
+				if (idx >= 0 && idx < cur.length) cur.splice(idx, 1);
+			} else {
+				_.pull(cur, index);
+			}
+			return { oldVal: oldCopy, newVal: cur };
+		}
+		if (typeof cur === 'string') {
+			var nextStr = cur.split(String(index)).join('');
+			_.set(targetNs, key, nextStr);
+			return { oldVal: oldCopy, newVal: nextStr };
+		}
+		if (cur && typeof cur === 'object') {
+			delete cur[index];
+			return { oldVal: oldCopy, newVal: cur };
+		}
+		return { oldVal: oldCopy, newVal: cur };
+	};
+	var res = applyDel(ns);
+	if (scope !== 'cache') {
+		applyDel(variables);
+	}
+	return __varResult(o, res.oldVal, res.newVal);
+}
+function delLocalVar(key, index, opts) { return delvar(key, index, __normalizeVarOpts(opts, 'local')); }
+function delGlobalVar(key, index, opts) { return delvar(key, index, __normalizeVarOpts(opts, 'global')); }
+function delMessageVar(key, index, opts) { return delvar(key, index, __normalizeVarOpts(opts, 'message')); }
+
+function insvar(key, value, index, opts) {
+	var o = __normalizeVarOpts(opts);
+	var scope = o.scope || 'message';
+	var ns = __scopeObj(scope);
+	if (!__checkVarFlags(o.flags, key, ns)) {
+		return undefined;
+	}
+	__onVarWrite('insvar', String(key));
+	var applyIns = function(targetNs) {
+		var cur = _.get(targetNs, key, __MISSING);
+		if (cur === __MISSING) return { oldVal: undefined, newVal: undefined };
+		var oldCopy = _.cloneDeep(cur);
+		if (Array.isArray(cur)) {
+			if (index === undefined) cur.push(value);
+			else cur.splice(Number(index), 0, value);
+			return { oldVal: oldCopy, newVal: cur };
+		}
+		if (typeof cur === 'string') {
+			var nextStr = index === undefined ? (cur + String(value)) : (cur.slice(0, Number(index)) + String(value) + cur.slice(Number(index)));
+			_.set(targetNs, key, nextStr);
+			return { oldVal: oldCopy, newVal: nextStr };
+		}
+		if (cur && typeof cur === 'object') {
+			if (index !== undefined) cur[index] = value;
+			return { oldVal: oldCopy, newVal: cur };
+		}
+		return { oldVal: oldCopy, newVal: cur };
+	};
+	var res = applyIns(ns);
+	if (scope !== 'cache') {
+		applyIns(variables);
+	}
+	return __varResult(o, res.oldVal, res.newVal);
+}
+function insertLocalVar(key, value, index, opts) { return insvar(key, value, index, __normalizeVarOpts(opts, 'local')); }
+function insertGlobalVar(key, value, index, opts) { return insvar(key, value, index, __normalizeVarOpts(opts, 'global')); }
+function insertMessageVar(key, value, index, opts) { return insvar(key, value, index, __normalizeVarOpts(opts, 'message')); }
+
+function define(name, value, merge) {
+	if (!name) return;
+	if (merge && _.isPlainObject(globalThis[name]) && _.isPlainObject(value)) {
+		_.merge(globalThis[name], value);
+		defines[name] = globalThis[name];
+		return;
+	}
+	globalThis[name] = value;
+	if (typeof value === 'function') {
+		defines[name] = function() {
+			return value.apply(globalThis, arguments);
+		};
+	} else {
+		defines[name] = value;
+	}
+}
+
+function __wrapChatMessage(m, idx) {
+	var s = new String(m.content);
+	s.message = m.content;
+	s.role = m.role;
+	s.message_id = idx;
+	return s;
+}
+
+function __filterMessagesByRole(role) {
+	var out = [];
+	for (var i = 0; i < __rawMessages.length; i++) {
+		var m = __rawMessages[i];
+		if (role && role !== 'any' && m.role !== role) {
+			continue;
+		}
+		out.push(__wrapChatMessage(m, i));
+	}
+	return out;
+}
+
+function getChatMessages() {
+	if (arguments.length === 0) {
+		return __filterMessagesByRole(undefined);
+	}
+	if (arguments.length === 1) {
+		var count = Number(arguments[0]);
+		var all = __filterMessagesByRole(undefined);
+		if (isNaN(count) || count === 0) return [];
+		if (count < 0) count = -count;
+		return count >= all.length ? all : all.slice(all.length - count);
+	}
+	if (arguments.length === 2 && typeof arguments[1] === 'string') {
+		var cnt = Number(arguments[0]);
+		var filtered = __filterMessagesByRole(arguments[1]);
+		if (isNaN(cnt) || cnt === 0) return [];
+		if (cnt < 0) cnt = -cnt;
+		return cnt >= filtered.length ? filtered : filtered.slice(filtered.length - cnt);
+	}
+	var start = Number(arguments[0]);
+	var end = Number(arguments[1]);
+	var role = arguments.length >= 3 ? arguments[2] : undefined;
+	var list = __filterMessagesByRole(role);
+	var n = list.length;
+	if (n === 0 || isNaN(start) || isNaN(end)) return [];
+	if (start < 0) start = n + start;
+	if (end < 0) end = n + end;
+	if (start < 0) start = 0;
+	if (end >= n) end = n - 1;
+	if (start > end) return [];
+	return list.slice(start, end + 1);
+}
+
+function getChatMessage(idx, role) {
+	var list = __filterMessagesByRole(role);
+	var n = list.length;
+	var i = Number(idx);
+	if (isNaN(i) || n === 0) return '';
+	if (i < 0) i = n + i;
+	if (i < 0 || i >= n) return '';
+	return String(list[i]);
+}
+
+function matchChatMessages(pattern, opts) {
+	var o = opts || {};
+	var start = (o.start === undefined || o.start === null) ? -2 : Number(o.start);
+	var end = (o.end === undefined || o.end === null) ? -1 : Number(o.end);
+	var msgs = getChatMessages(start, end, o.role || undefined);
+	if (msgs.length === 0) return false;
+	var matchOne = function(text, pat) {
+		var s = String(text);
+		if (pat instanceof RegExp) {
+			pat.lastIndex = 0;
+			return pat.test(s);
+		}
+		return s.indexOf(String(pat)) !== -1;
+	};
+	if (Array.isArray(pattern)) {
+		if (pattern.length === 0) return false;
+		if (o.and) {
+			return pattern.every(function(p) {
+				return msgs.some(function(m) { return matchOne(m, p); });
+			});
+		}
+		return pattern.some(function(p) {
+			return msgs.some(function(m) { return matchOne(m, p); });
+		});
+	}
+	return msgs.some(function(m) { return matchOne(m, pattern); });
 }
 `
