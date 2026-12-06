@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { RegexScript } from '../types.ts';
-import { applyDisplayRegexes, applySingleRegex } from './regex.ts';
+import { applyDisplayRegexes, applySingleRegex, stripEJSTags } from './regex.ts';
 import { extractIframeBlocks } from './split.ts';
 
 function makeRule(overrides: Partial<RegexScript>): RegexScript {
@@ -102,4 +102,31 @@ test('regex + split pipeline with clean rules modeling card patterns 01, 03, and
 	assert.match(split.frames[0].code, /<!DOCTYPE html>/);
 	assert.match(split.frames[0].code, /<span class="item-badge">Compass: North<\/span>/);
 	assert.match(split.text, /<div data-at-frame="0"><\/div>/);
+});
+
+test('stripEJSTags removes <% %> outside code blocks while preserving fenced and inline code', () => {
+	const input = [
+		"Hello <% setvar('x', 1) %>world <%= user %>!",
+		'Inline `<%= keep_inline %>` stays.',
+		'```ejs',
+		'<%= keep_fenced %>',
+		'```',
+		'After <%\nmultiline()\n%>end.'
+	].join('\n');
+
+	const stripped = stripEJSTags(input);
+	assert.equal(
+		stripped,
+		[
+			'Hello world !',
+			'Inline `<%= keep_inline %>` stays.',
+			'```ejs',
+			'<%= keep_fenced %>',
+			'```',
+			'After end.'
+		].join('\n')
+	);
+
+	const rule = makeRule({ find_regex: '/world/g', replace_string: 'EARTH' });
+	assert.equal(applyDisplayRegexes([rule], stripped, 'assistant', 0, macros).split('\n')[0], 'Hello EARTH !');
 });

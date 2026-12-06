@@ -776,3 +776,53 @@ func TestPTTier3ExactAndFlattenedInjectAndActivateRegex(t *testing.T) {
 		t.Fatalf("expected activateRegex applied to ④, got:\n%s", built.Tail)
 	}
 }
+
+func TestPTTier4PlanBStripsEJSFromHistoryAndExcludesRenderEntries(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	lore := []model.LoreEntry{
+		{ID: 1, Title: "[RENDER:BEFORE] Header", Constant: true, Enabled: true, Zone: "prefix", Content: "NEVER_PROMPT_1"},
+		{ID: 2, Title: "RenderDec", Constant: true, Enabled: true, Zone: "tail", Content: "@@render_after\nNEVER_PROMPT_2"},
+		{ID: 3, Title: "IframeDec", Constant: true, Enabled: true, Zone: "tail", Content: "@@iframe\nNEVER_PROMPT_3"},
+		{ID: 4, Title: "MsgFmtDec", Constant: true, Enabled: true, Zone: "tail", Content: "@@message_formatting\nNEVER_PROMPT_4"},
+	}
+	r, err := ejs.NewRenderer(ejs.Env{})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	built, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Lore:      lore,
+		Branch: []model.Message{
+			{Role: "assistant", Content: "Hi <% setvar('secret', 999) %>there `<%= inline_code %>`\n```ejs\n<%= fenced_code %>\n```"},
+			{Role: "user", Content: "User `<%= u %>` <% kept_in_user %>"},
+		},
+		Renderer: r,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	for _, forbidden := range []string{"NEVER_PROMPT_1", "NEVER_PROMPT_2", "NEVER_PROMPT_3", "NEVER_PROMPT_4"} {
+		if strings.Contains(built.Prefix, forbidden) || strings.Contains(built.Tail, forbidden) {
+			t.Fatalf("render entry %q leaked into prompt", forbidden)
+		}
+	}
+
+	var gotAssistant string
+	for _, m := range built.Request.Messages {
+		if m.Role == "assistant" {
+			gotAssistant = m.Parts[0].Text
+			break
+		}
+	}
+	wantAssistant := "Hi there `<%= inline_code %>`\n```ejs\n<%= fenced_code %>\n```"
+	if gotAssistant != wantAssistant {
+		t.Fatalf("assistant history = %q, want %q", gotAssistant, wantAssistant)
+	}
+	// Ensure setvar inside assistant message was never executed.
+	val, err := r.Render(`<%- getvar('secret', {defaults: 'none'}) %>`)
+	if err != nil || val != "none" {
+		t.Fatalf("expected assistant EJS never executed, got %q err=%v", val, err)
+	}
+}

@@ -692,6 +692,7 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 		if m.Role == "user" {
 			text = ApplyScripts(userScripts, text, depth, macros)
 		} else {
+			text = stripEJSTagsOutsideCode(text)
 			text = ApplyScripts(assistantScripts, text, depth, macros)
 		}
 		text = ExpandStaticMacros(text, baseMacros)
@@ -738,4 +739,85 @@ func appendToolEventsReplay(out []llm.Message, raw string) []llm.Message {
 
 func hasEJS(s string) bool {
 	return strings.Contains(s, "<%")
+}
+
+func stripEJSTagsOutsideCode(s string) string {
+	if !strings.Contains(s, "<%") {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	n := len(s)
+	i := 0
+	for i < n {
+		// Fenced code block at start of line.
+		if i == 0 || s[i-1] == '\n' {
+			j := i
+			for j < n && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+			if strings.HasPrefix(s[j:], "```") {
+				if nl := strings.IndexByte(s[j+3:], '\n'); nl >= 0 {
+					searchFrom := j + 3 + nl + 1
+					endIdx := -1
+					pos := searchFrom
+					for pos < n {
+						k := pos
+						for k < n && (s[k] == ' ' || s[k] == '\t') {
+							k++
+						}
+						if strings.HasPrefix(s[k:], "```") {
+							restStart := k + 3
+							restEnd := restStart
+							for restEnd < n && s[restEnd] != '\n' {
+								restEnd++
+							}
+							if strings.TrimSpace(s[restStart:restEnd]) == "" {
+								endIdx = restEnd
+								if endIdx < n && s[endIdx] == '\n' {
+									endIdx++
+								}
+								break
+							}
+						}
+						nextNL := strings.IndexByte(s[pos:], '\n')
+						if nextNL < 0 {
+							break
+						}
+						pos += nextNL + 1
+					}
+					if endIdx < 0 {
+						endIdx = n
+					}
+					out.WriteString(s[i:endIdx])
+					i = endIdx
+					continue
+				}
+			}
+		}
+
+		// Inline code span on single line.
+		if s[i] == '`' {
+			endTick := strings.IndexByte(s[i+1:], '`')
+			nlIdx := strings.IndexByte(s[i+1:], '\n')
+			if endTick >= 0 && (nlIdx < 0 || endTick < nlIdx) {
+				end := i + 1 + endTick + 1
+				out.WriteString(s[i:end])
+				i = end
+				continue
+			}
+		}
+
+		// EJS block outside code.
+		if strings.HasPrefix(s[i:], "<%") {
+			if closeIdx := strings.Index(s[i+2:], "%>"); closeIdx >= 0 {
+				i = i + 2 + closeIdx + 2
+				continue
+			}
+		}
+
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
 }

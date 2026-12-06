@@ -1,7 +1,7 @@
 import DOMPurify from 'dompurify';
 import { escapeHtml } from '../markdown.ts';
 import type { RegexScript } from '../types.ts';
-import { applyDisplayMacros, applyDisplayRegexes, type DisplayMacros } from './regex.ts';
+import { applyDisplayMacros, applyDisplayRegexes, stripEJSTags, type DisplayMacros } from './regex.ts';
 import { extractIframeBlocks, type ExtractedFrame } from './split.ts';
 
 export type DisplaySegment =
@@ -165,6 +165,11 @@ export function runDisplayPipeline(
 		if (!text.includes(opts.footerWidget)) {
 			text = text ? `${text}\n${opts.footerWidget}` : opts.footerWidget;
 		}
+	}
+
+	// 2.5. Strip <% ... %> from assistant messages outside code blocks before display regexes
+	if (opts.role === 'assistant') {
+		text = stripEJSTags(text);
 	}
 
 	// 3. Display-side regex rules

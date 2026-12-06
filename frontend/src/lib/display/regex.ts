@@ -21,6 +21,27 @@ export function applyDisplayMacros(text: string, macros: DisplayMacros): string 
 	return out;
 }
 
+/**
+ * Strip `<% ... %>` EJS blocks from assistant output outside fenced/inline code blocks,
+ * without ever executing them.
+ */
+export function stripEJSTags(text: string): string {
+	if (!text || !text.includes('<%')) return text;
+	const saved: string[] = [];
+	const hold = (s: string): string => {
+		const idx = saved.length;
+		saved.push(s);
+		return `\u0000EJSCODE${idx}\u0000`;
+	};
+	let out = text.replace(
+		/(^|\r?\n)([ \t]*```[^\n]*\r?\n[\s\S]*?(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$)))/g,
+		(_m, lead: string, block: string) => `${lead}${hold(block)}`
+	);
+	out = out.replace(/`[^`\n]+`/g, (span: string) => hold(span));
+	out = out.replace(/<%[\s\S]*?%>/g, '');
+	return out.replace(/\u0000EJSCODE(\d+)\u0000/g, (_m, i: string) => saved[Number(i)] ?? '');
+}
+
 function escapeRegExp(s: string): string {
 	return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
