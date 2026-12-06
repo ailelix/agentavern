@@ -30,3 +30,41 @@ func (s *Store) ListRegexScripts(ctx context.Context, scope string, ownerID uint
 	}
 	return scripts, nil
 }
+
+// FilterRegexScripts lists regex scripts optionally filtered by scope and ownerID.
+func (s *Store) FilterRegexScripts(ctx context.Context, scope string, ownerID *uint64) ([]model.RegexScript, error) {
+	q := s.db.WithContext(ctx).Model(&model.RegexScript{})
+	if scope != "" {
+		q = q.Where("scope = ?", scope)
+	}
+	if ownerID != nil {
+		q = q.Where("owner_id = ?", *ownerID)
+	}
+	var scripts []model.RegexScript
+	if err := q.Clauses(clause.OrderBy{Columns: []clause.OrderByColumn{
+		{Column: clause.Column{Name: "scope"}},
+		{Column: clause.Column{Name: "owner_id"}},
+		{Column: clause.Column{Name: "order"}},
+		{Column: clause.Column{Name: "id"}},
+	}}).Find(&scripts).Error; err != nil {
+		return nil, err
+	}
+	return scripts, nil
+}
+
+// GetRegexScript loads a regex script by ID.
+func (s *Store) GetRegexScript(ctx context.Context, id uint64) (*model.RegexScript, error) {
+	var script model.RegexScript
+	if err := s.db.WithContext(ctx).First(&script, id).Error; err != nil {
+		return nil, err
+	}
+	return &script, nil
+}
+
+// SetRegexDisabled updates the Disabled flag on a regex script.
+func (s *Store) SetRegexDisabled(ctx context.Context, id uint64, disabled bool) error {
+	return s.db.WithContext(ctx).
+		Model(&model.RegexScript{}).
+		Where("id = ?", id).
+		Update("disabled", disabled).Error
+}

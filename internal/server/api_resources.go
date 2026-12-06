@@ -1,0 +1,511 @@
+package server
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+type loreEntryDTO struct {
+	ID            uint64   `json:"id"`
+	LorebookID    uint64   `json:"lorebook_id"`
+	SourceUID     int      `json:"source_uid"`
+	Title         string   `json:"title"`
+	Content       string   `json:"content"`
+	Keys          []string `json:"keys"`
+	SecondaryKeys []string `json:"secondary_keys"`
+	Constant      bool     `json:"constant"`
+	Enabled       bool     `json:"enabled"`
+	Zone          string   `json:"zone"`
+	Position      int      `json:"position"`
+	Order         int      `json:"order"`
+	HasEJS        bool     `json:"has_ejs"`
+	MVURole       string   `json:"mvu_role"`
+}
+
+func toLoreEntryDTO(e model.LoreEntry) loreEntryDTO {
+	keys := e.Keys
+	if keys == nil {
+		keys = []string{}
+	}
+	sec := e.SecondaryKeys
+	if sec == nil {
+		sec = []string{}
+	}
+	return loreEntryDTO{
+		ID:            e.ID,
+		LorebookID:    e.LorebookID,
+		SourceUID:     e.SourceUID,
+		Title:         e.Title,
+		Content:       e.Content,
+		Keys:          keys,
+		SecondaryKeys: sec,
+		Constant:      e.Constant,
+		Enabled:       e.Enabled,
+		Zone:          e.Zone,
+		Position:      e.Position,
+		Order:         e.Order,
+		HasEJS:        e.HasEJS,
+		MVURole:       e.MVURole,
+	}
+}
+
+func (s *Server) listLorebookEntries(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetLorebook(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	entries, err := s.store.ListLoreEntries(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]loreEntryDTO, len(entries))
+	for i, e := range entries {
+		out[i] = toLoreEntryDTO(e)
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) patchLoreEntry(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Title    *string   `json:"title"`
+		Content  *string   `json:"content"`
+		Keys     *[]string `json:"keys"`
+		Enabled  *bool     `json:"enabled"`
+		Constant *bool     `json:"constant"`
+		Zone     *string   `json:"zone"`
+		MVURole  *string   `json:"mvu_role"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+
+	ctx := c.Request.Context()
+	entry, err := s.store.GetLoreEntry(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	if req.Zone != nil {
+		switch *req.Zone {
+		case "prefix", "tail", "search":
+			entry.Zone = *req.Zone
+		default:
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "zone 只能为 prefix、tail 或 search")
+			return
+		}
+	}
+	if req.MVURole != nil {
+		switch *req.MVURole {
+		case "", "initvar", "rule", "output_format":
+			entry.MVURole = *req.MVURole
+		default:
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "mvu_role 无效")
+			return
+		}
+	}
+	if req.Title != nil {
+		entry.Title = *req.Title
+	}
+	if req.Content != nil {
+		entry.Content = *req.Content
+		entry.HasEJS = importer.HasEJS(*req.Content)
+	}
+	if req.Keys != nil {
+		entry.Keys = *req.Keys
+	}
+	if req.Enabled != nil {
+		entry.Enabled = *req.Enabled
+	}
+	if req.Constant != nil {
+		entry.Constant = *req.Constant
+	}
+
+	if err := s.store.UpdateLoreEntry(ctx, entry); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, toLoreEntryDTO(*entry))
+}
+
+type presetListItem struct {
+	ID        uint64             `json:"id"`
+	Name      string             `json:"name"`
+	CreatedAt time.Time          `json:"created_at"`
+	UpdatedAt time.Time          `json:"updated_at"`
+	Report    model.ImportReport `json:"report"`
+}
+
+type presetEntryDTO struct {
+	ID           uint64 `json:"id"`
+	PresetID     uint64 `json:"preset_id"`
+	Identifier   string `json:"identifier"`
+	Name         string `json:"name"`
+	Content      string `json:"content"`
+	Enabled      bool   `json:"enabled"`
+	Marker       bool   `json:"marker"`
+	Order        int    `json:"order"`
+	Zone         string `json:"zone"`
+	OriginalRole string `json:"original_role"`
+	HasEJS       bool   `json:"has_ejs"`
+}
+
+func toPresetEntryDTO(e model.PresetEntry) presetEntryDTO {
+	return presetEntryDTO{
+		ID:           e.ID,
+		PresetID:     e.PresetID,
+		Identifier:   e.Identifier,
+		Name:         e.Name,
+		Content:      e.Content,
+		Enabled:      e.Enabled,
+		Marker:       e.Marker,
+		Order:        e.Order,
+		Zone:         e.Zone,
+		OriginalRole: e.OriginalRole,
+		HasEJS:       e.HasEJS,
+	}
+}
+
+func (s *Server) listPresets(c *gin.Context) {
+	presets, err := s.store.ListPresets(c.Request.Context())
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]presetListItem, len(presets))
+	for i, p := range presets {
+		out[i] = presetListItem{
+			ID:        p.ID,
+			Name:      p.Name,
+			CreatedAt: p.CreatedAt,
+			UpdatedAt: p.UpdatedAt,
+			Report:    p.Report,
+		}
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) listPresetEntries(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetPreset(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	entries, err := s.store.ListPresetEntries(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]presetEntryDTO, len(entries))
+	for i, e := range entries {
+		out[i] = toPresetEntryDTO(e)
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) patchPresetEntry(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Enabled *bool   `json:"enabled"`
+		Content *string `json:"content"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	ctx := c.Request.Context()
+	entry, err := s.store.GetPresetEntry(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if req.Enabled != nil {
+		entry.Enabled = *req.Enabled
+	}
+	if req.Content != nil {
+		if entry.Marker {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "标记条目不支持修改正文内容")
+			return
+		}
+		entry.Content = *req.Content
+		entry.HasEJS = importer.HasEJS(*req.Content)
+	}
+	if err := s.store.UpdatePresetEntry(ctx, entry); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, toPresetEntryDTO(*entry))
+}
+
+func (s *Server) deletePreset(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetPreset(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.DeletePreset(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if cur, err := s.store.GetSetting(ctx, store.SettingActivePreset); err == nil && strings.TrimSpace(cur) == strconv.FormatUint(id, 10) {
+		_ = s.store.PutSetting(ctx, store.SettingActivePreset, "")
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+type regexScriptDTO struct {
+	ID              uint64   `json:"id"`
+	Scope           string   `json:"scope"`
+	OwnerID         uint64   `json:"owner_id"`
+	Name            string   `json:"name"`
+	FindRegex       string   `json:"find_regex"`
+	ReplaceString   string   `json:"replace_string"`
+	TrimStrings     []string `json:"trim_strings"`
+	Placement       []int    `json:"placement"`
+	DisplayOnly     bool     `json:"display_only"`
+	PromptOnly      bool     `json:"prompt_only"`
+	MinDepth        *int     `json:"min_depth"`
+	MaxDepth        *int     `json:"max_depth"`
+	Disabled        bool     `json:"disabled"`
+	RunOnEdit       bool     `json:"run_on_edit"`
+	SubstituteRegex int      `json:"substitute_regex"`
+	Order           int      `json:"order"`
+}
+
+func toRegexDTO(r model.RegexScript) regexScriptDTO {
+	trims := r.TrimStrings
+	if trims == nil {
+		trims = []string{}
+	}
+	placements := r.Placement
+	if placements == nil {
+		placements = []int{}
+	}
+	return regexScriptDTO{
+		ID:              r.ID,
+		Scope:           r.Scope,
+		OwnerID:         r.OwnerID,
+		Name:            r.Name,
+		FindRegex:       r.FindRegex,
+		ReplaceString:   r.ReplaceString,
+		TrimStrings:     trims,
+		Placement:       placements,
+		DisplayOnly:     r.DisplayOnly,
+		PromptOnly:      r.PromptOnly,
+		MinDepth:        r.MinDepth,
+		MaxDepth:        r.MaxDepth,
+		Disabled:        r.Disabled,
+		RunOnEdit:       r.RunOnEdit,
+		SubstituteRegex: r.SubstituteRegex,
+		Order:           r.Order,
+	}
+}
+
+func (s *Server) listRegex(c *gin.Context) {
+	scope := strings.TrimSpace(c.Query("scope"))
+	if scope != "" && scope != "global" && scope != "preset" && scope != "character" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "scope 只能为 global、preset 或 character")
+		return
+	}
+	var ownerID *uint64
+	if rawOwner := strings.TrimSpace(c.Query("owner")); rawOwner != "" {
+		parsed, err := strconv.ParseUint(rawOwner, 10, 64)
+		if err != nil {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "无效的 owner 参数")
+			return
+		}
+		ownerID = &parsed
+	}
+	scripts, err := s.store.FilterRegexScripts(c.Request.Context(), scope, ownerID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]regexScriptDTO, len(scripts))
+	for i, sc := range scripts {
+		out[i] = toRegexDTO(sc)
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) patchRegex(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Disabled *bool `json:"disabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Disabled == nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "必须提供 disabled 字段")
+		return
+	}
+	ctx := c.Request.Context()
+	sc, err := s.store.GetRegexScript(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.SetRegexDisabled(ctx, id, *req.Disabled); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	sc.Disabled = *req.Disabled
+	c.JSON(http.StatusOK, toRegexDTO(*sc))
+}
+
+type personaDTO struct {
+	ID          uint64    `json:"id"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	AvatarPath  string    `json:"avatar_path"`
+	IsDefault   bool      `json:"is_default"`
+}
+
+func toPersonaDTO(p model.Persona) personaDTO {
+	return personaDTO{
+		ID:          p.ID,
+		CreatedAt:   p.CreatedAt,
+		UpdatedAt:   p.UpdatedAt,
+		Name:        p.Name,
+		Description: p.Description,
+		AvatarPath:  p.AvatarPath,
+		IsDefault:   p.IsDefault,
+	}
+}
+
+func (s *Server) listPersonas(c *gin.Context) {
+	ps, err := s.store.ListPersonas(c.Request.Context())
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]personaDTO, len(ps))
+	for i, p := range ps {
+		out[i] = toPersonaDTO(p)
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) createPersona(c *gin.Context) {
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		AvatarPath  string `json:"avatar_path"`
+		IsDefault   bool   `json:"is_default"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "人设名称不能为空")
+		return
+	}
+	p := &model.Persona{
+		Name:        name,
+		Description: req.Description,
+		AvatarPath:  req.AvatarPath,
+		IsDefault:   req.IsDefault,
+	}
+	if err := s.store.CreatePersona(c.Request.Context(), p); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, toPersonaDTO(*p))
+}
+
+func (s *Server) patchPersona(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Name        *string `json:"name"`
+		Description *string `json:"description"`
+		AvatarPath  *string `json:"avatar_path"`
+		IsDefault   *bool   `json:"is_default"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	ctx := c.Request.Context()
+	p, err := s.store.GetPersona(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "人设名称不能为空")
+			return
+		}
+		p.Name = trimmed
+	}
+	if req.Description != nil {
+		p.Description = *req.Description
+	}
+	if req.AvatarPath != nil {
+		p.AvatarPath = *req.AvatarPath
+	}
+	if req.IsDefault != nil {
+		p.IsDefault = *req.IsDefault
+	}
+	if err := s.store.UpdatePersona(ctx, p); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, toPersonaDTO(*p))
+}
+
+func (s *Server) deletePersona(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetPersona(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.DeletePersona(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}

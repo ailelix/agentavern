@@ -60,3 +60,21 @@ func (s *Store) DeleteLorebook(ctx context.Context, id uint64) error {
 		return tx.Delete(&model.Lorebook{}, id).Error
 	})
 }
+
+// GetLoreEntry loads a single lore entry by ID.
+func (s *Store) GetLoreEntry(ctx context.Context, id uint64) (*model.LoreEntry, error) {
+	var entry model.LoreEntry
+	if err := s.db.WithContext(ctx).First(&entry, id).Error; err != nil {
+		return nil, err
+	}
+	return &entry, nil
+}
+
+// UpdateLoreEntry persists editable fields on a lore entry.
+func (s *Store) UpdateLoreEntry(ctx context.Context, entry *model.LoreEntry) error {
+	return s.db.WithContext(ctx).
+		Model(&model.LoreEntry{}).
+		Where("id = ?", entry.ID).
+		Select("title", "content", "keys", "enabled", "constant", "zone", "mvu_role", "has_ejs").
+		Updates(entry).Error
+}

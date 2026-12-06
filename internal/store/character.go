@@ -155,3 +155,37 @@ func (s *Store) DeleteCharacter(ctx context.Context, id uint64) error {
 		return tx.Delete(&model.Character{}, id).Error
 	})
 }
+
+// CountChatsByCharacter returns a map of character_id -> chat count.
+func (s *Store) CountChatsByCharacter(ctx context.Context) (map[uint64]int64, error) {
+	type row struct {
+		CharacterID uint64
+		Count       int64
+	}
+	var rows []row
+	if err := s.db.WithContext(ctx).
+		Model(&model.Chat{}).
+		Select("character_id, COUNT(*) as count").
+		Group("character_id").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[uint64]int64, len(rows))
+	for _, r := range rows {
+		out[r.CharacterID] = r.Count
+	}
+	return out, nil
+}
+
+// ListCardScripts returns CardScript metadata for charID without heavy Content or Raw fields.
+func (s *Store) ListCardScripts(ctx context.Context, charID uint64) ([]model.CardScript, error) {
+	var scripts []model.CardScript
+	if err := s.db.WithContext(ctx).
+		Omit("Content", "Raw").
+		Where("character_id = ?", charID).
+		Order("id asc").
+		Find(&scripts).Error; err != nil {
+		return nil, err
+	}
+	return scripts, nil
+}

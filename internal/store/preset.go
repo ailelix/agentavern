@@ -72,3 +72,30 @@ func (s *Store) DeletePreset(ctx context.Context, id uint64) error {
 		return tx.Delete(&model.Preset{}, id).Error
 	})
 }
+
+// ListPresets returns all presets without the heavy RawJSON column.
+func (s *Store) ListPresets(ctx context.Context) ([]model.Preset, error) {
+	var presets []model.Preset
+	if err := s.db.WithContext(ctx).Omit("RawJSON").Order("id asc").Find(&presets).Error; err != nil {
+		return nil, err
+	}
+	return presets, nil
+}
+
+// GetPresetEntry loads a single preset entry by ID.
+func (s *Store) GetPresetEntry(ctx context.Context, id uint64) (*model.PresetEntry, error) {
+	var entry model.PresetEntry
+	if err := s.db.WithContext(ctx).First(&entry, id).Error; err != nil {
+		return nil, err
+	}
+	return &entry, nil
+}
+
+// UpdatePresetEntry persists enabled, content, and has_ejs on a preset entry.
+func (s *Store) UpdatePresetEntry(ctx context.Context, entry *model.PresetEntry) error {
+	return s.db.WithContext(ctx).
+		Model(&model.PresetEntry{}).
+		Where("id = ?", entry.ID).
+		Select("enabled", "content", "has_ejs").
+		Updates(entry).Error
+}

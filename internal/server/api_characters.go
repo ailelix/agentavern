@@ -1,0 +1,222 @@
+package server
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/state"
+)
+
+type characterListItem struct {
+	ID        uint64   `json:"id"`
+	Name      string   `json:"name"`
+	Avatar    string   `json:"avatar"`
+	Tags      []string `json:"tags"`
+	IsMVU     bool     `json:"is_mvu"`
+	ChatCount int64    `json:"chat_count"`
+}
+
+type cardScriptSummary struct {
+	ID          uint64 `json:"id"`
+	Name        string `json:"name"`
+	Enabled     bool   `json:"enabled"`
+	IsMVUBundle bool   `json:"is_mvu_bundle"`
+	IsMVUZod    bool   `json:"is_mvu_zod"`
+}
+
+type stateTemplateSummary struct {
+	FieldCount  int      `json:"field_count"`
+	TupleCount  int      `json:"tuple_count"`
+	ZodWarnings []string `json:"zod_warnings,omitempty"`
+}
+
+type characterDetail struct {
+	ID                      uint64                `json:"id"`
+	CreatedAt               time.Time             `json:"created_at"`
+	UpdatedAt               time.Time             `json:"updated_at"`
+	Name                    string                `json:"name"`
+	Description             string                `json:"description"`
+	Personality             string                `json:"personality"`
+	Scenario                string                `json:"scenario"`
+	FirstMes                string                `json:"first_mes"`
+	AltGreetings            []string              `json:"alt_greetings"`
+	MesExample              string                `json:"mes_example"`
+	SystemPrompt            string                `json:"system_prompt"`
+	PostHistoryInstructions string                `json:"post_history_instructions"`
+	CreatorNotes            string                `json:"creator_notes"`
+	Tags                    []string              `json:"tags"`
+	Avatar                  string                `json:"avatar"`
+	SourceFormat            string                `json:"source_format"`
+	LorebookID              *uint64               `json:"lorebook_id"`
+	FooterWidget            string                `json:"footer_widget"`
+	Report                  model.ImportReport    `json:"report"`
+	StateTemplate           *stateTemplateSummary `json:"state_template"`
+	CardScripts             []cardScriptSummary   `json:"card_scripts"`
+}
+
+func (s *Server) listCharacters(c *gin.Context) {
+	ctx := c.Request.Context()
+	chars, err := s.store.ListCharacters(ctx)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	counts, err := s.store.CountChatsByCharacter(ctx)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	items := make([]characterListItem, len(chars))
+	for i, ch := range chars {
+		tags := ch.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		items[i] = characterListItem{
+			ID:        ch.ID,
+			Name:      ch.Name,
+			Avatar:    assetURL(ch.AvatarPath),
+			Tags:      tags,
+			IsMVU:     ch.Report.MVU != nil,
+			ChatCount: counts[ch.ID],
+		}
+	}
+	c.JSON(http.StatusOK, items)
+}
+
+func (s *Server) getCharacter(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	ch, err := s.store.GetCharacter(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	scripts, err := s.store.ListCardScripts(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	scriptViews := make([]cardScriptSummary, len(scripts))
+	for i, sc := range scripts {
+		scriptViews[i] = cardScriptSummary{
+			ID:          sc.ID,
+			Name:        sc.Name,
+			Enabled:     sc.Enabled,
+			IsMVUBundle: sc.IsMVUBundle,
+			IsMVUZod:    sc.IsMVUZod,
+		}
+	}
+
+	var tplSummary *stateTemplateSummary
+	tpl, err := s.store.GetStateTemplate(ctx, id)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if tpl != nil {
+		fields, tuples := countSchemaStats(tpl.Schema.Root)
+		tplSummary = &stateTemplateSummary{
+			FieldCount:  fields,
+			TupleCount:  tuples,
+			ZodWarnings: collectZodWarnings(ch.Report),
+		}
+	}
+
+	tags := ch.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	alts := ch.AltGreetings
+	if alts == nil {
+		alts = []string{}
+	}
+
+	c.JSON(http.StatusOK, characterDetail{
+		ID:                      ch.ID,
+		CreatedAt:               ch.CreatedAt,
+		UpdatedAt:               ch.UpdatedAt,
+		Name:                    ch.Name,
+		Description:             ch.Description,
+		Personality:             ch.Personality,
+		Scenario:                ch.Scenario,
+		FirstMes:                ch.FirstMes,
+		AltGreetings:            alts,
+		MesExample:              ch.MesExample,
+		SystemPrompt:            ch.SystemPrompt,
+		PostHistoryInstructions: ch.PostHistoryInstructions,
+		CreatorNotes:            ch.CreatorNotes,
+		Tags:                    tags,
+		Avatar:                  assetURL(ch.AvatarPath),
+		SourceFormat:            ch.SourceFormat,
+		LorebookID:              ch.LorebookID,
+		FooterWidget:            ch.FooterWidget,
+		Report:                  ch.Report,
+		StateTemplate:           tplSummary,
+		CardScripts:             scriptViews,
+	})
+}
+
+func (s *Server) deleteCharacter(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetCharacter(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.DeleteCharacter(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func countSchemaStats(n *state.Node) (fields int, tuples int) {
+	if n == nil {
+		return 0, 0
+	}
+	if n.Described {
+		tuples++
+	}
+	if n.Properties != nil {
+		for _, child := range n.Properties {
+			fields++
+			cf, ct := countSchemaStats(child)
+			fields += cf
+			tuples += ct
+		}
+	}
+	if n.Items != nil {
+		cf, ct := countSchemaStats(n.Items)
+		fields += cf
+		tuples += ct
+	}
+	return fields, tuples
+}
+
+func collectZodWarnings(report model.ImportReport) []string {
+	var out []string
+	for _, w := range report.Warnings {
+		if strings.Contains(strings.ToLower(w), "zod") {
+			out = append(out, w)
+		}
+	}
+	if report.MVU != nil && len(report.MVU.ZodScripts) > 0 && len(out) == 0 {
+		out = append(out, "检测到 MVU zod 脚本（"+strings.Join(report.MVU.ZodScripts, "、")+"），精确 schema 将在 4b 解析")
+	}
+	return out
+}

@@ -95,7 +95,37 @@ func (s *Server) Handler(debug bool) http.Handler {
 }
 
 func (s *Server) registerRoutes(api *gin.RouterGroup) {
-	// Populated in T3 and T4.
+	api.POST("/import", s.importResource)
+	api.GET("/assets/*path", s.getAsset)
+
+	api.GET("/characters", s.listCharacters)
+	api.GET("/characters/:id", s.getCharacter)
+	api.DELETE("/characters/:id", s.deleteCharacter)
+
+	api.GET("/lorebooks/:id/entries", s.listLorebookEntries)
+	api.PATCH("/lore-entries/:id", s.patchLoreEntry)
+
+	api.GET("/presets", s.listPresets)
+	api.GET("/presets/:id/entries", s.listPresetEntries)
+	api.PATCH("/preset-entries/:id", s.patchPresetEntry)
+	api.DELETE("/presets/:id", s.deletePreset)
+
+	api.GET("/regex", s.listRegex)
+	api.PATCH("/regex/:id", s.patchRegex)
+
+	api.GET("/personas", s.listPersonas)
+	api.POST("/personas", s.createPersona)
+	api.PATCH("/personas/:id", s.patchPersona)
+	api.DELETE("/personas/:id", s.deletePersona)
+
+	api.GET("/connections", s.listConnections)
+	api.POST("/connections", s.createConnection)
+	api.PATCH("/connections/:id", s.patchConnection)
+	api.DELETE("/connections/:id", s.deleteConnection)
+	api.POST("/connections/:id/test", s.testConnection)
+
+	api.GET("/settings", s.getSettings)
+	api.PUT("/settings", s.putSettings)
 }
 
 func (s *Server) health(c *gin.Context) {

@@ -3,12 +3,21 @@ package store
 import (
 	"context"
 
+	"gorm.io/gorm"
+
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
-// CreatePersona persists a new persona.
+// CreatePersona persists a new persona. When IsDefault is true, other personas are unmarked atomically.
 func (s *Store) CreatePersona(ctx context.Context, p *model.Persona) error {
-	return s.db.WithContext(ctx).Create(p).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if p.IsDefault {
+			if err := tx.Model(&model.Persona{}).Where("is_default = ?", true).Update("is_default", false).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Create(p).Error
+	})
 }
 
 // GetPersona loads a persona by ID.
@@ -29,9 +38,16 @@ func (s *Store) ListPersonas(ctx context.Context) ([]model.Persona, error) {
 	return ps, nil
 }
 
-// UpdatePersona saves changes to an existing persona.
+// UpdatePersona saves changes to an existing persona. When IsDefault is true, other personas are unmarked atomically.
 func (s *Store) UpdatePersona(ctx context.Context, p *model.Persona) error {
-	return s.db.WithContext(ctx).Save(p).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if p.IsDefault {
+			if err := tx.Model(&model.Persona{}).Where("id <> ? AND is_default = ?", p.ID, true).Update("is_default", false).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Save(p).Error
+	})
 }
 
 // DeletePersona deletes a persona by ID.

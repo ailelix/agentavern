@@ -123,3 +123,8 @@ func (s *Store) UpdateConnection(ctx context.Context, id uint64, patch Connectio
 		return tx.Save(&c).Error
 	})
 }
+
+// DeleteConnection removes a connection by ID.
+func (s *Store) DeleteConnection(ctx context.Context, id uint64) error {
+	return s.db.WithContext(ctx).Delete(&model.Connection{}, id).Error
+}
