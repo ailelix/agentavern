@@ -215,6 +215,14 @@ func (r *Renderer) RunSetup(js string) error {
 	return err
 }
 
+// ToValue converts a Go value into a goja.Value for registered host callbacks.
+func (r *Renderer) ToValue(v any) goja.Value {
+	if r == nil || r.vm == nil {
+		return goja.Undefined()
+	}
+	return r.vm.ToValue(v)
+}
+
 // ErrorCount returns the total number of render or evaluation errors recorded by this Renderer.
 func (r *Renderer) ErrorCount() int {
 	if r == nil {

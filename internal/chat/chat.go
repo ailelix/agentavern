@@ -207,7 +207,7 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 					userName = p.Name
 				}
 			}
-			renderer, rErr := s.buildRenderer(ctx, ch.ID, chat.ID, userName, ch.Name, initStateData, nil)
+			renderer, _, rErr := s.buildRenderer(ctx, ch.ID, chat.ID, userName, ch.Name, initStateData, nil)
 			if rErr != nil {
 				s.log.Warn("init greeting ejs renderer failed", "chat_id", chat.ID, "err", rErr)
 				greetingText = ""
@@ -407,7 +407,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderer, err := s.buildRenderer(ctx, turnCtx.char.ID, targetMsg.ChatID, turnCtx.macros.User, turnCtx.char.Name, initData, branch)
+	renderer, _, err := s.buildRenderer(ctx, turnCtx.char.ID, targetMsg.ChatID, turnCtx.macros.User, turnCtx.char.Name, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -517,10 +517,13 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		if ws != nil && ws.HasState() {
 			initData = ws.InitialData
 		}
-		renderer, err := s.buildRenderer(genCtx, tc.char.ID, tc.chat.ID, tc.macros.User, tc.char.Name, initData, envBranch)
+		renderer, chatVars, err := s.buildRenderer(genCtx, tc.char.ID, tc.chat.ID, tc.macros.User, tc.char.Name, initData, envBranch)
 		if err != nil {
 			return "", err
 		}
+		genMacros := prompt.StaticMacrosFrom(tc.char, tc.persona, tc.conn.Model)
+		ptRT := prompt.NewPTRuntime(renderer, tc.lorebookName, tc.lore, genMacros)
+		ptRT.LoadStickyFromVars(chatVars)
 		built, err := s.resolveBuildFunc()(prompt.Input{
 			Character:    tc.char,
 			Persona:      tc.persona,
@@ -534,6 +537,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 			Model:        tc.conn.Model,
 			Render:       renderer.Render,
 			Renderer:     renderer,
+			PT:           ptRT,
 		})
 		if err != nil {
 			return "", fmt.Errorf("build prompt: %w", err)
@@ -800,7 +804,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderer, err := s.buildRenderer(ctx, tc.char.ID, tc.chat.ID, tc.macros.User, tc.char.Name, initData, branch)
+	renderer, chatVars, err := s.buildRenderer(ctx, tc.char.ID, tc.chat.ID, tc.macros.User, tc.char.Name, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -835,7 +839,9 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			StateView:        stateView,
 			Render:           renderer.Render,
 			Renderer:         renderer,
+			ChatVars:         chatVars,
 			OnCommitted: func(c agent.TurnCommit) {
+				s.persistStickyInjects(ctx, tc.chat.ID, c.StickyInjects)
 				runFn := s.resolveRunFunc()
 				if tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
 					bgConn := tc.bgConn
@@ -920,18 +926,45 @@ func (s *Service) loadVarsMap(ctx context.Context, scope string, ownerID uint64)
 	return vars, nil
 }
 
-func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, userName, charName string, stateData *state.OrderedValue, branch []model.Message) (*ejs.Renderer, error) {
+func (s *Service) persistStickyInjects(ctx context.Context, chatID uint64, sticky []prompt.PTStickyInject) {
+	vars, err := s.loadVarsMap(ctx, "chat", chatID)
+	if err != nil {
+		s.log.Warn("load chat variables for sticky injects failed", "chat_id", chatID, "err", err)
+		return
+	}
+	if vars == nil {
+		vars = map[string]any{}
+	}
+	_, hadPrev := vars["__pt_injects__"]
+	if len(sticky) == 0 && !hadPrev {
+		return
+	}
+	if len(sticky) == 0 {
+		delete(vars, "__pt_injects__")
+	} else {
+		vars["__pt_injects__"] = sticky
+	}
+	raw, err := json.Marshal(vars)
+	if err != nil {
+		return
+	}
+	if err := s.store.PutVariables(ctx, "chat", chatID, json.RawMessage(raw)); err != nil {
+		s.log.Warn("save sticky injects failed", "chat_id", chatID, "err", err)
+	}
+}
+
+func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, userName, charName string, stateData *state.OrderedValue, branch []model.Message) (*ejs.Renderer, map[string]any, error) {
 	chatVars, err := s.loadVarsMap(ctx, "chat", chatID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	charVars, err := s.loadVarsMap(ctx, "character", charID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	globalVars, err := s.loadVarsMap(ctx, "global", 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var initialVars map[string]any
@@ -968,9 +1001,9 @@ func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, user
 		CharName:  charName,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init ejs renderer: %w", err)
+		return nil, nil, fmt.Errorf("init ejs renderer: %w", err)
 	}
-	return renderer, nil
+	return renderer, chatVars, nil
 }
 
 func (s *Service) loadActiveMemory(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {

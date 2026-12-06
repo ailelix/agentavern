@@ -114,3 +114,43 @@ func TestScanKeywordsWithPTPreprocessingAndActiveWI(t *testing.T) {
 		t.Fatalf("unexpected outputs: %+v", step.Results)
 	}
 }
+
+func TestScanKeywordsWithPTRegexMatchedMessage(t *testing.T) {
+	lore := []model.LoreEntry{
+		{
+			ID:      20,
+			Title:   `[GENERATE:REGEX:\burgent\b]`,
+			Enabled: true,
+			Order:   1,
+			Content: `<%- matched_message_role %>#<%- matched_message_index %>:<%- matched_message %>`,
+		},
+		{
+			ID:      21,
+			Title:   `@INJECT regex='hello.*',role=system`,
+			Enabled: true,
+			Order:   2,
+			Content: `INJ_RE:<%- matched_message_role %>:<%- matched_message %>`,
+		},
+	}
+
+	r, err := ejs.NewRenderer(ejs.Env{})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+	rt := prompt.NewPTRuntime(r, "", lore, prompt.StaticMacros{})
+	branch := []model.Message{
+		{ID: 1, Role: "assistant", Content: "Hello traveler"},
+		{ID: 2, Role: "user", Content: "This is URGENT news"},
+	}
+
+	step := ScanKeywordsWithPT(branch, lore, prompt.StaticMacros{}, r.Render, rt)
+	if step == nil || len(step.Results) != 2 {
+		t.Fatalf("expected 2 regex pseudo-calls, got %+v", step)
+	}
+	if step.Results[0].Output != "user#1:This is URGENT news" {
+		t.Fatalf("unexpected [GENERATE:REGEX] output: %q", step.Results[0].Output)
+	}
+	if step.Results[1].Output != "assistant:Hello traveler" && step.Results[1].Output != "INJ_RE:assistant:Hello traveler" {
+		t.Fatalf("unexpected @INJECT regex output: %q", step.Results[1].Output)
+	}
+}

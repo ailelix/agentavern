@@ -62,20 +62,85 @@ func ScanKeywordsWithPT(branch []model.Message, lore []model.LoreEntry, macros p
 
 	var matched []model.LoreEntry
 	matchedIDs := make(map[uint64]bool)
+	regexLocals := make(map[uint64]map[string]any)
 
-	if strings.TrimSpace(scanText) != "" {
+	type scanCandidate struct {
+		index   int
+		role    string
+		content string
+	}
+	var regexWindow []scanCandidate
+	if len(branch) >= 2 && branch[len(branch)-2].Role == "assistant" {
+		regexWindow = append(regexWindow, scanCandidate{
+			index:   len(branch) - 2,
+			role:    "assistant",
+			content: string(branch[len(branch)-2].Content),
+		})
+	}
+	regexWindow = append(regexWindow, scanCandidate{
+		index:   len(branch) - 1,
+		role:    lastMsg.Role,
+		content: string(lastMsg.Content),
+	})
+
+	if strings.TrimSpace(scanText) != "" || len(regexWindow) > 0 {
 		for i, e := range lore {
 			pt := ptMetaFor(ptRT, i, e)
 			if pt.Render || pt.Initial || pt.OnlyPreload || pt.DontActivate || pt.Activate || e.Constant {
 				continue
 			}
-			if pt.Inject != nil || pt.Generate.Mode == "index" || pt.Generate.Mode == "regex" {
-				continue
-			}
-			if !(e.Enabled || pt.AlwaysEnabled) || e.Zone != "search" {
+			if !(e.Enabled || pt.AlwaysEnabled) {
 				continue
 			}
 			if alreadyLoaded[e.ID] {
+				continue
+			}
+
+			// Tier-3 regex triggers: [GENERATE:REGEX:pat] or @INJECT regex=pat (case-insensitive).
+			var regexPat string
+			if pt.Generate.Mode == "regex" {
+				regexPat = pt.Generate.Regex
+			} else if pt.Inject != nil && pt.Inject.Mode == "regex" {
+				regexPat = pt.Inject.Regex
+			}
+			if regexPat != "" {
+				re, err := prompt.CompileCaseInsensitiveRegex(regexPat)
+				if err != nil {
+					slog.Warn("pt invalid trigger regex", "title", e.Title, "pattern", regexPat, "err", err)
+					continue
+				}
+				var hitCand *scanCandidate
+				// Prefer latest matching message in scan window.
+				for cIdx := len(regexWindow) - 1; cIdx >= 0; cIdx-- {
+					cand := regexWindow[cIdx]
+					ok, mErr := re.MatchString(cand.content)
+					if mErr == nil && ok {
+						hitCand = &cand
+						break
+					}
+				}
+				if hitCand == nil {
+					continue
+				}
+				if pt.IfExpr != "" && (ptRT == nil || !ptRT.EvalIf(i)) {
+					continue
+				}
+				matched = append(matched, e)
+				if e.ID > 0 {
+					matchedIDs[e.ID] = true
+					regexLocals[e.ID] = map[string]any{
+						"matched_message":       hitCand.content,
+						"matched_message_index": hitCand.index,
+						"matched_message_role":  hitCand.role,
+					}
+				}
+				continue
+			}
+
+			if pt.Inject != nil || pt.Generate.Mode == "index" {
+				continue
+			}
+			if e.Zone != "search" {
 				continue
 			}
 			if !anyKeyHit(scanText, e.Keys) {
@@ -156,7 +221,7 @@ func ScanKeywordsWithPT(branch []model.Message, lore []model.LoreEntry, macros p
 		step.Results = append(step.Results, llm.ToolResult{
 			CallID: callID,
 			Name:   "lore_read",
-			Output: renderLoreEntryWithMacros(e, macros, render, false),
+			Output: renderLoreEntryWithLocals(e, macros, render, ptRT, regexLocals[e.ID], false),
 		})
 	}
 	return step
@@ -170,10 +235,22 @@ func ptMetaFor(rt *prompt.PTRuntime, idx int, e model.LoreEntry) prompt.PTMeta {
 }
 
 func renderLoreEntryWithMacros(e model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), annotateUnrendered bool) string {
+	return renderLoreEntryWithLocals(e, macros, render, nil, nil, annotateUnrendered)
+}
+
+func renderLoreEntryWithLocals(e model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), ptRT *prompt.PTRuntime, locals map[string]any, annotateUnrendered bool) string {
 	pt := prompt.ParsePT(e.Title, e.Content)
 	out, isEJS := prompt.PrepareLoreTemplate(e, pt, macros)
 	if !isEJS {
 		return out
+	}
+	if len(locals) > 0 && ptRT != nil && ptRT.Renderer != nil {
+		rendered, err := ptRT.Renderer.RenderNested(out, locals)
+		if err != nil {
+			slog.Warn("ejs render failed in lore", "title", e.Title, "entry_id", e.ID, "err", err)
+			return ""
+		}
+		return rendered
 	}
 	if render == nil {
 		if annotateUnrendered {

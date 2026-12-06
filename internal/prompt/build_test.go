@@ -706,3 +706,73 @@ func TestPTTier2WorldinfoOrchestration(t *testing.T) {
 		t.Fatalf("unexpected ④ order (before=%d state=%d phi=%d after=%d) in:\n%s", idxBefore, idxState, idxPHI, idxAfter, built.Tail)
 	}
 }
+
+func TestPTTier3ExactAndFlattenedInjectAndActivateRegex(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	lore := []model.LoreEntry{
+		{
+			ID:      1,
+			Title:   "@INJECT target=user,index=-1,at=before,role=system,order=1",
+			Enabled: true,
+			Content: "EXACT_BEFORE",
+		},
+		{
+			ID:      2,
+			Title:   "@INJECT pos=-1,role=user,order=2",
+			Enabled: true,
+			Content: "EXACT_AFTER",
+		},
+		{
+			ID:      3,
+			Title:   "@INJECT target=assistant,index=1,at=after,role=assistant,order=3",
+			Enabled: true,
+			Content: "HIST_FLATTEN",
+		},
+		{
+			ID:       4,
+			Title:    "RegexMod",
+			Zone:     "tail",
+			Constant: true,
+			Enabled:  true,
+			Content:  `<% activateRegex(/REPLACE_ME/g, 'REPLACED'); %>TAIL_BASE REPLACE_ME`,
+		},
+	}
+
+	r, err := ejs.NewRenderer(ejs.Env{})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	built, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Lore:      lore,
+		Branch: []model.Message{
+			{Role: "assistant", Content: "Greet"},
+			{Role: "user", Content: "LATEST_USER"},
+		},
+		Renderer: r,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	lastMsg := built.Request.Messages[len(built.Request.Messages)-1]
+	if lastMsg.Role != "user" || len(lastMsg.Parts) != 4 {
+		t.Fatalf("expected 4 parts on latest user message (before, user, after, ④), got %+v", lastMsg.Parts)
+	}
+	if lastMsg.Parts[0].Text != "EXACT_BEFORE" || lastMsg.Parts[0].CacheBreak {
+		t.Fatalf("unexpected part[0]: %+v", lastMsg.Parts[0])
+	}
+	if lastMsg.Parts[1].Text != "LATEST_USER" || !lastMsg.Parts[1].CacheBreak {
+		t.Fatalf("expected CacheBreak=true only on user正文 part[1], got %+v", lastMsg.Parts[1])
+	}
+	if lastMsg.Parts[2].Text != "EXACT_AFTER" || lastMsg.Parts[2].CacheBreak {
+		t.Fatalf("unexpected part[2]: %+v", lastMsg.Parts[2])
+	}
+	if lastMsg.Parts[3].CacheBreak || !strings.Contains(lastMsg.Parts[3].Text, "[assistant]\nHIST_FLATTEN") {
+		t.Fatalf("expected flattened history injection in ④ part[3], got %+v", lastMsg.Parts[3])
+	}
+	if !strings.Contains(built.Tail, "TAIL_BASE REPLACED") || strings.Contains(built.Tail, "REPLACE_ME") {
+		t.Fatalf("expected activateRegex applied to ④, got:\n%s", built.Tail)
+	}
+}

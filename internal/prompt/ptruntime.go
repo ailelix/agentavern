@@ -1,13 +1,16 @@
 package prompt
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/dlclark/regexp2"
+	"github.com/dop251/goja"
 
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -35,8 +38,36 @@ func PrepareLoreTemplate(e model.LoreEntry, pt PTMeta, macros StaticMacros) (exp
 	return expanded, isEJS
 }
 
+// PTStickyInject represents a sticky injectPrompt entry persisted in chat variables (__pt_injects__).
+type PTStickyInject struct {
+	Key       string `json:"key"`
+	UID       string `json:"uid,omitempty"`
+	Prompt    string `json:"prompt"`
+	Order     int    `json:"order"`
+	Remaining int    `json:"remaining"`
+}
+
+type ptTurnInject struct {
+	Key    string
+	UID    string
+	Prompt string
+	Order  int
+	Sticky int
+	Seq    int
+}
+
+type ptTempRegex struct {
+	UUID    string
+	re      *regexp2.Regexp
+	replace string
+	repFn   goja.Callable
+	global  bool
+	order   int
+	seq     int
+}
+
 // PTRuntime coordinates per-turn PT execution: preload, preprocessing, @@if evaluation,
-// getwi, and activewi tracking on a single ejs.Renderer.
+// getwi, activewi, injectPrompt (with sticky), and activateRegex on a single ejs.Renderer.
 type PTRuntime struct {
 	Renderer     *ejs.Renderer
 	LorebookName string
@@ -51,6 +82,10 @@ type PTRuntime struct {
 	activatedIDs []uint64
 	activatedSet map[uint64]bool
 	ifCache      map[int]bool
+
+	carriedSticky []PTStickyInject
+	turnInjects   []ptTurnInject
+	tempRegexes   []ptTempRegex
 }
 
 // NewPTRuntime constructs a PTRuntime and registers getwi/activewi helpers on renderer.
@@ -82,7 +117,339 @@ func (rt *PTRuntime) attach() {
 	_ = rt.Renderer.SetGlobal("__activewiGo", func(book, kind, strVal string, numVal int, flags string) any {
 		return rt.evalActiveWI(book, kind, strVal, numVal, flags)
 	})
+	_ = rt.Renderer.SetGlobal("__injectPromptGo", func(key, content string, order, sticky int, uid string) {
+		rt.addTurnInject(key, content, order, sticky, uid)
+	})
+	_ = rt.Renderer.SetGlobal("__getInjectedGo", func(key string) []string {
+		return rt.getInjectedForKey(key)
+	})
+	_ = rt.Renderer.SetGlobal("__activateRegexGo", func(call goja.FunctionCall) goja.Value {
+		rt.registerTempRegex(call)
+		return goja.Undefined()
+	})
 	_ = rt.Renderer.RunSetup(ptRuntimeSetupJS)
+}
+
+// LoadStickyFromVars parses persisted __pt_injects__ from chat variables.
+func (rt *PTRuntime) LoadStickyFromVars(chatVars map[string]any) {
+	if rt == nil || len(chatVars) == 0 {
+		return
+	}
+	raw, ok := chatVars["__pt_injects__"]
+	if !ok || raw == nil {
+		return
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return
+	}
+	var list []PTStickyInject
+	if err := json.Unmarshal(b, &list); err != nil {
+		return
+	}
+	rt.carriedSticky = nil
+	for _, it := range list {
+		if it.Remaining > 0 && it.Prompt != "" {
+			rt.carriedSticky = append(rt.carriedSticky, it)
+		}
+	}
+}
+
+func (rt *PTRuntime) addTurnInject(key, content string, order, sticky int, uid string) {
+	if rt == nil {
+		return
+	}
+	rt.turnInjects = append(rt.turnInjects, ptTurnInject{
+		Key:    key,
+		UID:    uid,
+		Prompt: content,
+		Order:  order,
+		Sticky: sticky,
+		Seq:    len(rt.turnInjects),
+	})
+}
+
+func injectIdentity(key, uid string, seq int) string {
+	if uid != "" {
+		return key + "\x00uid:" + uid
+	}
+	return fmt.Sprintf("%s\x00seq:%d", key, seq)
+}
+
+func (rt *PTRuntime) effectiveInjects() []ptTurnInject {
+	if rt == nil {
+		return nil
+	}
+	byKeyUID := make(map[string]int)
+	var out []ptTurnInject
+
+	for i, s := range rt.carriedSticky {
+		if s.Remaining <= 0 || strings.TrimSpace(s.Prompt) == "" {
+			continue
+		}
+		item := ptTurnInject{
+			Key:    s.Key,
+			UID:    s.UID,
+			Prompt: s.Prompt,
+			Order:  s.Order,
+			Seq:    i,
+		}
+		if s.UID != "" {
+			byKeyUID[s.Key+"\x00"+s.UID] = len(out)
+		}
+		out = append(out, item)
+	}
+
+	offset := len(rt.carriedSticky)
+	for _, inj := range rt.turnInjects {
+		if strings.TrimSpace(inj.Prompt) == "" {
+			continue
+		}
+		inj.Seq += offset
+		if inj.UID != "" {
+			k := inj.Key + "\x00" + inj.UID
+			if prevIdx, exists := byKeyUID[k]; exists {
+				out[prevIdx] = inj
+				continue
+			}
+			byKeyUID[k] = len(out)
+		}
+		out = append(out, inj)
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Order != out[j].Order {
+			return out[i].Order < out[j].Order
+		}
+		return out[i].Seq < out[j].Seq
+	})
+	return out
+}
+
+func (rt *PTRuntime) getInjectedForKey(key string) []string {
+	var out []string
+	for _, inj := range rt.effectiveInjects() {
+		if inj.Key == key {
+			out = append(out, inj.Prompt)
+		}
+	}
+	return out
+}
+
+// TailInjectPrompts returns all active injectPrompt payloads ordered by Order for ④.
+func (rt *PTRuntime) TailInjectPrompts() []string {
+	injects := rt.effectiveInjects()
+	if len(injects) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(injects))
+	for _, inj := range injects {
+		out = append(out, inj.Prompt)
+	}
+	return out
+}
+
+// NextStickyInjects computes the updated __pt_injects__ slice to persist after this turn:
+// carried items decrement Remaining by 1 (pruned at 0), and newly injected sticky>0 items are recorded.
+func (rt *PTRuntime) NextStickyInjects() []PTStickyInject {
+	if rt == nil {
+		return nil
+	}
+	var out []PTStickyInject
+	byUID := make(map[string]int)
+
+	for _, s := range rt.carriedSticky {
+		nextRem := s.Remaining - 1
+		if nextRem <= 0 || strings.TrimSpace(s.Prompt) == "" {
+			continue
+		}
+		s.Remaining = nextRem
+		if s.UID != "" {
+			byUID[s.Key+"\x00"+s.UID] = len(out)
+		}
+		out = append(out, s)
+	}
+
+	for _, inj := range rt.turnInjects {
+		if inj.Sticky <= 0 || strings.TrimSpace(inj.Prompt) == "" {
+			continue
+		}
+		entry := PTStickyInject{
+			Key:       inj.Key,
+			UID:       inj.UID,
+			Prompt:    inj.Prompt,
+			Order:     inj.Order,
+			Remaining: inj.Sticky,
+		}
+		if inj.UID != "" {
+			k := inj.Key + "\x00" + inj.UID
+			if idx, ok := byUID[k]; ok {
+				out[idx] = entry
+				continue
+			}
+			byUID[k] = len(out)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func (rt *PTRuntime) registerTempRegex(call goja.FunctionCall) {
+	if len(call.Arguments) < 2 {
+		return
+	}
+	patArg := call.Arguments[0]
+	repArg := call.Arguments[1]
+
+	var pattern, flags string
+	if patArg != nil && !goja.IsUndefined(patArg) && !goja.IsNull(patArg) {
+		if obj, ok := patArg.(*goja.Object); ok && obj.ClassName() == "RegExp" {
+			if src := obj.Get("source"); src != nil {
+				pattern = src.String()
+			}
+			if fl := obj.Get("flags"); fl != nil {
+				flags = fl.String()
+			}
+		} else {
+			pattern, flags = parseFindRegex(patArg.String())
+		}
+	}
+	if pattern == "" {
+		return
+	}
+
+	var opts regexp2.RegexOptions
+	var global bool
+	for i := 0; i < len(flags); i++ {
+		switch flags[i] {
+		case 'g':
+			global = true
+		case 'i':
+			opts |= regexp2.IgnoreCase
+		case 'm':
+			opts |= regexp2.Multiline
+		case 's':
+			opts |= regexp2.Singleline
+		}
+	}
+	re, err := regexp2.Compile(pattern, opts)
+	if err != nil {
+		slog.Warn("pt activateRegex invalid pattern", "pattern", pattern, "err", err)
+		return
+	}
+	re.MatchTimeout = regexMatchTimeout
+
+	order := 100
+	var uuid string
+	if len(call.Arguments) >= 3 && call.Arguments[2] != nil && !goja.IsUndefined(call.Arguments[2]) && !goja.IsNull(call.Arguments[2]) {
+		if optsMap, ok := call.Arguments[2].Export().(map[string]any); ok {
+			if v, ok := optsMap["order"]; ok {
+				switch n := v.(type) {
+				case int64:
+					order = int(n)
+				case float64:
+					order = int(n)
+				case int:
+					order = n
+				}
+			}
+			if u, ok := optsMap["uuid"].(string); ok {
+				uuid = u
+			}
+		}
+	}
+
+	var repStr string
+	var repFn goja.Callable
+	if fn, ok := goja.AssertFunction(repArg); ok {
+		repFn = fn
+	} else if repArg != nil && !goja.IsUndefined(repArg) && !goja.IsNull(repArg) {
+		repStr = repArg.String()
+	}
+
+	item := ptTempRegex{
+		UUID:    uuid,
+		re:      re,
+		replace: repStr,
+		repFn:   repFn,
+		global:  global,
+		order:   order,
+		seq:     len(rt.tempRegexes),
+	}
+	if uuid != "" {
+		for i := range rt.tempRegexes {
+			if rt.tempRegexes[i].UUID == uuid {
+				item.seq = rt.tempRegexes[i].seq
+				rt.tempRegexes[i] = item
+				return
+			}
+		}
+	}
+	rt.tempRegexes = append(rt.tempRegexes, item)
+}
+
+// ApplyTailRegexes executes temporary activateRegex rules against the assembled ④ text.
+func (rt *PTRuntime) ApplyTailRegexes(tail string) string {
+	if rt == nil || len(rt.tempRegexes) == 0 || tail == "" {
+		return tail
+	}
+	rules := slices.Clone(rt.tempRegexes)
+	sort.SliceStable(rules, func(i, j int) bool {
+		if rules[i].order != rules[j].order {
+			return rules[i].order < rules[j].order
+		}
+		return rules[i].seq < rules[j].seq
+	})
+
+	out := tail
+	for _, r := range rules {
+		count := 1
+		if r.global {
+			count = -1
+		}
+		replaced, err := r.re.ReplaceFunc(out, func(m regexp2.Match) string {
+			if r.repFn != nil {
+				groups := m.Groups()
+				args := make([]goja.Value, 0, len(groups))
+				for _, g := range groups {
+					args = append(args, rt.Renderer.ToValue(g.String()))
+				}
+				res, fnErr := r.repFn(goja.Undefined(), args...)
+				if fnErr != nil || res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
+					return m.String()
+				}
+				return res.String()
+			}
+			return expandReplacement(r.replace, &m, m.String(), nil)
+		}, 0, count)
+		if err != nil {
+			slog.Warn("pt activateRegex execution failed", "err", err)
+			continue
+		}
+		out = replaced
+	}
+	slog.Info("pt activateRegex applied to tail", "rules", len(rules))
+	return out
+}
+
+// CompileCaseInsensitiveRegex compiles pattern with regexp2.IgnoreCase and 200ms timeout.
+func CompileCaseInsensitiveRegex(pattern string) (*regexp2.Regexp, error) {
+	re, err := regexp2.Compile(pattern, regexp2.IgnoreCase)
+	if err != nil {
+		return nil, err
+	}
+	re.MatchTimeout = regexMatchTimeout
+	return re, nil
+}
+
+// FormatMatchedRole normalizes message role for PT matched_message_role.
+func FormatMatchedRole(role string) string {
+	switch role {
+	case "user", "assistant", "system":
+		return role
+	default:
+		return strconv.Quote(role)
+	}
 }
 
 // MetaAt returns the parsed PTMeta for lore[idx].
@@ -407,4 +774,36 @@ async function activewi() {
 	return __activewiGo(book, kind, strVal, numVal, flags);
 }
 var activateWorldInfo = activewi;
+
+function injectPrompt(key, prompt, order, sticky, uid) {
+	__injectPromptGo(
+		key == null ? '' : String(key),
+		prompt == null ? '' : String(prompt),
+		order == null ? 100 : Number(order),
+		sticky == null ? 0 : Number(sticky),
+		uid == null ? '' : String(uid)
+	);
+}
+
+function getPromptsInjected(key, postprocess) {
+	var list = __getInjectedGo(key == null ? '' : String(key));
+	var out = Array.isArray(list) ? list.join('\n') : '';
+	if (Array.isArray(postprocess)) {
+		for (var i = 0; i < postprocess.length; i++) {
+			var p = postprocess[i];
+			if (!p || p.search === undefined) continue;
+			out = out.replace(p.search, p.replace == null ? '' : String(p.replace));
+		}
+	}
+	return out;
+}
+
+function hasPromptsInjected(key) {
+	var list = __getInjectedGo(key == null ? '' : String(key));
+	return Array.isArray(list) && list.length > 0;
+}
+
+function activateRegex(pattern, replace, opts) {
+	__activateRegexGo(pattern, replace, opts || {});
+}
 `

@@ -55,6 +55,7 @@ type TurnCommit struct {
 	InitialStateView string
 	BaseSnapshotID   *uint64
 	MainPatches      []state.PatchOp
+	StickyInjects    []prompt.PTStickyInject
 }
 
 // TurnInput supplies all context required to execute one Agent narrative turn.
@@ -84,6 +85,7 @@ type TurnInput struct {
 	StateView        string
 	Render           func(tpl string) (string, error)
 	Renderer         *ejs.Renderer
+	ChatVars         map[string]any
 	OnCommitted      func(TurnCommit)
 }
 
@@ -134,6 +136,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	var ptRT *prompt.PTRuntime
 	if in.Renderer != nil {
 		ptRT = prompt.NewPTRuntime(in.Renderer, in.LorebookName, in.Lore, staticMacros)
+		ptRT.LoadStickyFromVars(in.ChatVars)
 	}
 
 	// Step 1: Keyword scan (with PT preload/preprocessing/activewi) and synthetic step 0 pseudo-call placeholder.
@@ -444,12 +447,17 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			initView = in.State.InitialView(4000)
 			patches = append([]state.PatchOp(nil), in.State.AppliedPatches...)
 		}
+		var sticky []prompt.PTStickyInject
+		if ptRT != nil {
+			sticky = ptRT.NextStickyInjects()
+		}
 		in.OnCommitted(TurnCommit{
 			AssistantMsg:     assistantMsg,
 			UserText:         userText,
 			InitialStateView: initView,
 			BaseSnapshotID:   baseSnapID,
 			MainPatches:      patches,
+			StickyInjects:    sticky,
 		})
 	}
 

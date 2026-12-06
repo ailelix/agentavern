@@ -332,3 +332,69 @@ func TestChatConcurrentSendBusy(t *testing.T) {
 		t.Fatalf("timed out waiting for post-completion Send")
 	}
 }
+
+func TestPTInjectPromptStickyAcrossTurns(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := setupChatTest(t)
+
+	ch := &model.Character{
+		Name:     "StickyChar",
+		FirstMes: "Hello.",
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{
+		Character: ch,
+		Lorebook:  &model.Lorebook{Name: "LB"},
+		LoreEntries: []model.LoreEntry{
+			{
+				Title:    "StickySetter",
+				Zone:     "tail",
+				Constant: true,
+				Enabled:  true,
+				Content:  `<% if (getChatMessages(-1, -1, 'user')[0].indexOf('ARM') !== -1) { injectPrompt('cot', 'STICKY_NOTE', 10, 2, 'u1'); } %>`,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	var observedTails []string
+	svc.run = func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		observedTails = append(observedTails, lastUserTailText(req))
+		chEv := make(chan llm.Event, 2)
+		chEv <- llm.Event{Kind: llm.EventText, Text: "ok"}
+		chEv <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(chEv)
+		return chEv, nil
+	}
+
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	// Turn 1: triggers injectPrompt(sticky=2); Turn 2 & 3 carry sticky; Turn 4 expires.
+	for i, msg := range []string{"ARM now", "turn2", "turn3", "turn4"} {
+		evCh, err := svc.Send(ctx, chatObj.ID, msg)
+		if err != nil {
+			t.Fatalf("Send %d: %v", i+1, err)
+		}
+		for ev := range evCh {
+			if ev.Kind == "error" {
+				t.Fatalf("turn %d error: %v", i+1, ev.Err)
+			}
+		}
+		_ = svc.WaitJobs(ctx, chatObj.ID)
+	}
+
+	if len(observedTails) != 4 {
+		t.Fatalf("expected 4 turns, got %d", len(observedTails))
+	}
+	for i := 0; i < 3; i++ {
+		if !strings.Contains(observedTails[i], "STICKY_NOTE") {
+			t.Fatalf("turn %d expected STICKY_NOTE in ④, got %q", i+1, observedTails[i])
+		}
+	}
+	if strings.Contains(observedTails[3], "STICKY_NOTE") {
+		t.Fatalf("turn 4 expected sticky to expire, still saw %q", observedTails[3])
+	}
+}

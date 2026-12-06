@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 
@@ -91,7 +92,6 @@ func Build(in Input) (Built, error) {
 
 	loreBuckets := classifyLore(in, rt)
 	prefix, dynamicFromPrefix := buildPrefix(in, loreBuckets, baseMacros)
-	tail := buildTail(in, loreBuckets, dynamicFromPrefix, baseMacros)
 
 	sysParts := make([]llm.Part, 0, 2)
 	if prefix != "" {
@@ -110,6 +110,31 @@ func Build(in Input) (Built, error) {
 	lastIdx := len(convMsgs) - 1
 	lastParts := convMsgs[lastIdx].Parts
 	lastParts[len(lastParts)-1].CacheBreak = true
+
+	lastUserConvIdx := -1
+	for i := len(convMsgs) - 1; i >= 0; i-- {
+		if convMsgs[i].Role == "user" {
+			lastUserConvIdx = i
+			break
+		}
+	}
+
+	exactBefore, exactAfter, flatInjects := resolveInjections(in, rt, loreBuckets.injects, len(sysParts) > 0, convMsgs, lastUserConvIdx, baseMacros)
+	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, baseMacros)
+
+	if lastUserConvIdx >= 0 && (len(exactBefore) > 0 || len(exactAfter) > 0) {
+		origParts := convMsgs[lastUserConvIdx].Parts
+		rebuilt := make([]llm.Part, 0, len(exactBefore)+len(origParts)+len(exactAfter))
+		for _, txt := range exactBefore {
+			rebuilt = append(rebuilt, llm.Part{Text: txt, CacheBreak: false})
+		}
+		rebuilt = append(rebuilt, origParts...)
+		for _, txt := range exactAfter {
+			rebuilt = append(rebuilt, llm.Part{Text: txt, CacheBreak: false})
+		}
+		convMsgs[lastUserConvIdx].Parts = rebuilt
+	}
+
 	if tail != "" {
 		if convMsgs[lastIdx].Role == "user" {
 			convMsgs[lastIdx].Parts = append(convMsgs[lastIdx].Parts, llm.Part{
@@ -148,6 +173,7 @@ type loreBuckets struct {
 	tail         []resolvedLore
 	genBefore    []resolvedLore
 	genAfter     []resolvedLore
+	injects      []resolvedLore
 }
 
 func classifyLore(in Input, rt *PTRuntime) loreBuckets {
@@ -162,10 +188,17 @@ func classifyLore(in Input, rt *PTRuntime) loreBuckets {
 		if pt.Render || pt.Initial || pt.OnlyPreload || pt.DontActivate {
 			continue
 		}
-		if pt.Inject != nil || pt.Generate.Mode == "index" || pt.Generate.Mode == "regex" {
+		if pt.Generate.Mode == "regex" || (pt.Inject != nil && pt.Inject.Mode == "regex") {
 			continue
 		}
 		if !(e.Enabled || pt.AlwaysEnabled) {
+			continue
+		}
+		if pt.Generate.Mode == "index" || (pt.Inject != nil && (pt.Inject.Mode == "pos" || pt.Inject.Mode == "target")) {
+			if pt.IfExpr != "" && (rt == nil || !rt.EvalIf(i)) {
+				continue
+			}
+			b.injects = append(b.injects, resolvedLore{entry: e, pt: pt})
 			continue
 		}
 		constant := e.Constant || pt.Activate
@@ -360,7 +393,130 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros) (string
 	return strings.Join(segs, "\n\n"), dynamic
 }
 
-func buildTail(in Input, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, baseMacros StaticMacros) string {
+func resolveInjections(
+	in Input,
+	rt *PTRuntime,
+	injects []resolvedLore,
+	hasSys bool,
+	convMsgs []llm.Message,
+	lastUserConvIdx int,
+	baseMacros StaticMacros,
+) (exactBefore, exactAfter, flattened []string) {
+	if len(injects) == 0 {
+		return nil, nil, nil
+	}
+
+	sortOrder := func(rl resolvedLore) int {
+		if rl.pt.Inject != nil && rl.pt.Inject.HasOrder {
+			return rl.pt.Inject.Order
+		}
+		return rl.entry.Order
+	}
+	sorted := slices.Clone(injects)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		oi, oj := sortOrder(sorted[i]), sortOrder(sorted[j])
+		if oi != oj {
+			return oi < oj
+		}
+		return sorted[i].entry.ID < sorted[j].entry.ID
+	})
+
+	sysCount := 0
+	if hasSys {
+		sysCount = 1
+	}
+	totalMsgs := sysCount + len(convMsgs)
+	latestTotalIdx := -1
+	if lastUserConvIdx >= 0 {
+		latestTotalIdx = sysCount + lastUserConvIdx
+	}
+	// When no trailing keyword placeholder exists, last message in prompt IS convMsgs[lastUserConvIdx].
+	isLastMsg := func(totalIdx int) bool {
+		return latestTotalIdx >= 0 && totalIdx == latestTotalIdx
+	}
+
+	roles := make([]string, 0, totalMsgs)
+	if hasSys {
+		roles = append(roles, "system")
+	}
+	for _, m := range convMsgs {
+		roles = append(roles, m.Role)
+	}
+
+	for _, rl := range sorted {
+		expanded, isEJS := PrepareLoreTemplate(rl.entry, rl.pt, baseMacros)
+		text := expanded
+		if isEJS {
+			if in.Render == nil {
+				continue
+			}
+			out, err := in.Render(expanded)
+			if err != nil {
+				slog.Warn("ejs render failed in injection", "source", LoreSource(rl.entry), "err", err)
+				continue
+			}
+			text = out
+		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+
+		var exact bool
+		var at string
+		roleLabel := "system"
+
+		if rl.pt.Generate.Mode == "index" {
+			idx := rl.pt.Generate.Index
+			resolved := idx
+			if idx < 0 {
+				resolved = totalMsgs + idx
+			}
+			if isLastMsg(resolved) {
+				exact = true
+				at = rl.pt.Generate.Position
+			}
+		} else if inj := rl.pt.Inject; inj != nil {
+			roleLabel = inj.Role
+			switch inj.Mode {
+			case "pos":
+				if inj.Pos == -1 || inj.Pos == totalMsgs {
+					exact = true
+					at = "after"
+				}
+			case "target":
+				var matches []int
+				for i, r := range roles {
+					if r == inj.Target {
+						matches = append(matches, i)
+					}
+				}
+				k := -1
+				if inj.Index > 0 {
+					k = inj.Index - 1
+				} else if inj.Index < 0 {
+					k = len(matches) + inj.Index
+				}
+				if k >= 0 && k < len(matches) && isLastMsg(matches[k]) {
+					exact = true
+					at = inj.At
+				}
+			}
+		}
+
+		if exact {
+			if at == "after" {
+				exactAfter = append(exactAfter, text)
+			} else {
+				exactBefore = append(exactBefore, text)
+			}
+		} else {
+			flattened = append(flattened, fmt.Sprintf("[%s]\n%s", roleLabel, text))
+		}
+	}
+	return exactBefore, exactAfter, flattened
+}
+
+func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, flatInjects []string, baseMacros StaticMacros) string {
 	var segs []string
 
 	appendExpanded := func(expanded string, label string, flaggedEJS bool) {
@@ -448,12 +604,30 @@ func buildTail(in Input, buckets loreBuckets, dynamicFromPrefix []dynamicSegment
 	// 3. Character PostHistoryInstructions.
 	appendSeg(in.Character.PostHistoryInstructions, "char:post_history_instructions", false)
 
-	// 4. @@generate_after / [GENERATE:AFTER] entries at the end of ④.
+	// 4. Flattened historical @INJECT / [GENERATE:idx] and injectPrompt entries (ordered by Order).
+	for _, s := range flatInjects {
+		if strings.TrimSpace(s) != "" {
+			segs = append(segs, s)
+		}
+	}
+	if rt != nil {
+		for _, s := range rt.TailInjectPrompts() {
+			if strings.TrimSpace(s) != "" {
+				segs = append(segs, s)
+			}
+		}
+	}
+
+	// 5. @@generate_after / [GENERATE:AFTER] entries at the end of ④.
 	for _, rl := range buckets.genAfter {
 		appendLore(rl)
 	}
 
-	return strings.Join(segs, "\n\n")
+	out := strings.Join(segs, "\n\n")
+	if rt != nil {
+		out = rt.ApplyTailRegexes(out)
+	}
+	return out
 }
 
 func formatMemory(m *model.MemoryVersion) string {
