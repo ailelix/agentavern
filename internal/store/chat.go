@@ -1,0 +1,78 @@
+package store
+
+import (
+	"context"
+	"slices"
+
+	"gorm.io/gorm"
+
+	"github.com/ailelix/AgenTavern/internal/model"
+)
+
+// CreateChat creates a new chat session.
+func (s *Store) CreateChat(ctx context.Context, chat *model.Chat) error {
+	return s.db.WithContext(ctx).Create(chat).Error
+}
+
+// AppendMessage inserts a message and updates its chat's CurrentLeafID to the new message.
+func (s *Store) AppendMessage(ctx context.Context, m *model.Message) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(m).Error; err != nil {
+			return err
+		}
+		return tx.Model(&model.Chat{}).
+			Where("id = ?", m.ChatID).
+			Update("current_leaf_id", m.ID).Error
+	})
+}
+
+// Children returns all direct child messages (swipes) under parentID in ascending ID order.
+func (s *Store) Children(ctx context.Context, parentID *uint64, chatID uint64) ([]model.Message, error) {
+	var msgs []model.Message
+	q := s.db.WithContext(ctx).Where("chat_id = ?", chatID)
+	if parentID == nil {
+		q = q.Where("parent_id IS NULL")
+	} else {
+		q = q.Where("parent_id = ?", *parentID)
+	}
+	if err := q.Order("id asc").Find(&msgs).Error; err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
+// Branch walks ParentID links from leafID up to the root and returns the path in root-to-leaf order.
+func (s *Store) Branch(ctx context.Context, leafID uint64) ([]model.Message, error) {
+	db := s.db.WithContext(ctx)
+	var reversed []model.Message
+	seen := make(map[uint64]struct{})
+
+	curID := leafID
+	for {
+		if _, dup := seen[curID]; dup {
+			return nil, ErrCycleDetected
+		}
+		seen[curID] = struct{}{}
+
+		var m model.Message
+		if err := db.First(&m, curID).Error; err != nil {
+			return nil, err
+		}
+		reversed = append(reversed, m)
+		if m.ParentID == nil {
+			break
+		}
+		curID = *m.ParentID
+	}
+
+	slices.Reverse(reversed)
+	return reversed, nil
+}
+
+// SetCurrentLeaf switches the active branch leaf of a chat.
+func (s *Store) SetCurrentLeaf(ctx context.Context, chatID uint64, leafID *uint64) error {
+	return s.db.WithContext(ctx).
+		Model(&model.Chat{}).
+		Where("id = ?", chatID).
+		Update("current_leaf_id", leafID).Error
+}

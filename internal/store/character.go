@@ -1,0 +1,157 @@
+package store
+
+import (
+	"context"
+	"errors"
+
+	"gorm.io/gorm"
+
+	"github.com/ailelix/AgenTavern/internal/model"
+)
+
+// CharacterGraph bundles a character and its owned records for atomic creation.
+type CharacterGraph struct {
+	Character     *model.Character
+	Lorebook      *model.Lorebook
+	LoreEntries   []model.LoreEntry
+	RegexScripts  []model.RegexScript
+	CardScripts   []model.CardScript
+	StateTemplate *model.StateTemplate
+}
+
+// CreateCharacterGraph inserts a character and all associated sub-resources in one transaction.
+func (s *Store) CreateCharacterGraph(ctx context.Context, g *CharacterGraph) error {
+	if g == nil || g.Character == nil {
+		return errors.New("character graph requires non-nil Character")
+	}
+
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(g.Character).Error; err != nil {
+			return err
+		}
+		charID := g.Character.ID
+
+		if g.Lorebook != nil {
+			g.Lorebook.CharacterID = &charID
+			if err := tx.Create(g.Lorebook).Error; err != nil {
+				return err
+			}
+			lbID := g.Lorebook.ID
+			g.Character.LorebookID = &lbID
+			if err := tx.Model(g.Character).Update("lorebook_id", lbID).Error; err != nil {
+				return err
+			}
+			if len(g.LoreEntries) > 0 {
+				for i := range g.LoreEntries {
+					g.LoreEntries[i].LorebookID = lbID
+				}
+				if err := tx.Create(&g.LoreEntries).Error; err != nil {
+					return err
+				}
+			}
+		}
+
+		if len(g.RegexScripts) > 0 {
+			for i := range g.RegexScripts {
+				g.RegexScripts[i].Scope = "character"
+				g.RegexScripts[i].OwnerID = charID
+			}
+			if err := tx.Create(&g.RegexScripts).Error; err != nil {
+				return err
+			}
+		}
+
+		if len(g.CardScripts) > 0 {
+			for i := range g.CardScripts {
+				g.CardScripts[i].CharacterID = charID
+			}
+			if err := tx.Create(&g.CardScripts).Error; err != nil {
+				return err
+			}
+		}
+
+		if g.StateTemplate != nil {
+			g.StateTemplate.CharacterID = charID
+			if err := tx.Create(g.StateTemplate).Error; err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+}
+
+// GetCharacter loads a single character by ID.
+func (s *Store) GetCharacter(ctx context.Context, id uint64) (*model.Character, error) {
+	var c model.Character
+	if err := s.db.WithContext(ctx).First(&c, id).Error; err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// ListCharacters returns all characters without the heavy RawJSON column.
+func (s *Store) ListCharacters(ctx context.Context) ([]model.Character, error) {
+	var chars []model.Character
+	if err := s.db.WithContext(ctx).Omit("RawJSON").Order("id asc").Find(&chars).Error; err != nil {
+		return nil, err
+	}
+	return chars, nil
+}
+
+// DeleteCharacter cascades deletion across embedded lorebooks, scripts, templates, chats, and variables.
+func (s *Store) DeleteCharacter(ctx context.Context, id uint64) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var lorebookIDs []uint64
+		if err := tx.Model(&model.Lorebook{}).Where("character_id = ?", id).Pluck("id", &lorebookIDs).Error; err != nil {
+			return err
+		}
+		if len(lorebookIDs) > 0 {
+			if err := tx.Where("lorebook_id IN ?", lorebookIDs).Delete(&model.LoreEntry{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("id IN ?", lorebookIDs).Delete(&model.Lorebook{}).Error; err != nil {
+				return err
+			}
+		}
+
+		if err := tx.Where("scope = ? AND owner_id = ?", "character", id).Delete(&model.RegexScript{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("character_id = ?", id).Delete(&model.CardScript{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("character_id = ?", id).Delete(&model.StateTemplate{}).Error; err != nil {
+			return err
+		}
+
+		var chatIDs []uint64
+		if err := tx.Model(&model.Chat{}).Where("character_id = ?", id).Pluck("id", &chatIDs).Error; err != nil {
+			return err
+		}
+		if len(chatIDs) > 0 {
+			for _, m := range []any{
+				&model.Message{},
+				&model.StateSchema{},
+				&model.StateSnapshot{},
+				&model.MemoryVersion{},
+				&model.AgentRun{},
+			} {
+				if err := tx.Where("chat_id IN ?", chatIDs).Delete(m).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.Where("scope = ? AND owner_id IN ?", "chat", chatIDs).Delete(&model.VariableBag{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("id IN ?", chatIDs).Delete(&model.Chat{}).Error; err != nil {
+				return err
+			}
+		}
+
+		if err := tx.Where("scope = ? AND owner_id = ?", "character", id).Delete(&model.VariableBag{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&model.Character{}, id).Error
+	})
+}
