@@ -189,3 +189,22 @@ func TestScanKeywordsReloadsEntryOutsideRawWindow(t *testing.T) {
 		t.Fatalf("unexpected call IDs: %+v", step.Calls)
 	}
 }
+
+func TestCollectLoadedLoreIDsIgnoresHintAndErrorResults(t *testing.T) {
+	ev, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{{
+		Calls: []llm.ToolCall{
+			{ID: "a", Name: "lore_read", Input: json.RawMessage(`{"id":1}`)},
+			{ID: "b", Name: "lore_read", Input: json.RawMessage(`{"ids":[2,3]}`)},
+			{ID: "c", Name: "lore_read", Input: json.RawMessage(`{"id":4}`)},
+		},
+		Results: []llm.ToolResult{
+			{CallID: "a", Name: "lore_read", Output: "#1「Dragon」已在上文中，无需重复读取。"},
+			{CallID: "b", Name: "lore_read", Output: "【#2 Gate】\ngate info\n\n【#3 Tower】\n#3「Tower」已在上文中，无需重复读取。"},
+			{CallID: "c", Name: "lore_read", Output: "未找到", IsError: true},
+		},
+	}}})
+	got := CollectLoadedLoreIDs([]model.Message{{Role: "assistant", ToolEvents: model.LongText(ev)}})
+	if len(got) != 1 || !got[2] {
+		t.Fatalf("only entry 2 had its text returned, got %v", got)
+	}
+}

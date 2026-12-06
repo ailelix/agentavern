@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ailelix/AgenTavern/internal/llm"
@@ -288,12 +290,34 @@ func CollectLoadedLoreIDs(branch []model.Message) map[uint64]bool {
 	return loaded
 }
 
+// inContextHintRe matches the lore_read reply for entries already in context (see tools.go).
+var inContextHintRe = regexp.MustCompile(`#(\d+)「[^」]*」已在上文中`)
+
 func collectLoreIDsFromStep(step llm.ToolStep, loaded map[uint64]bool) {
 	if loaded == nil {
 		return
 	}
+	// A lore_read whose result was only the "已在上文" hint (or an error) does not
+	// put the entry's text into context; counting it would keep the entry out
+	// after compaction drops the message that held the full text.
+	notLoaded := make(map[uint64]bool)
+	failed := make(map[string]bool)
+	for _, r := range step.Results {
+		if r.Name != "lore_read" {
+			continue
+		}
+		if r.IsError {
+			failed[r.CallID] = true
+			continue
+		}
+		for _, m := range inContextHintRe.FindAllStringSubmatch(r.Output, -1) {
+			if id, err := strconv.ParseUint(m[1], 10, 64); err == nil {
+				notLoaded[id] = true
+			}
+		}
+	}
 	for _, call := range step.Calls {
-		if call.Name != "lore_read" {
+		if call.Name != "lore_read" || (call.ID != "" && failed[call.ID]) {
 			continue
 		}
 		var args struct {
@@ -301,11 +325,11 @@ func collectLoreIDsFromStep(step llm.ToolStep, loaded map[uint64]bool) {
 			IDS []uint64 `json:"ids"`
 		}
 		if err := json.Unmarshal(call.Input, &args); err == nil {
-			if args.ID > 0 {
+			if args.ID > 0 && !notLoaded[args.ID] {
 				loaded[args.ID] = true
 			}
 			for _, id := range args.IDS {
-				if id > 0 {
+				if id > 0 && !notLoaded[id] {
 					loaded[id] = true
 				}
 			}

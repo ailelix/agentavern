@@ -62,13 +62,13 @@ type TurnCommit struct {
 
 // TurnInput supplies all context required to execute one Agent narrative turn.
 type TurnInput struct {
-	Store         *store.Store
-	Log           *slog.Logger
-	RunFn         RunFunc
-	BuildFn       BuildFunc
-	Chat          *model.Chat
-	Character     *model.Character
-	Persona       *model.Persona
+	Store            *store.Store
+	Log              *slog.Logger
+	RunFn            RunFunc
+	BuildFn          BuildFunc
+	Chat             *model.Chat
+	Character        *model.Character
+	Persona          *model.Persona
 	Preset           []model.PresetEntry
 	Lore             []model.LoreEntry
 	LorebookName     string
