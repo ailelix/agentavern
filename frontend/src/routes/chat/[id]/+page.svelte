@@ -2,7 +2,9 @@
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { page } from '$app/state';
 	import { api, ApiError, postSSE, subscribeJobs } from '#lib/api.ts';
-	import { renderMarkdown, renderMarkdownWithHighlight } from '#lib/markdown.ts';
+	import { runDisplayPipeline } from '#lib/display/pipeline.ts';
+	import { shadowHtml } from '#lib/display/shadow.ts';
+	import FrameBlock from '#lib/display/FrameBlock.svelte';
 	import type {
 		AgentRun,
 		ChatDetail,
@@ -516,12 +518,13 @@
 			<div class="pad muted">正在加载对话…</div>
 		{:else if chat}
 			<div class="messages" bind:this={messagesEl}>
-				{#each chat.messages as msg (msg.id)}
+				{#each chat.messages as msg, msgIdx (msg.id)}
+					{@const depth = chat.messages.length - 1 - msgIdx}
 					{@const isLastAI = lastMessage?.id === msg.id && msg.role === 'assistant'}
 					{@const isPolishingThis =
 						generating && streamMode === 'polish' && polishTargetId === msg.id}
 					{@const summaryLine = toolSummaryLine(msg.scratch, msg.tool_steps)}
-					<article class="msg {msg.role}">
+					<article class="msg {msg.role}" class:flash-updated={flashMsgId === msg.id && Boolean(flashText)}>
 						<div class="msg-head">
 							<div class="msg-meta">
 								<span class="floor">#{msg.floor}</span>
@@ -639,16 +642,33 @@
 								</div>
 							</div>
 						{:else if isPolishingThis}
-							<div class="md-body">
-								<!-- Safe: renderMarkdownWithHighlight escapes all HTML before adding static tags -->
-								{@html renderMarkdownWithHighlight(polishDraftText, flashText)}
-							</div>
+							<pre class="streaming-pre">{polishDraftText}</pre>
 						{:else}
-							<div class="md-body">
-								<!-- Safe: renderMarkdown/renderMarkdownWithHighlight escapes all HTML first -->
-								{@html flashMsgId === msg.id && flashText
-									? renderMarkdownWithHighlight(msg.content, flashText)
-									: renderMarkdown(msg.content)}
+							{@const segments = runDisplayPipeline(msg.content, {
+								role: msg.role,
+								isStreaming: false,
+								depth,
+								macros: {
+									charName: chat.display?.char_name ?? chat.character_name,
+									userName: chat.display?.user_name ?? chat.persona_name
+								},
+								footerWidget: chat.display?.footer_widget ?? '',
+								regexes: chat.display?.regex ?? []
+							})}
+							<div class="msg-segments">
+								{#each segments as seg}
+									{#if seg.kind === 'html'}
+										<div class="shadow-host" use:shadowHtml={seg.html}></div>
+									{:else}
+										<FrameBlock
+											frame={seg.frame}
+											floor={msg.floor}
+											{depth}
+											renderDepth={chat.display?.render_depth ?? 5}
+											charAvatar={chat.character_avatar}
+										/>
+									{/if}
+								{/each}
 							</div>
 						{/if}
 
@@ -729,10 +749,7 @@
 						{/if}
 
 						{#if draftCombinedText}
-							<div class="md-body">
-								<!-- Safe: renderMarkdownWithHighlight escapes all HTML first -->
-								{@html renderMarkdownWithHighlight(draftCombinedText, flashText)}
-							</div>
+							<pre class="streaming-pre">{draftCombinedText}</pre>
 						{:else if generating}
 							<div class="muted">正在思考与生成…</div>
 						{/if}
@@ -959,6 +976,27 @@
 	.msg.draft-msg {
 		border-style: dashed;
 		border-color: var(--accent);
+	}
+	.msg.flash-updated {
+		border-color: var(--accent-hover);
+		box-shadow: 0 0 0 2px var(--accent-soft);
+	}
+	.streaming-pre {
+		margin: 0;
+		white-space: pre-wrap;
+		word-break: break-word;
+		font-family: inherit;
+		font-size: 14px;
+		line-height: 1.6;
+	}
+	.msg-segments {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+	.shadow-host {
+		display: block;
+		width: 100%;
 	}
 	.msg-head {
 		display: flex;
