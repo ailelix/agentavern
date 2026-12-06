@@ -59,19 +59,19 @@ func processCardMVU(card *st.Card, entries []model.LoreEntry, regexes []model.Re
 	var hasZod bool
 	for i := range res.CardScripts {
 		sc := &res.CardScripts[i]
-		lower := strings.ToLower(string(sc.Content))
-		isZod := strings.Contains(string(sc.Content), "registerMvuSchema") &&
-			strings.Contains(string(sc.Content), "z.object") &&
-			(strings.Contains(lower, "mvu") || strings.Contains(string(sc.Content), "registerMvuSchema"))
-		if isZod {
+		content := string(sc.Content)
+		// A schema script registers a zod schema; authors often chain across
+		// lines (`z\n  .object(`), so don't require a literal "z.object". Check
+		// this first: such scripts import from URLs like ".../mvu_zod.js".
+		if strings.Contains(content, "registerMvuSchema") || strings.Contains(content, "registerVariableSchema") {
 			sc.IsMVUZod = true
 			hasZod = true
 			report.ZodScripts = append(report.ZodScripts, sc.Name)
 			continue
 		}
-		if strings.Contains(string(sc.Content), "MagicalAstrogy/MagVarUpdate") ||
-			strings.Contains(string(sc.Content), "MagVarUpdate") ||
-			strings.Contains(lower, "mvu") {
+		// Only the MVU bundle itself is replaced by our Mvu object. Scripts that
+		// merely use Mvu (e.g. Mvu.getMvuData) are ordinary card scripts and run.
+		if strings.Contains(content, "MagVarUpdate") {
 			sc.IsMVUBundle = true
 			report.BundleScripts = append(report.BundleScripts, sc.Name)
 		}

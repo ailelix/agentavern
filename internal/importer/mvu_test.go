@@ -136,3 +136,28 @@ func TestMVUCardSample(t *testing.T) {
 		t.Fatalf("FooterWidget = %q, want <StatusPlaceHolderImpl/>", res.FooterWidget)
 	}
 }
+
+// Script classification: a zod schema script that chains across lines and
+// imports from ".../mvu_zod.js" must be IsMVUZod (not the bundle), and a plain
+// script that only uses Mvu must stay runnable. Shapes mirror real cards.
+func TestMVUScriptClassification(t *testing.T) {
+	scripts := []map[string]any{
+		{"name": "MVU", "enabled": true, "content": "import'https://testingcf.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate/artifact/bundle.js';"},
+		{"name": "schema", "enabled": true, "content": "import { registerMvuSchema } from 'https://example.invalid/util/mvu_zod.js';\nconst S = z\n  .object({ a: z.coerce.number().prefault(0) })\n  .prefault({});\n$(() => registerMvuSchema(S));"},
+		{"name": "panel", "enabled": true, "content": "eventOn(Mvu.events.VARIABLE_UPDATE_ENDED, () => console.log(Mvu.getMvuData({type: 'message'})));"},
+	}
+	th, _ := json.Marshal(map[string]any{"scripts": scripts})
+	card := &st.Card{Name: "c", Extensions: map[string]json.RawMessage{"tavern_helper": th}}
+
+	res := processCardMVU(card, nil, nil)
+	got := map[string][2]bool{}
+	for _, sc := range res.CardScripts {
+		got[sc.Name] = [2]bool{sc.IsMVUBundle, sc.IsMVUZod}
+	}
+	want := map[string][2]bool{"MVU": {true, false}, "schema": {false, true}, "panel": {false, false}}
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("%s: (bundle, zod) = %v, want %v", name, got[name], w)
+		}
+	}
+}

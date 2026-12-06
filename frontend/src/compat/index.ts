@@ -10,13 +10,9 @@ import {
 	mergeDeep,
 	setByPath
 } from './cache.ts';
-import {
-	CompatEventBus,
-	iframe_events,
-	tavern_events,
-	type EventListenerFn
-} from './events.ts';
+import { CompatEventBus, iframe_events, tavern_events, type EventListenerFn } from './events.ts';
 import { createMvuGlobal } from './mvu.ts';
+import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 import { wrapWithCompatProxy } from './proxy.ts';
 import { executeSlashCommand, type SlashExecContext } from './slash.ts';
 import type {
@@ -131,9 +127,7 @@ class CompatHostRuntime implements CompatGlobal {
 	substitudeMacros = (text: string): string => {
 		if (!text) return '';
 		const charName =
-			this.cache.chatDetail?.display?.char_name ??
-			this.cache.chatDetail?.character_name ??
-			'';
+			this.cache.chatDetail?.display?.char_name ?? this.cache.chatDetail?.character_name ?? '';
 		const userName =
 			this.cache.chatDetail?.display?.user_name ?? this.cache.chatDetail?.persona_name ?? 'User';
 		let out = applyDisplayMacros(text, { charName, userName });
@@ -203,7 +197,10 @@ class CompatHostRuntime implements CompatGlobal {
 		option: VariableOption | undefined,
 		boundFloor: number | undefined,
 		scriptKey: string
-	): { kind: 'scope'; scope: 'global' | 'character' | 'chat' } | { kind: 'message'; floor: number | 'latest' } | { kind: 'script'; key: string } {
+	):
+		| { kind: 'scope'; scope: 'global' | 'character' | 'chat' }
+		| { kind: 'message'; floor: number | 'latest' }
+		| { kind: 'script'; key: string } {
 		const t = option?.type ?? 'chat';
 		if (t === 'global' || t === 'character' || t === 'chat') {
 			return { kind: 'scope', scope: t };
@@ -529,7 +526,7 @@ class CompatHostRuntime implements CompatGlobal {
 		try {
 			const res = await api.generateCompatText(chatId, {
 				mode: 'raw',
-				user_input: prompts.length === 0 ? config.user_input ?? '' : '',
+				user_input: prompts.length === 0 ? (config.user_input ?? '') : '',
 				prompts
 			});
 			await this.bus.emit(iframe_events.GENERATION_ENDED, res.text, genId);
@@ -608,7 +605,8 @@ class CompatHostRuntime implements CompatGlobal {
 	}
 
 	createIframeBindings = (req: IframeBindingRequest): Record<string, unknown> => {
-		const ownerId = req.iframeId || req.scriptId || `anon-${Math.random().toString(36).slice(2, 8)}`;
+		const ownerId =
+			req.iframeId || req.scriptId || `anon-${Math.random().toString(36).slice(2, 8)}`;
 		const boundFloor = req.floor;
 		const scriptKey = req.scriptName || req.scriptId || ownerId;
 
@@ -623,14 +621,26 @@ class CompatHostRuntime implements CompatGlobal {
 			return this.getLastMessageId();
 		};
 
-		const getVariables = (option?: VariableOption) =>
-			this.readVars(option, boundFloor, scriptKey);
+		const getVariables = (option?: VariableOption) => this.readVars(option, boundFloor, scriptKey);
+
+		// TavernHelper's getAllVariables: global < character < chat < message
+		// (this iframe's floor, or the latest floor for scripts), later wins.
+		const getAllVariables = (): Record<string, unknown> => {
+			let merged: Record<string, unknown> = {};
+			for (const scope of ['global', 'character', 'chat'] as const) {
+				merged = deepMergeVars(merged, this.cache.getScopeVars(scope));
+			}
+			const floor = boundFloor !== undefined ? boundFloor : 'latest';
+			return deepMergeVars(merged, { stat_data: this.cache.getMessageStateData(floor) });
+		};
 
 		const replaceVariables = (vars: Record<string, unknown>, option?: VariableOption) =>
 			this.writeVars(vars, option, boundFloor, scriptKey);
 
 		const updateVariablesWith = (
-			updater: (vars: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>,
+			updater: (
+				vars: Record<string, unknown>
+			) => Record<string, unknown> | Promise<Record<string, unknown>>,
 			option?: VariableOption
 		) => {
 			const cur = getVariables(option);
@@ -645,10 +655,7 @@ class CompatHostRuntime implements CompatGlobal {
 			return res;
 		};
 
-		const insertOrAssignVariables = (
-			vars: Record<string, unknown>,
-			option?: VariableOption
-		) => {
+		const insertOrAssignVariables = (vars: Record<string, unknown>, option?: VariableOption) => {
 			const cur = getVariables(option);
 			const next = mergeDeep(cur, vars, false);
 			replaceVariables(next, option);
@@ -671,10 +678,8 @@ class CompatHostRuntime implements CompatGlobal {
 
 		const eventOn = (ev: string, fn: EventListenerFn) => this.bus.on(ownerId, ev, fn);
 		const eventOnce = (ev: string, fn: EventListenerFn) => this.bus.once(ownerId, ev, fn);
-		const eventMakeFirst = (ev: string, fn: EventListenerFn) =>
-			this.bus.makeFirst(ownerId, ev, fn);
-		const eventMakeLast = (ev: string, fn: EventListenerFn) =>
-			this.bus.makeLast(ownerId, ev, fn);
+		const eventMakeFirst = (ev: string, fn: EventListenerFn) => this.bus.makeFirst(ownerId, ev, fn);
+		const eventMakeLast = (ev: string, fn: EventListenerFn) => this.bus.makeLast(ownerId, ev, fn);
 		const eventEmit = (ev: string, ...args: unknown[]) => this.bus.emit(ev, ...args);
 		const eventEmitAndWait = (ev: string, ...args: unknown[]) => this.bus.emit(ev, ...args);
 		const eventRemoveListener = (ev: string, fn: EventListenerFn) =>
@@ -683,8 +688,7 @@ class CompatHostRuntime implements CompatGlobal {
 		const eventClearListener = (fn: EventListenerFn) => this.bus.clearListener(ownerId, fn);
 		const eventClearAll = () => this.bus.clearOwner(ownerId);
 
-		const getButtonEvent = (buttonName: string) =>
-			`at_script_btn::${ownerId}::${buttonName}`;
+		const getButtonEvent = (buttonName: string) => `at_script_btn::${ownerId}::${buttonName}`;
 		const eventOnButton = (buttonName: string, fn: EventListenerFn) =>
 			eventOn(getButtonEvent(buttonName), fn);
 		const getScriptButtons = () => deepClone(this.scriptButtonsMap.get(ownerId) ?? []);
@@ -738,9 +742,7 @@ class CompatHostRuntime implements CompatGlobal {
 					this.cache.chatDetail?.persona_name ??
 					'User',
 				name2:
-					this.cache.chatDetail?.display?.char_name ??
-					this.cache.chatDetail?.character_name ??
-					'',
+					this.cache.chatDetail?.display?.char_name ?? this.cache.chatDetail?.character_name ?? '',
 				characterId: this.cache.characterId,
 				chatId: String(this.cache.chatId),
 				eventSource: {
@@ -756,6 +758,7 @@ class CompatHostRuntime implements CompatGlobal {
 
 		const baseBindings: Record<string, unknown> = {
 			getVariables,
+			getAllVariables,
 			replaceVariables,
 			insertOrAssignVariables,
 			insertVariables,
@@ -811,7 +814,19 @@ class CompatHostRuntime implements CompatGlobal {
 		};
 
 		const TavernHelper = wrapWithCompatProxy(baseBindings, () => this.getCardName());
+		// Known-but-unimplemented APIs become reporting stubs so bare calls show
+		// up in the compat panel instead of throwing a (often swallowed) ReferenceError.
+		const stubs: Record<string, unknown> = {};
+		for (const name of KNOWN_TAVERN_HELPER_APIS) {
+			if (!(name in baseBindings)) {
+				stubs[name] = (..._args: unknown[]) => {
+					compatReport.recordUnimplemented(this.getCardName(), name);
+					return undefined;
+				};
+			}
+		}
 		return {
+			...stubs,
 			...baseBindings,
 			TavernHelper
 		};
@@ -827,4 +842,25 @@ export function installCompatHost(): CompatHostRuntime {
 	}
 	w.AgenTavernCompat = singleton;
 	return singleton;
+}
+
+/** Deep-merges plain objects (arrays and scalars from `b` replace those in `a`). */
+function deepMergeVars(
+	a: Record<string, unknown>,
+	b: Record<string, unknown>
+): Record<string, unknown> {
+	const out: Record<string, unknown> = { ...a };
+	for (const [k, v] of Object.entries(b ?? {})) {
+		const prev = out[k];
+		if (isPlainObject(prev) && isPlainObject(v)) {
+			out[k] = deepMergeVars(prev, v);
+		} else {
+			out[k] = deepClone(v);
+		}
+	}
+	return out;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+	return typeof v === 'object' && v !== null && !Array.isArray(v);
 }

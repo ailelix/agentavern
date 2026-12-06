@@ -223,7 +223,7 @@
 			try {
 				const scripts = await api.listCharacterScripts(detail.character_id);
 				const runnable = scripts.filter(
-					(s) => s.enabled && !s.is_mvu_bundle && s.content.trim() !== ''
+					(s) => s.enabled && !s.is_mvu_bundle && !s.is_mvu_zod && s.content.trim() !== ''
 				);
 				activeScripts = runnable;
 				if (runnable.length > 0 || getLoadedCompat()) {
