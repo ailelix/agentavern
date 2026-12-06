@@ -1,0 +1,101 @@
+{
+  "spec": "chara_card_v3",
+  "spec_version": "3.0",
+  "data": {
+    "name": "Clean MVU Test Card",
+    "description": "A clean MVU test character.",
+    "personality": "Calm and observant.",
+    "scenario": "A quiet academy library.",
+    "first_mes": "Welcome to the library, {{user}}.",
+    "alternate_greetings": [
+      "Good afternoon.\n<UpdateVariable>\n_.set('好感度', 10, 20); // initial boost\n_.set('日期', '03月15日', '03月16日');\n</UpdateVariable>"
+    ],
+    "mes_example": "",
+    "system_prompt": "",
+    "post_history_instructions": "",
+    "creator_notes": "",
+    "tags": ["mvu", "test"],
+    "character_book": {
+      "name": "MVU Test Book",
+      "entries": [
+        {
+          "id": 1,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "[InitVar]",
+          "content": "{\n  // JSON5 initial state\n  $meta: {\n    extensible: false,\n    required: ['好感度', '背包'],\n  },\n  日期: ['03月15日', '当前日期'],\n  好感度: [10, '对user的好感度'],\n  背包: [['笔记本', '$__META_EXTENSIBLE__$'], '随身物品'],\n  状态: {\n    体力: [100, '当前体力'],\n  },\n}",
+          "constant": true,
+          "enabled": false,
+          "insertion_order": 1,
+          "position": "before_char",
+          "extensions": { "position": 0 }
+        },
+        {
+          "id": 2,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "[initvar]2",
+          "content": "状态:\n  心情: [\"平静\", \"当前心情\"]\n备注: [\"初始\", \"备注信息\"]\n",
+          "constant": true,
+          "enabled": true,
+          "insertion_order": 2,
+          "position": "before_char",
+          "extensions": { "position": 0 }
+        },
+        {
+          "id": 3,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "变量更新规则",
+          "content": "好感度每次互动变化 -5~+8，范围 0~100。",
+          "constant": true,
+          "enabled": true,
+          "insertion_order": 3,
+          "position": "before_char",
+          "extensions": { "position": 0 }
+        },
+        {
+          "id": 4,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "变量输出格式",
+          "content": "每次回复末尾必须输出状态占位标签 <StatusPlaceHolderImpl/> 并在 <UpdateVariable> 块中用 _.set('好感度', 旧值, 新值) 更新变量。",
+          "constant": true,
+          "enabled": true,
+          "insertion_order": 4,
+          "position": "after_char",
+          "extensions": { "position": 4, "depth": 0 }
+        }
+      ]
+    },
+    "extensions": {
+      "regex_scripts": [
+        {
+          "scriptName": "StatusPanel",
+          "findRegex": "/<StatusPlaceHolderImpl\\/>/g",
+          "replaceString": "<div class=\"status-bar\">Status</div>",
+          "trimStrings": [],
+          "placement": [2],
+          "markdownOnly": true,
+          "promptOnly": false,
+          "minDepth": null,
+          "maxDepth": null,
+          "disabled": false,
+          "runOnEdit": false,
+          "substituteRegex": 0
+        }
+      ],
+      "tavern_helper": {
+        "scripts": [
+          {
+            "id": "mvu-bundle-1",
+            "name": "MVU Bundle",
+            "content": "import 'https://testingcf.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate/artifact/bundle.js'",
+            "enabled": true,
+            "buttons": []
+          }
+        ]
+      }
+    }
+  }
+}
