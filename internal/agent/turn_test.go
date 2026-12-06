@@ -1,0 +1,441 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+func setupTurnTest(t *testing.T) (*store.Store, *gorm.DB, *model.Character, []model.LoreEntry, *model.Chat, *model.Connection) {
+	t.Helper()
+	ctx := context.Background()
+
+	dsn := filepath.Join(t.TempDir(), "turn.db")
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	st := store.New(db)
+	g := &store.CharacterGraph{
+		Character: &model.Character{Name: "Alice", FirstMes: "Hello."},
+		Lorebook:  &model.Lorebook{Name: "World"},
+		LoreEntries: []model.LoreEntry{
+			{Title: "Clocktower", Keys: []string{"clocktower"}, Content: "Silver clocktower.", Enabled: true, Zone: "search", Order: 1},
+			{Title: "Harbor", Keys: []string{"harbor"}, Content: "Busy harbor.", Enabled: true, Zone: "search", Order: 2},
+		},
+	}
+	if err := st.CreateCharacterGraph(ctx, g); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chat := &model.Chat{CharacterID: g.Character.ID, Title: "Test"}
+	if err := st.CreateChat(ctx, chat); err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	conn := &model.Connection{Name: "Fake", Provider: "openai_chat", APIKey: "sk-test", Model: "gpt-test"}
+	if err := st.CreateConnection(ctx, conn); err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+	return st, db, g.Character, g.LoreEntries, chat, conn
+}
+
+func TestTurnScratchAndToolEvents(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	userMsg := &model.Message{ChatID: chat.ID, Role: "user", Content: "Tell me about the harbor.", Status: "committed"}
+	if err := st.AppendMessage(ctx, userMsg); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	// Note: pass no keyword hits by testing a query without matching keyword, e.g. modify user text for lore_search only.
+	userMsg2 := &model.Message{ChatID: chat.ID, Role: "user", Content: "Tell me more.", Status: "committed"}
+	if err := st.AppendMessage(ctx, userMsg2); err != nil {
+		t.Fatalf("AppendMessage 2: %v", err)
+	}
+	branch, _ := st.Branch(ctx, userMsg2.ID)
+
+	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 8)
+		go func() {
+			defer close(out)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Let me check..."}
+			callIn := json.RawMessage(`{"query":"harbor"}`)
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "c1", Name: "lore_search", Input: callIn}}
+			resText, err := tools[0].Execute(context.Background(), callIn)
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "c1", Name: "lore_search", Output: resText, IsError: err != nil}}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true, Text: "Let me check..."}
+			out <- llm.Event{Kind: llm.EventText, Step: 2, Text: "Final narrative."}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false, Text: "Final narrative."}
+			out <- llm.Event{Kind: llm.EventDone, Usage: model.TokenUsage{Input: 10, Output: 5}}
+		}()
+		return out, nil
+	}
+
+	var events []Event
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       fakeRun,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      branch,
+		Connection:  conn,
+		ParentMsgID: userMsg2.ID,
+		MaxSteps:    6,
+	}, func(ev Event) { events = append(events, ev) })
+
+	var doneMsg *model.Message
+	var sawScratch bool
+	for _, ev := range events {
+		if ev.Kind == "scratch" && ev.Text == "Let me check..." {
+			sawScratch = true
+		}
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	}
+	if !sawScratch || doneMsg == nil {
+		t.Fatalf("missing scratch or done event: sawScratch=%v done=%+v", sawScratch, doneMsg)
+	}
+	if doneMsg.Content != "Final narrative." || doneMsg.Scratch != "Let me check..." {
+		t.Fatalf("unexpected persisted msg: content=%q scratch=%q", doneMsg.Content, doneMsg.Scratch)
+	}
+	var te llm.ToolEvents
+	if err := json.Unmarshal([]byte(doneMsg.ToolEvents), &te); err != nil {
+		t.Fatalf("unmarshal ToolEvents: %v", err)
+	}
+	if len(te.Steps) != 1 || len(te.Steps[0].Calls) != 1 || te.Steps[0].Calls[0].Name != "lore_search" {
+		t.Fatalf("unexpected ToolEvents: %+v", te)
+	}
+}
+
+func TestTurnMaxStepsFallback(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	userMsg := &model.Message{ChatID: chat.ID, Role: "user", Content: "Go.", Status: "committed"}
+	_ = st.AppendMessage(ctx, userMsg)
+	branch, _ := st.Branch(ctx, userMsg.ID)
+
+	calls := 0
+	var gotFallbackToolChoice string
+	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, _ []llm.Tool, _ int, toolChoice string) (<-chan llm.Event, error) {
+		calls++
+		out := make(chan llm.Event, 4)
+		go func(idx int, tc string) {
+			defer close(out)
+			if idx == 1 {
+				out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "c1", Name: "dice_roll", Input: json.RawMessage(`{"expr":"1d6"}`)}}
+				out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "c1", Name: "dice_roll", Output: "4"}}
+				out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+				out <- llm.Event{Kind: llm.EventDone, Usage: model.TokenUsage{Output: 3}}
+				return
+			}
+			gotFallbackToolChoice = tc
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Fallback draft."}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false, Text: "Fallback draft."}
+			out <- llm.Event{Kind: llm.EventDone, Usage: model.TokenUsage{Output: 4}}
+		}(calls, toolChoice)
+		return out, nil
+	}
+
+	var doneMsg *model.Message
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       fakeRun,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      branch,
+		Connection:  conn,
+		ParentMsgID: userMsg.ID,
+		MaxSteps:    1,
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	})
+
+	if calls != 2 || gotFallbackToolChoice != "none" {
+		t.Fatalf("expected 2 calls with fallback toolChoice=none, got calls=%d tc=%q", calls, gotFallbackToolChoice)
+	}
+	if doneMsg == nil || doneMsg.Content != "Fallback draft." {
+		t.Fatalf("unexpected fallback message: %+v", doneMsg)
+	}
+}
+
+func TestTurnKeywordStepZeroAndNoReloadNextTurn(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	u1 := &model.Message{ChatID: chat.ID, Role: "user", Content: "Meet at the clocktower.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u1)
+	b1, _ := st.Branch(ctx, u1.ID)
+
+	var firstReq llm.Request
+	fakeRun := func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		firstReq = req
+		out := make(chan llm.Event, 4)
+		out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "At the clocktower..."}
+		out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false, Text: "At the clocktower..."}
+		out <- llm.Event{Kind: llm.EventDone}
+		close(out)
+		return out, nil
+	}
+
+	var a1 *model.Message
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       fakeRun,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      b1,
+		Connection:  conn,
+		ParentMsgID: u1.ID,
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			a1 = ev.Message
+		}
+	})
+
+	if a1 == nil {
+		t.Fatal("expected first assistant message")
+	}
+	var te llm.ToolEvents
+	if err := json.Unmarshal([]byte(a1.ToolEvents), &te); err != nil {
+		t.Fatalf("unmarshal ToolEvents: %v", err)
+	}
+	if len(te.Steps) != 1 || te.Steps[0].Calls[0].Name != "lore_read" || !strings.HasPrefix(te.Steps[0].Calls[0].ID, "kw_") {
+		t.Fatalf("expected keyword pseudo-call at step 0, got %+v", te)
+	}
+	// First request must also contain the synthetic keyword tool_call + tool_result.
+	var sawToolResultInReq1 bool
+	for _, m := range firstReq.Messages {
+		if m.Role == "tool" && len(m.Parts) == 1 && m.Parts[0].ToolResult != nil {
+			sawToolResultInReq1 = true
+		}
+	}
+	if !sawToolResultInReq1 {
+		t.Fatalf("expected keyword tool result in turn 1 request")
+	}
+
+	// Turn 2 mentions "clocktower" again: must replay step 0 from a1 and NOT add another kw_ step.
+	u2 := &model.Message{ChatID: chat.ID, ParentID: &a1.ID, Role: "user", Content: "The clocktower chimes.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u2)
+	b2, _ := st.Branch(ctx, u2.ID)
+
+	var secondReq llm.Request
+	var a2 *model.Message
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      b2,
+		Connection:  conn,
+		ParentMsgID: u2.ID,
+		RunFn: func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+			secondReq = req
+			out := make(chan llm.Event, 4)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "It rings loudly."}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false, Text: "It rings loudly."}
+			out <- llm.Event{Kind: llm.EventDone}
+			close(out)
+			return out, nil
+		},
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			a2 = ev.Message
+		}
+	})
+
+	if a2.ToolEvents != "" {
+		t.Fatalf("expected clocktower NOT reloaded on turn 2, got ToolEvents=%q", a2.ToolEvents)
+	}
+	// secondReq must still replay the clocktower tool_call/tool_result from a1.
+	kwReplayCount := 0
+	for _, m := range secondReq.Messages {
+		for _, p := range m.Parts {
+			if p.ToolCall != nil && strings.HasPrefix(p.ToolCall.ID, "kw_") {
+				kwReplayCount++
+			}
+		}
+	}
+	if kwReplayCount != 1 {
+		t.Fatalf("expected clocktower pseudo-call replayed once in turn 2 request, got %d", kwReplayCount)
+	}
+}
+
+func TestTurnWithReviewEditAndCommit(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "Hi.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u)
+	branch, _ := st.Branch(ctx, u.ID)
+
+	phase := 0
+	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		phase++
+		out := make(chan llm.Event, 8)
+		go func(p int) {
+			defer close(out)
+			if p == 1 {
+				out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Initial rough draft."}
+				out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false, Text: "Initial rough draft."}
+				out <- llm.Event{Kind: llm.EventDone}
+				return
+			}
+			// Review phase: call edit_draft then commit_draft.
+			var editTool, commitTool llm.Tool
+			for _, tl := range tools {
+				if tl.Name == "edit_draft" {
+					editTool = tl
+				}
+				if tl.Name == "commit_draft" {
+					commitTool = tl
+				}
+			}
+			editIn := json.RawMessage(`{"old":"rough","new":"polished"}`)
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "r1", Name: "edit_draft", Input: editIn}}
+			editOut, _ := editTool.Execute(context.Background(), editIn)
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "r1", Name: "edit_draft", Output: editOut}}
+
+			commitIn := json.RawMessage(`{}`)
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "r2", Name: "commit_draft", Input: commitIn}}
+			commitOut, _ := commitTool.Execute(context.Background(), commitIn)
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "r2", Name: "commit_draft", Output: commitOut}}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+			out <- llm.Event{Kind: llm.EventDone}
+		}(phase)
+		return out, nil
+	}
+
+	var sawDraftEdit bool
+	var doneMsg *model.Message
+	RunTurn(ctx, TurnInput{
+		Store:         st,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:         fakeRun,
+		Chat:          chat,
+		Character:     ch,
+		Lore:          lore,
+		Branch:        branch,
+		Connection:    conn,
+		ParentMsgID:   u.ID,
+		ReviewEnabled: true,
+	}, func(ev Event) {
+		if ev.Kind == "draft_edit" && ev.Old == "rough" && ev.New == "polished" {
+			sawDraftEdit = true
+		}
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	})
+
+	if !sawDraftEdit || doneMsg == nil {
+		t.Fatalf("expected draft_edit and done: sawDraftEdit=%v done=%+v", sawDraftEdit, doneMsg)
+	}
+	if doneMsg.Content != "Initial polished draft." {
+		t.Fatalf("Content = %q, want Initial polished draft.", doneMsg.Content)
+	}
+	if doneMsg.ToolEvents != "" {
+		t.Fatalf("review tool calls must NOT be saved in ToolEvents, got %q", doneMsg.ToolEvents)
+	}
+}
+
+func TestRunPolishInPlaceAndRecordsOriginal(t *testing.T) {
+	ctx := context.Background()
+	st, db, ch, lore, chat, conn := setupTurnTest(t)
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "Hi.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u)
+	a := &model.Message{ChatID: chat.ID, ParentID: &u.ID, Role: "assistant", Content: "Original draft line.", Status: "committed"}
+	_ = st.AppendMessage(ctx, a)
+	branch, _ := st.Branch(ctx, a.ID)
+
+	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 6)
+		go func() {
+			defer close(out)
+			var editTool, commitTool llm.Tool
+			for _, tl := range tools {
+				if tl.Name == "edit_draft" {
+					editTool = tl
+				}
+				if tl.Name == "commit_draft" {
+					commitTool = tl
+				}
+			}
+			in := json.RawMessage(`{"old":"Original","new":"Refined"}`)
+			_, _ = editTool.Execute(context.Background(), in)
+			_, _ = commitTool.Execute(context.Background(), json.RawMessage(`{}`))
+			out <- llm.Event{Kind: llm.EventDone, Usage: model.TokenUsage{Output: 12}}
+		}()
+		return out, nil
+	}
+
+	var doneMsg *model.Message
+	RunPolish(ctx, PolishInput{
+		Store:      st,
+		Log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:      fakeRun,
+		Chat:       chat,
+		Character:  ch,
+		Lore:       lore,
+		Branch:     branch,
+		Connection: conn,
+		TargetMsg:  a,
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	})
+
+	if doneMsg == nil || doneMsg.Content != "Refined draft line." {
+		t.Fatalf("unexpected polish result: %+v", doneMsg)
+	}
+
+	// Verify updated in place (no new swipe created).
+	swipes, _ := st.Children(ctx, &u.ID, chat.ID)
+	if len(swipes) != 1 || swipes[0].Content != "Refined draft line." {
+		t.Fatalf("expected in-place update without extra swipe, got %+v", swipes)
+	}
+
+	var run model.AgentRun
+	if err := db.Where("kind = ? AND message_id = ?", "polish", a.ID).First(&run).Error; err != nil {
+		t.Fatalf("query polish AgentRun: %v", err)
+	}
+	if !strings.Contains(string(run.Steps), "Original draft line.") || !strings.Contains(string(run.Steps), "Refined") {
+		t.Fatalf("expected original and edits in AgentRun.Steps, got %q", run.Steps)
+	}
+}
+
+// Sanity check that prompt.Build accepts keyword placeholder branch directly.
+var _ = prompt.Build
