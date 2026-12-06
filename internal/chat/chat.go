@@ -87,6 +87,11 @@ func (s *Service) Jobs() *jobs.Queue {
 	return s.jobs
 }
 
+// SetRunFunc overrides the LLM runner (for testing).
+func (s *Service) SetRunFunc(fn agent.RunFunc) {
+	s.run = fn
+}
+
 // ScheduleCompaction enqueues a background compaction check for chatID.
 func (s *Service) ScheduleCompaction(chatID uint64) {
 	if s.jobs == nil {

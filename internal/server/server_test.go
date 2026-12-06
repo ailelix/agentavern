@@ -1,0 +1,722 @@
+package server_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/chat"
+	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/jobs"
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/server"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+type testEnv struct {
+	server *server.Server
+	store  *store.Store
+	chat   *chat.Service
+	jobs   *jobs.Queue
+	db     *gorm.DB
+	ts     *httptest.Server
+	client *http.Client
+}
+
+func setupTestServer(t *testing.T, password string) *testEnv {
+	t.Helper()
+	tmp := t.TempDir()
+	dsn := filepath.Join(tmp, "test.db")
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	assetStore, err := assets.New(filepath.Join(tmp, "assets"))
+	if err != nil {
+		t.Fatalf("assets.New: %v", err)
+	}
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := store.New(db)
+	imp := importer.New(st, assetStore, discardLog)
+	chatSvc := chat.New(st, discardLog)
+
+	srv := server.New(server.Deps{
+		DB:       db,
+		Store:    st,
+		Importer: imp,
+		Chat:     chatSvc,
+		Jobs:     chatSvc.Jobs(),
+		Assets:   assetStore,
+		Log:      discardLog,
+		Password: password,
+	})
+	ts := httptest.NewServer(srv.Handler(false))
+	t.Cleanup(ts.Close)
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	return &testEnv{
+		server: srv,
+		store:  st,
+		chat:   chatSvc,
+		jobs:   chatSvc.Jobs(),
+		db:     db,
+		ts:     ts,
+		client: client,
+	}
+}
+
+func doJSON(t *testing.T, client *http.Client, method, url string, body any) (int, []byte) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return resp.StatusCode, data
+}
+
+func importTestFile(t *testing.T, env *testEnv, filename string, data []byte) (string, uint64) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		t.Fatalf("write multipart: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/import", &buf)
+	if err != nil {
+		t.Fatalf("new import request: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/import: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("import status = %d, body = %s", resp.StatusCode, raw)
+	}
+	var res struct {
+		Kind   string             `json:"kind"`
+		ID     uint64             `json:"id"`
+		Report model.ImportReport `json:"report"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("decode import resp: %v", err)
+	}
+	return res.Kind, res.ID
+}
+
+type sseFrame struct {
+	Event string
+	Data  string
+}
+
+func readSSEFrames(r io.Reader) ([]sseFrame, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var frames []sseFrame
+	var curEvent string
+	var curData []string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if curEvent != "" || len(curData) > 0 {
+				frames = append(frames, sseFrame{
+					Event: curEvent,
+					Data:  strings.Join(curData, "\n"),
+				})
+				curEvent = ""
+				curData = nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "event:"); ok {
+			curEvent = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+			curData = append(curData, strings.TrimSpace(v))
+		}
+	}
+	return frames, scanner.Err()
+}
+
+func TestImportMVUCharacterListAndDetail(t *testing.T) {
+	env := setupTestServer(t, "")
+	cardBytes, err := os.ReadFile(filepath.Join("..", "importer", "testdata", "mvu_card.json"))
+	if err != nil {
+		t.Fatalf("read mvu_card.json: %v", err)
+	}
+
+	kind, charID := importTestFile(t, env, "mvu_card.json", cardBytes)
+	if kind != "card" || charID == 0 {
+		t.Fatalf("unexpected import result: kind=%q id=%d", kind, charID)
+	}
+
+	code, listRaw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/characters", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/characters status = %d: %s", code, listRaw)
+	}
+	var list []struct {
+		ID    uint64 `json:"id"`
+		Name  string `json:"name"`
+		IsMVU bool   `json:"is_mvu"`
+	}
+	if err := json.Unmarshal(listRaw, &list); err != nil {
+		t.Fatalf("unmarshal characters: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != charID || !list[0].IsMVU {
+		t.Fatalf("unexpected character list: %+v", list)
+	}
+
+	code, detailRaw := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/characters/%d", env.ts.URL, charID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/characters/%d status = %d: %s", charID, code, detailRaw)
+	}
+	var detail struct {
+		ID            uint64             `json:"id"`
+		Name          string             `json:"name"`
+		Report        model.ImportReport `json:"report"`
+		StateTemplate *struct {
+			FieldCount int `json:"field_count"`
+			TupleCount int `json:"tuple_count"`
+		} `json:"state_template"`
+	}
+	if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if detail.Report.MVU == nil || detail.StateTemplate == nil || detail.StateTemplate.FieldCount == 0 {
+		t.Fatalf("expected MVU report and state template summary, got %s", detailRaw)
+	}
+}
+
+func TestConnectionKeyRedactionAndURLBinding(t *testing.T) {
+	env := setupTestServer(t, "")
+	secretKey := "sk-super-secret-do-not-leak-123"
+
+	// Fake upstream returning 401 with the raw API key inside the error body.
+	fakeLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = fmt.Fprintf(w, `{"error":{"message":"invalid api key %s"}}`, secretKey)
+	}))
+	defer fakeLLM.Close()
+
+	code, createRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/connections", map[string]any{
+		"name":     "TestConn",
+		"provider": "openai_chat",
+		"base_url": fakeLLM.URL,
+		"api_key":  secretKey,
+		"model":    "gpt-test",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create connection status = %d: %s", code, createRaw)
+	}
+	if strings.Contains(string(createRaw), secretKey) || strings.Contains(string(createRaw), "api_key") {
+		t.Fatalf("secret key leaked in create response: %s", createRaw)
+	}
+	var created struct {
+		ID     uint64 `json:"id"`
+		HasKey bool   `json:"has_key"`
+	}
+	if err := json.Unmarshal(createRaw, &created); err != nil || !created.HasKey {
+		t.Fatalf("expected has_key=true, got %s", createRaw)
+	}
+
+	// Changing BaseURL without re-supplying APIKey must fail with 400.
+	code, patchRaw := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/connections/%d", env.ts.URL, created.ID), map[string]any{
+		"base_url": "https://evil.example.com/v1",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("PATCH base_url without key status = %d, want 400: %s", code, patchRaw)
+	}
+
+	// Test endpoint must redact the API key from upstream 401 error messages.
+	code, testRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/connections/%d/test", env.ts.URL, created.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("POST /test status = %d: %s", code, testRaw)
+	}
+	if strings.Contains(string(testRaw), secretKey) {
+		t.Fatalf("API key leaked in connection test error: %s", testRaw)
+	}
+	var testRes struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(testRaw, &testRes); err != nil {
+		t.Fatalf("unmarshal test response: %v", err)
+	}
+	if testRes.OK || testRes.Error == "" {
+		t.Fatalf("expected ok=false with sanitized error, got %s", testRaw)
+	}
+}
+
+func TestPasswordAuthFlow(t *testing.T) {
+	env := setupTestServer(t, "tavern-pass-42")
+
+	// Health and auth status stay reachable.
+	if code, _ := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/health", nil); code != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", code)
+	}
+
+	// Unauthenticated request to /api/characters returns 401.
+	if code, _ := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/characters", nil); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/characters status = %d, want 401", code)
+	}
+
+	// Wrong password returns 401.
+	if code, _ := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/auth/login", map[string]string{
+		"password": "wrong-password",
+	}); code != http.StatusUnauthorized {
+		t.Fatalf("wrong password status = %d, want 401", code)
+	}
+
+	// Correct password sets cookie and allows /api/characters.
+	if code, _ := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/auth/login", map[string]string{
+		"password": "tavern-pass-42",
+	}); code != http.StatusOK {
+		t.Fatalf("login status = %d, want 200", code)
+	}
+	if code, _ := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/characters", nil); code != http.StatusOK {
+		t.Fatalf("authenticated /api/characters status = %d, want 200", code)
+	}
+}
+
+func TestSendSSEReplayAndConcurrentBusy(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	conn := &model.Connection{Name: "Fake", Provider: "openai_chat", APIKey: "sk-fake", Model: "gpt-fake"}
+	if err := env.store.CreateConnection(ctx, conn); err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+		t.Fatalf("PutSetting: %v", err)
+	}
+	ch := &model.Character{Name: "Iris", FirstMes: "Hello there."}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	code, chatRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/characters/%d/chats", env.ts.URL, ch.ID), map[string]any{
+		"greeting": 0,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create chat status = %d: %s", code, chatRaw)
+	}
+	var chatResp struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(chatRaw, &chatResp)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	env.chat.SetRunFunc(func(_ context.Context, _ *model.Connection, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 4)
+		go func() {
+			defer close(out)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Hello "}
+			once.Do(func() { close(started) })
+			<-release
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "world!"}
+			out <- llm.Event{Kind: llm.EventDone, Finish: "stop", Usage: model.TokenUsage{Input: 12, Output: 4}}
+		}()
+		return out, nil
+	})
+
+	// Launch first streaming Send.
+	type sseResult struct {
+		status int
+		frames []sseFrame
+		err    error
+	}
+	firstDone := make(chan sseResult, 1)
+	go func() {
+		body, _ := json.Marshal(map[string]string{"text": "Hi Iris"})
+		resp, err := env.client.Post(fmt.Sprintf("%s/api/chats/%d/send", env.ts.URL, chatResp.ID), "application/json", bytes.NewReader(body))
+		if err != nil {
+			firstDone <- sseResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		frames, rErr := readSSEFrames(resp.Body)
+		firstDone <- sseResult{status: resp.StatusCode, frames: frames, err: rErr}
+	}()
+
+	<-started
+
+	// Concurrent second Send on the same chat must immediately return 409 busy.
+	code2, busyRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/chats/%d/send", env.ts.URL, chatResp.ID), map[string]string{
+		"text": "Concurrent message",
+	})
+	if code2 != http.StatusConflict {
+		t.Fatalf("concurrent send status = %d, want 409: %s", code2, busyRaw)
+	}
+
+	close(release)
+	res := <-firstDone
+	if res.err != nil || res.status != http.StatusOK {
+		t.Fatalf("first send failed: status=%d err=%v", res.status, res.err)
+	}
+
+	var deltaText strings.Builder
+	var gotDone bool
+	for _, f := range res.frames {
+		switch f.Event {
+		case "delta":
+			var d struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal([]byte(f.Data), &d)
+			deltaText.WriteString(d.Text)
+		case "done":
+			gotDone = true
+			var donePayload struct {
+				Message *struct {
+					ID      uint64 `json:"id"`
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"message"`
+			}
+			if err := json.Unmarshal([]byte(f.Data), &donePayload); err != nil || donePayload.Message == nil {
+				t.Fatalf("expected done.message, got %s", f.Data)
+			}
+			if donePayload.Message.Content != "Hello world!" {
+				t.Fatalf("done.message.content = %q, want %q", donePayload.Message.Content, "Hello world!")
+			}
+		}
+	}
+	if !gotDone || deltaText.String() != "Hello world!" {
+		t.Fatalf("unexpected SSE frames: gotDone=%v delta=%q frames=%+v", gotDone, deltaText.String(), res.frames)
+	}
+}
+
+func TestSwipeSelectAndEditMemoryInvalidation(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	conn := &model.Connection{Name: "Fake", Provider: "openai_chat", APIKey: "sk-fake", Model: "gpt-fake"}
+	if err := env.store.CreateConnection(ctx, conn); err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+		t.Fatalf("PutSetting: %v", err)
+	}
+	ch := &model.Character{Name: "Lyra", FirstMes: "Welcome."}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	replyIdx := 0
+	env.chat.SetRunFunc(func(_ context.Context, _ *model.Connection, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 2)
+		replyIdx++
+		text := fmt.Sprintf("Reply #%d", replyIdx)
+		if len(tools) == 0 {
+			text = `{"abstract":"new","profiles":[],"relationships":[],"timeline":[],"items":[]}`
+		}
+		go func() {
+			defer close(out)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: text}
+			out <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return out, nil
+	})
+
+	// Send first user message -> first assistant reply (swipe 1).
+	resp1, err := env.client.Post(fmt.Sprintf("%s/api/chats/%d/send", env.ts.URL, chatObj.ID), "application/json", strings.NewReader(`{"text":"First question"}`))
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	_, _ = readSSEFrames(resp1.Body)
+	_ = resp1.Body.Close()
+
+	// Regenerate -> second assistant reply (swipe 2).
+	resp2, err := env.client.Post(fmt.Sprintf("%s/api/chats/%d/regenerate", env.ts.URL, chatObj.ID), "application/json", nil)
+	if err != nil {
+		t.Fatalf("regenerate: %v", err)
+	}
+	_, _ = readSSEFrames(resp2.Body)
+	_ = resp2.Body.Close()
+	_ = env.chat.WaitJobs(ctx, chatObj.ID)
+
+	// Inspect branch: leaf should be swipe 2/2.
+	code, chatRaw := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d", env.ts.URL, chatObj.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET chat status = %d", code)
+	}
+	var chatView struct {
+		Messages []struct {
+			ID    uint64 `json:"id"`
+			Role  string `json:"role"`
+			Swipe struct {
+				Index    int      `json:"index"`
+				Total    int      `json:"total"`
+				Siblings []uint64 `json:"siblings"`
+			} `json:"swipe"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(chatRaw, &chatView)
+	if len(chatView.Messages) != 3 {
+		t.Fatalf("expected 3 messages on branch, got %d", len(chatView.Messages))
+	}
+	last := chatView.Messages[2]
+	if last.Swipe.Index != 2 || last.Swipe.Total != 2 || len(last.Swipe.Siblings) != 2 {
+		t.Fatalf("unexpected swipe info before select: %+v", last.Swipe)
+	}
+
+	// Switch back to swipe 1 via POST /api/messages/:id/select.
+	firstSwipeID := last.Swipe.Siblings[0]
+	code, selRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/messages/%d/select", env.ts.URL, firstSwipeID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("select swipe status = %d: %s", code, selRaw)
+	}
+	var selView struct {
+		Messages []struct {
+			ID    uint64 `json:"id"`
+			Swipe struct {
+				Index int `json:"index"`
+				Total int `json:"total"`
+			} `json:"swipe"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(selRaw, &selView)
+	if selView.Messages[2].ID != firstSwipeID || selView.Messages[2].Swipe.Index != 1 || selView.Messages[2].Swipe.Total != 2 {
+		t.Fatalf("unexpected branch after select: %s", selRaw)
+	}
+
+	// Attach a committed MemoryVersion anchored at firstSwipeID.
+	mv := &model.MemoryVersion{
+		ChatID:          chatObj.ID,
+		AnchorMessageID: firstSwipeID,
+		Pending:         false,
+		Abstract:        "old compacted summary",
+	}
+	if err := env.store.SaveMemoryVersion(ctx, mv); err != nil {
+		t.Fatalf("SaveMemoryVersion: %v", err)
+	}
+	if err := env.store.UpdateMessageMemoryVersion(ctx, firstSwipeID, &mv.ID); err != nil {
+		t.Fatalf("UpdateMessageMemoryVersion: %v", err)
+	}
+
+	// Confirm effective memory is present before edit.
+	_, memBefore := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d/memory", env.ts.URL, chatObj.ID), nil)
+	if !strings.Contains(string(memBefore), "old compacted summary") {
+		t.Fatalf("expected effective memory before edit, got %s", memBefore)
+	}
+
+	// Edit the user message BEFORE the compaction anchor (floor 1).
+	subCh, unsub := env.jobs.Subscribe(chatObj.ID)
+	defer unsub()
+
+	userMsgID := selView.Messages[1].ID
+	code, editRaw := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/messages/%d", env.ts.URL, userMsgID), map[string]string{
+		"content": "Edited user question with enough text",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH message status = %d: %s", code, editRaw)
+	}
+
+	// Effective memory must now be cleared, and background compaction job must have been submitted.
+	_, memAfter := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d/memory", env.ts.URL, chatObj.ID), nil)
+	var memParsed struct {
+		Effective any `json:"effective"`
+		Latest    any `json:"latest"`
+	}
+	_ = json.Unmarshal(memAfter, &memParsed)
+	if memParsed.Effective != nil || memParsed.Latest != nil {
+		t.Fatalf("expected effective and latest memory cleared after edit, got %s", memAfter)
+	}
+
+	select {
+	case <-subCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected background compaction job to be submitted after edit")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := env.chat.WaitJobs(waitCtx, chatObj.ID); err != nil {
+		t.Fatalf("WaitJobs: %v", err)
+	}
+}
+
+func TestJobsEventsSSETransitions(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	ch := &model.Character{Name: "Mina", FirstMes: "Hi"}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	// Hold a setup blocker so the tracked job deterministically transitions queued -> running -> [].
+	blockerGate := make(chan struct{})
+	blockerStarted := make(chan struct{})
+	env.jobs.Submit(chatObj.ID, "state_extract", func(context.Context) error {
+		close(blockerStarted)
+		<-blockerGate
+		return nil
+	})
+	<-blockerStarted
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	req, _ := http.NewRequestWithContext(streamCtx, http.MethodGet, fmt.Sprintf("%s/api/chats/%d/jobs/events", env.ts.URL, chatObj.ID), nil)
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("GET jobs/events: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("jobs/events status = %d", resp.StatusCode)
+	}
+
+	frameCh := make(chan sseFrame, 16)
+	go func() {
+		scanner := bufio.NewScanner(resp.Body)
+		var curEvent string
+		var curData []string
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				if curEvent != "" || len(curData) > 0 {
+					frameCh <- sseFrame{Event: curEvent, Data: strings.Join(curData, "\n")}
+					curEvent = ""
+					curData = nil
+				}
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				continue
+			}
+			if v, ok := strings.CutPrefix(line, "event:"); ok {
+				curEvent = strings.TrimSpace(v)
+			} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+				curData = append(curData, strings.TrimSpace(v))
+			}
+		}
+		close(frameCh)
+	}()
+
+	readNextJobs := func() []jobs.JobInfo {
+		select {
+		case f, ok := <-frameCh:
+			if !ok {
+				t.Fatalf("jobs/events closed early")
+			}
+			if f.Event != "jobs" {
+				t.Fatalf("expected event=jobs, got %q", f.Event)
+			}
+			var out []jobs.JobInfo
+			if err := json.Unmarshal([]byte(f.Data), &out); err != nil {
+				t.Fatalf("unmarshal jobs data %q: %v", f.Data, err)
+			}
+			return out
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for jobs SSE frame")
+			return nil
+		}
+	}
+
+	// 1. Initial status pushed on connect.
+	initSnap := readNextJobs()
+	if len(initSnap) != 1 || initSnap[0].Name != "state_extract" || initSnap[0].State != "running" {
+		t.Fatalf("unexpected initial jobs snapshot: %+v", initSnap)
+	}
+
+	// 2. Submit memory_compaction -> queued.
+	jobGate := make(chan struct{})
+	env.jobs.Submit(chatObj.ID, "memory_compaction", func(context.Context) error {
+		<-jobGate
+		return nil
+	})
+	queuedSnap := readNextJobs()
+	if len(queuedSnap) != 2 || queuedSnap[1].Name != "memory_compaction" || queuedSnap[1].State != "queued" {
+		t.Fatalf("expected memory_compaction queued, got %+v", queuedSnap)
+	}
+
+	// 3. Finish blocker -> memory_compaction running.
+	close(blockerGate)
+	runningSnap := readNextJobs()
+	if len(runningSnap) != 1 || runningSnap[0].Name != "memory_compaction" || runningSnap[0].State != "running" {
+		t.Fatalf("expected memory_compaction running, got %+v", runningSnap)
+	}
+
+	// 4. Finish memory_compaction -> empty list.
+	close(jobGate)
+	emptySnap := readNextJobs()
+	if len(emptySnap) != 0 {
+		t.Fatalf("expected empty jobs snapshot, got %+v", emptySnap)
+	}
+}
