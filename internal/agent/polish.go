@@ -39,6 +39,8 @@ type PolishInput struct {
 	TargetMsg   *model.Message
 	Instruction string // empty => /polish; non-empty => /fix
 	Macros      prompt.Macros
+	StateView   string
+	Render      func(tpl string) (string, error)
 }
 
 type polishEdit struct {
@@ -92,6 +94,8 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		Regex:     in.Regex,
 		Branch:    buildBranch,
 		Memory:    in.Memory,
+		StateView: in.StateView,
+		Render:    in.Render,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})

@@ -182,3 +182,29 @@ func TestStateGetAndPatchTools(t *testing.T) {
 		t.Fatalf("unexpected FormatStatePrompt (should show turn-initial state 30): %q", promptBlock)
 	}
 }
+
+func TestLoreKeywordAndReadWithEJSRenderer(t *testing.T) {
+	lore := []model.LoreEntry{
+		{ID: 7, Title: "DynamicLore", Keys: []string{"trigger"}, Zone: "search", Enabled: true, HasEJS: true, Content: "Score is <%= 40 + 2 %>"},
+	}
+	render := func(tpl string) (string, error) {
+		if strings.Contains(tpl, "40 + 2") {
+			return "Score is 42", nil
+		}
+		return tpl, nil
+	}
+
+	step := ScanKeywordsWithRender([]model.Message{{ID: 1, Role: "user", Content: "please trigger"}}, lore, render)
+	if step == nil || len(step.Results) != 1 || step.Results[0].Output != "Score is 42" {
+		t.Fatalf("expected rendered keyword result, got %+v", step)
+	}
+
+	tb := &Toolbox{Lore: lore, Render: render}
+	readOut, err := tb.loreReadTool().Execute(context.Background(), json.RawMessage(`{"id":7}`))
+	if err != nil {
+		t.Fatalf("lore_read with render: %v", err)
+	}
+	if readOut != "Score is 42" {
+		t.Fatalf("expected rendered lore_read output, got %q", readOut)
+	}
+}

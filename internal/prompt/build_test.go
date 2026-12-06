@@ -20,6 +20,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -422,5 +423,89 @@ func TestBuildPrependsStateViewToTail(t *testing.T) {
 	}
 	if !strings.Contains(built.Tail, "Tail lore content") {
 		t.Fatalf("expected existing tail lore preserved, got %q", built.Tail)
+	}
+}
+
+func TestBuildDynamicEJSLoreRelocatedAndUpdates(t *testing.T) {
+	ch := &model.Character{
+		Name:        "Alice",
+		Description: "Static character desc",
+	}
+	lore := []model.LoreEntry{
+		{
+			ID:       1,
+			Title:    "DynamicAffinity",
+			Zone:     "prefix",
+			Position: 0,
+			Constant: true,
+			Enabled:  true,
+			HasEJS:   true,
+			Content:  `当前好感度：<%- getvar("stat_data.好感度")[0] %>`,
+		},
+		{
+			ID:       2,
+			Title:    "BadEJS",
+			Zone:     "prefix",
+			Position: 1,
+			Constant: true,
+			Enabled:  true,
+			HasEJS:   true,
+			Content:  `<%= brokenFunc() %>`,
+		},
+		{
+			ID:       3,
+			Title:    "TailNote",
+			Zone:     "tail",
+			Constant: true,
+			Enabled:  true,
+			Content:  "Static tail note",
+		},
+	}
+
+	buildForScore := func(score int) Built {
+		r, err := ejs.NewRenderer(ejs.Env{
+			Message: map[string]any{
+				"stat_data": map[string]any{
+					"好感度": []any{score, "好感描述"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRenderer: %v", err)
+		}
+		built, err := Build(Input{
+			Character: ch,
+			Lore:      lore,
+			Branch:    []model.Message{{Role: "user", Content: "hi"}},
+			StateView: fmt.Sprintf("【当前状态】\n好感度: %d", score),
+			Render:    r.Render,
+		})
+		if err != nil {
+			t.Fatalf("Build(%d): %v", score, err)
+		}
+		return built
+	}
+
+	b1 := buildForScore(20)
+	if strings.Contains(b1.Prefix, "当前好感度") || strings.Contains(b1.Prefix, "20") {
+		t.Fatalf("expected EJS lore NOT in ① prefix, got %q", b1.Prefix)
+	}
+	if !strings.Contains(b1.Tail, "当前好感度：20") {
+		t.Fatalf("expected rendered EJS lore in ④ tail, got %q", b1.Tail)
+	}
+	// Check ordering: StateView -> Dynamic from ① -> existing ④.
+	idxState := strings.Index(b1.Tail, "【当前状态】")
+	idxDyn := strings.Index(b1.Tail, "当前好感度：20")
+	idxTail := strings.Index(b1.Tail, "Static tail note")
+	if !(idxState >= 0 && idxState < idxDyn && idxDyn < idxTail) {
+		t.Fatalf("unexpected ④ section order (state=%d dyn=%d tail=%d) in %q", idxState, idxDyn, idxTail, b1.Tail)
+	}
+
+	b2 := buildForScore(55)
+	if b2.Prefix != b1.Prefix {
+		t.Fatalf("expected ① prefix stable across state changes:\nprefix1=%q\nprefix2=%q", b1.Prefix, b2.Prefix)
+	}
+	if !strings.Contains(b2.Tail, "当前好感度：55") {
+		t.Fatalf("expected updated EJS value 55 in ④ tail, got %q", b2.Tail)
 	}
 }

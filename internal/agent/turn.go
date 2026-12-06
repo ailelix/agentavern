@@ -76,6 +76,7 @@ type TurnInput struct {
 	Macros        prompt.Macros
 	State         *WorkingState
 	StateView     string
+	Render        func(tpl string) (string, error)
 	OnCommitted   func(TurnCommit)
 }
 
@@ -114,7 +115,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	// Step 1: Keyword scan and synthetic step 0 pseudo-call placeholder for prompt.Build.
 	var retainedSteps []llm.ToolStep
 	buildBranch := slices.Clone(in.Branch)
-	if kwStep := ScanKeywords(in.Branch, in.Lore); kwStep != nil {
+	if kwStep := ScanKeywordsWithRender(in.Branch, in.Lore, in.Render); kwStep != nil {
 		retainedSteps = append(retainedSteps, *kwStep)
 		kwJSON, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
 		buildBranch = append(buildBranch, model.Message{
@@ -138,6 +139,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Branch:    buildBranch,
 		Memory:    in.Memory,
 		StateView: stateView,
+		Render:    in.Render,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
@@ -163,6 +165,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Lore:      in.Lore,
 		Branch:    in.Branch,
 		State:     in.State,
+		Render:    in.Render,
 	}
 	mainTools := tb.MainTurnTools()
 

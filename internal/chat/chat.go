@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/ailelix/AgenTavern/internal/agent"
+	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/jobs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -168,6 +169,21 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 	}
 
 	if greetingText != "" {
+		if strings.Contains(greetingText, "<%") {
+			renderFn, rErr := s.buildRenderer(ctx, chat.ID, initStateData)
+			if rErr != nil {
+				s.log.Warn("init greeting ejs renderer failed", "chat_id", chat.ID, "err", rErr)
+				greetingText = ""
+			} else {
+				rendered, rErr := renderFn(greetingText)
+				if rErr != nil {
+					s.log.Warn("render greeting ejs failed", "chat_id", chat.ID, "greeting", greeting, "err", rErr)
+					greetingText = ""
+				} else {
+					greetingText = rendered
+				}
+			}
+		}
 		msg := &model.Message{
 			ChatID:  chat.ID,
 			Role:    "assistant",
@@ -326,6 +342,18 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, instruction stri
 	if err != nil {
 		return nil, fmt.Errorf("load branch: %w", err)
 	}
+	ws, err := s.loadWorkingState(ctx, turnCtx.char.ID, turnCtx.stateSchema, branch)
+	if err != nil {
+		return nil, err
+	}
+	var initData *state.OrderedValue
+	if ws != nil && ws.HasState() {
+		initData = ws.InitialData
+	}
+	renderFn, err := s.buildRenderer(ctx, targetMsg.ChatID, initData)
+	if err != nil {
+		return nil, err
+	}
 
 	out := make(chan Event, 64)
 	go func() {
@@ -347,6 +375,8 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, instruction stri
 			TargetMsg:   targetMsg,
 			Instruction: instruction,
 			Macros:      turnCtx.macros,
+			StateView:   agent.FormatStatePrompt(ws),
+			Render:      renderFn,
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
 		})
@@ -530,6 +560,15 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 	}
 	stateView := agent.FormatStatePrompt(ws)
 
+	var initData *state.OrderedValue
+	if ws != nil && ws.HasState() {
+		initData = ws.InitialData
+	}
+	renderFn, err := s.buildRenderer(ctx, tc.chat.ID, initData)
+	if err != nil {
+		return nil, err
+	}
+
 	out := make(chan Event, 64)
 	go func() {
 		defer mu.Unlock()
@@ -553,6 +592,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Macros:        tc.macros,
 			State:         ws,
 			StateView:     stateView,
+			Render:        renderFn,
 			OnCommitted: func(c agent.TurnCommit) {
 				if !tc.extractorEnabled || tc.stateSchema == nil || s.jobs == nil {
 					return
@@ -611,6 +651,32 @@ func (s *Service) loadWorkingState(ctx context.Context, charID uint64, schema *s
 		data = &state.OrderedValue{Kind: state.KindObject}
 	}
 	return agent.NewWorkingState(data, *schema, baseSnapID), nil
+}
+
+func (s *Service) buildRenderer(ctx context.Context, chatID uint64, stateData *state.OrderedValue) (func(string) (string, error), error) {
+	rawVars, err := s.store.GetVariables(ctx, "chat", chatID)
+	if err != nil {
+		return nil, fmt.Errorf("load chat variables: %w", err)
+	}
+	var chatVars map[string]any
+	if len(rawVars) > 0 {
+		if err := json.Unmarshal(rawVars, &chatVars); err != nil {
+			s.log.Warn("unmarshal chat variables failed, using empty map", "chat_id", chatID, "err", err)
+			chatVars = map[string]any{}
+		}
+	}
+	msgEnv := map[string]any{}
+	if stateData != nil {
+		msgEnv["stat_data"] = stateData
+	}
+	renderer, err := ejs.NewRenderer(ejs.Env{
+		Message: msgEnv,
+		Chat:    chatVars,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init ejs renderer: %w", err)
+	}
+	return renderer.Render, nil
 }
 
 func latestSnapshotID(branch []model.Message) *uint64 {

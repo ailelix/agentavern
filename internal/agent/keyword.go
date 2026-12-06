@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -13,9 +14,15 @@ import (
 const maxKeywordHits = 5
 
 // ScanKeywords scans the latest user message and its immediately preceding assistant message
-// against enabled, non-constant, search-zone lore entries, skipping entries already loaded
-// in Branch via ToolEvents. Returns at most 5 hits as a single synthetic ToolStep (or nil).
+// against enabled, non-constant, search-zone lore entries without EJS rendering.
 func ScanKeywords(branch []model.Message, lore []model.LoreEntry) *llm.ToolStep {
+	return ScanKeywordsWithRender(branch, lore, nil)
+}
+
+// ScanKeywordsWithRender scans the latest user message and its immediately preceding assistant message
+// against enabled, non-constant, search-zone lore entries, skipping entries already loaded
+// in Branch via ToolEvents, and rendering EJS templates when render is provided.
+func ScanKeywordsWithRender(branch []model.Message, lore []model.LoreEntry, render func(string) (string, error)) *llm.ToolStep {
 	if len(branch) == 0 || len(lore) == 0 {
 		return nil
 	}
@@ -77,10 +84,29 @@ func ScanKeywords(branch []model.Message, lore []model.LoreEntry) *llm.ToolStep 
 		step.Results = append(step.Results, llm.ToolResult{
 			CallID: callID,
 			Name:   "lore_read",
-			Output: e.Content,
+			Output: renderLoreEntry(e, render, false),
 		})
 	}
 	return step
+}
+
+func renderLoreEntry(e model.LoreEntry, render func(string) (string, error), annotateUnrendered bool) string {
+	out := e.Content
+	if !(e.HasEJS || strings.Contains(out, "<%")) {
+		return out
+	}
+	if render == nil {
+		if annotateUnrendered {
+			return out + "\n\n（含模板，3c 前未渲染）"
+		}
+		return out
+	}
+	rendered, err := render(out)
+	if err != nil {
+		slog.Warn("ejs render failed in lore", "title", e.Title, "entry_id", e.ID, "err", err)
+		return ""
+	}
+	return rendered
 }
 
 // CollectLoadedLoreIDs inspects ToolEvents across branch to find all lore_read entry IDs already in context.

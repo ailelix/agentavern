@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dop251/goja"
@@ -29,9 +30,10 @@ type Env struct {
 	Chat    map[string]any // chat-level variables
 }
 
-// Renderer executes EJS templates inside a single non-goroutine-safe goja runtime.
-// Create at most one Renderer per turn and do not share it across goroutines.
+// Renderer executes EJS templates inside a single goja runtime.
+// Create at most one Renderer per turn.
 type Renderer struct {
+	mu        sync.Mutex
 	vm        *goja.Runtime
 	log       *slog.Logger
 	loggedSet bool
@@ -86,6 +88,9 @@ func (r *Renderer) Render(tpl string) (string, error) {
 	if r == nil || r.vm == nil {
 		return "", errors.New("ejs: nil renderer")
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	fnSrc, err := Compile(tpl)
 	if err != nil {
 		return "", err

@@ -29,6 +29,13 @@ type Input struct {
 	Branch    []model.Message
 	Memory    *model.MemoryVersion
 	StateView string
+	Render    func(tpl string) (string, error)
+}
+
+type dynamicSegment struct {
+	label  string
+	raw    string
+	hasEJS bool
 }
 
 // Built holds the assembled LLM request along with rendered Prefix and Tail strings for inspection/testing.
@@ -62,8 +69,8 @@ func Build(in Input) (Built, error) {
 		User: userName,
 	}
 
-	prefix := buildPrefix(in, personaDesc, macros)
-	tail := buildTail(in, macros)
+	prefix, dynamicFromPrefix := buildPrefix(in, personaDesc, macros)
+	tail := buildTail(in, dynamicFromPrefix, macros)
 
 	sysParts := make([]llm.Part, 0, 2)
 	if prefix != "" {
@@ -114,14 +121,20 @@ func Build(in Input) (Built, error) {
 	}, nil
 }
 
-func buildPrefix(in Input, personaDesc string, macros Macros) string {
+func buildPrefix(in Input, personaDesc string, macros Macros) (string, []dynamicSegment) {
 	var segs []string
-	appendSeg := func(raw string, label string) {
+	var dynamic []dynamicSegment
+
+	appendSeg := func(raw string, label string, flaggedEJS bool) {
 		if strings.TrimSpace(raw) == "" {
 			return
 		}
-		if hasEJS(raw) {
-			slog.Debug("skipping EJS content in prefix", "source", label)
+		if flaggedEJS || hasEJS(raw) {
+			if in.Render == nil {
+				slog.Debug("skipping EJS content in prefix", "source", label)
+			} else {
+				dynamic = append(dynamic, dynamicSegment{label: label, raw: raw, hasEJS: true})
+			}
 			return
 		}
 		rendered := ApplyMacros(raw, macros)
@@ -130,8 +143,8 @@ func buildPrefix(in Input, personaDesc string, macros Macros) string {
 		}
 	}
 
-	appendSeg(strings.TrimSpace(builtinPrompt), "builtin")
-	appendSeg(in.Character.SystemPrompt, "character.system_prompt")
+	appendSeg(strings.TrimSpace(builtinPrompt), "builtin", false)
+	appendSeg(in.Character.SystemPrompt, "character.system_prompt", false)
 
 	wiBefore := collectPrefixLore(in.Lore, 0)
 	wiAfter := collectPrefixLore(in.Lore, 1)
@@ -151,57 +164,49 @@ func buildPrefix(in Input, personaDesc string, macros Macros) string {
 				}
 				switch e.Identifier {
 				case "personaDescription":
-					appendSeg(personaDesc, "marker.personaDescription")
+					appendSeg(personaDesc, "marker.personaDescription", false)
 				case "charDescription":
-					appendSeg(in.Character.Description, "marker.charDescription")
+					appendSeg(in.Character.Description, "marker.charDescription", false)
 				case "charPersonality":
-					appendSeg(in.Character.Personality, "marker.charPersonality")
+					appendSeg(in.Character.Personality, "marker.charPersonality", false)
 				case "scenario":
-					appendSeg(in.Character.Scenario, "marker.scenario")
+					appendSeg(in.Character.Scenario, "marker.scenario", false)
 				case "dialogueExamples":
-					appendSeg(in.Character.MesExample, "marker.dialogueExamples")
+					appendSeg(in.Character.MesExample, "marker.dialogueExamples", false)
 				case "worldInfoBefore":
 					for _, le := range wiBefore {
-						appendSeg(le.Content, "lore:"+le.Title)
+						appendSeg(le.Content, "lore:"+le.Title, le.HasEJS)
 					}
 				case "worldInfoAfter":
 					for _, le := range wiAfter {
-						appendSeg(le.Content, "lore:"+le.Title)
+						appendSeg(le.Content, "lore:"+le.Title, le.HasEJS)
 					}
 				}
 				continue
 			}
-			if e.HasEJS {
-				slog.Debug("skipping HasEJS preset entry in prefix", "name", e.Name)
-				continue
-			}
-			appendSeg(e.Content, "preset:"+e.Name)
+			appendSeg(e.Content, "preset:"+e.Name, e.HasEJS)
 		}
 	} else {
-		appendSeg(personaDesc, "persona.description")
-		appendSeg(in.Character.Description, "character.description")
-		appendSeg(in.Character.Personality, "character.personality")
-		appendSeg(in.Character.Scenario, "character.scenario")
+		appendSeg(personaDesc, "persona.description", false)
+		appendSeg(in.Character.Description, "character.description", false)
+		appendSeg(in.Character.Personality, "character.personality", false)
+		appendSeg(in.Character.Scenario, "character.scenario", false)
 		for _, le := range wiBefore {
-			appendSeg(le.Content, "lore:"+le.Title)
+			appendSeg(le.Content, "lore:"+le.Title, le.HasEJS)
 		}
 		for _, le := range wiAfter {
-			appendSeg(le.Content, "lore:"+le.Title)
+			appendSeg(le.Content, "lore:"+le.Title, le.HasEJS)
 		}
-		appendSeg(in.Character.MesExample, "character.mes_example")
+		appendSeg(in.Character.MesExample, "character.mes_example", false)
 	}
 
-	return strings.Join(segs, "\n\n")
+	return strings.Join(segs, "\n\n"), dynamic
 }
 
 func collectPrefixLore(lore []model.LoreEntry, pos int) []model.LoreEntry {
 	var out []model.LoreEntry
 	for _, e := range lore {
 		if !e.Constant || !e.Enabled || e.Zone != "prefix" || e.Position != pos {
-			continue
-		}
-		if e.HasEJS || hasEJS(e.Content) {
-			slog.Debug("skipping EJS lore entry in prefix", "title", e.Title)
 			continue
 		}
 		out = append(out, e)
@@ -215,33 +220,44 @@ func collectPrefixLore(lore []model.LoreEntry, pos int) []model.LoreEntry {
 	return out
 }
 
-func buildTail(in Input, macros Macros) string {
+func buildTail(in Input, dynamicFromPrefix []dynamicSegment, macros Macros) string {
 	var segs []string
 	if strings.TrimSpace(in.StateView) != "" {
 		segs = append(segs, in.StateView)
 	}
-	appendSeg := func(raw string, label string) {
+
+	appendSeg := func(raw string, label string, flaggedEJS bool) {
 		if strings.TrimSpace(raw) == "" {
 			return
 		}
-		if hasEJS(raw) {
-			slog.Debug("skipping EJS content in tail", "source", label)
-			return
+		text := raw
+		if flaggedEJS || hasEJS(raw) {
+			if in.Render == nil {
+				slog.Debug("skipping EJS content in tail", "source", label)
+				return
+			}
+			out, err := in.Render(raw)
+			if err != nil {
+				slog.Warn("ejs render failed in prompt", "source", label, "err", err)
+				return
+			}
+			text = out
 		}
-		rendered := ApplyMacros(raw, macros)
+		rendered := ApplyMacros(text, macros)
 		if strings.TrimSpace(rendered) != "" {
 			segs = append(segs, rendered)
 		}
+	}
+
+	// Dynamic settings relocated from ① in their original ① order.
+	for _, d := range dynamicFromPrefix {
+		appendSeg(d.raw, d.label, d.hasEJS)
 	}
 
 	// 1. Constant, enabled, Zone=tail lore entries ordered by Position then Order.
 	var tailLore []model.LoreEntry
 	for _, e := range in.Lore {
 		if !e.Constant || !e.Enabled || e.Zone != "tail" {
-			continue
-		}
-		if e.HasEJS {
-			slog.Debug("skipping HasEJS lore entry in tail", "title", e.Title)
 			continue
 		}
 		tailLore = append(tailLore, e)
@@ -256,7 +272,7 @@ func buildTail(in Input, macros Macros) string {
 		return tailLore[i].ID < tailLore[j].ID
 	})
 	for _, e := range tailLore {
-		appendSeg(e.Content, "lore:"+e.Title)
+		appendSeg(e.Content, "lore:"+e.Title, e.HasEJS)
 	}
 
 	// 2. Enabled non-marker preset entries in after zone.
@@ -269,16 +285,12 @@ func buildTail(in Input, macros Macros) string {
 			if e.Zone != "after" || !e.Enabled || e.Marker {
 				continue
 			}
-			if e.HasEJS {
-				slog.Debug("skipping HasEJS preset entry in tail", "name", e.Name)
-				continue
-			}
-			appendSeg(e.Content, "preset:"+e.Name)
+			appendSeg(e.Content, "preset:"+e.Name, e.HasEJS)
 		}
 	}
 
 	// 3. Character PostHistoryInstructions.
-	appendSeg(in.Character.PostHistoryInstructions, "character.post_history_instructions")
+	appendSeg(in.Character.PostHistoryInstructions, "character.post_history_instructions", false)
 
 	return strings.Join(segs, "\n\n")
 }

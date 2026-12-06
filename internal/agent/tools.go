@@ -32,6 +32,7 @@ type Toolbox struct {
 	Lore      []model.LoreEntry
 	Branch    []model.Message
 	State     *WorkingState
+	Render    func(tpl string) (string, error)
 	Draft     *string
 	Committed bool
 	OnEdit    func(oldText, newText string)
@@ -162,11 +163,7 @@ func (tb *Toolbox) loreReadTool() llm.Tool {
 			}
 			for _, e := range tb.Lore {
 				if e.ID == uint64(args.ID) {
-					out := e.Content
-					if e.HasEJS || strings.Contains(out, "<%") {
-						out += "\n\n（含模板，3c 前未渲染）"
-					}
-					return out, nil
+					return renderLoreEntry(e, tb.Render, true), nil
 				}
 			}
 			return "", fmt.Errorf("未找到 ID 为 %d 的世界书条目", args.ID)
