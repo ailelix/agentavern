@@ -24,6 +24,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
@@ -507,5 +508,97 @@ func TestBuildDynamicEJSLoreRelocatedAndUpdates(t *testing.T) {
 	}
 	if !strings.Contains(b2.Tail, "当前好感度：55") {
 		t.Fatalf("expected updated EJS value 55 in ④ tail, got %q", b2.Tail)
+	}
+}
+
+func TestBuildMacroIntegration(t *testing.T) {
+	// 1. Before-zone preset with {{random::a::b}} relocates to ④; ① stays stable across two turns.
+	ch := &model.Character{
+		Name:        "Alice",
+		Description: "Silver-haired mage",
+	}
+	preset := []model.PresetEntry{
+		{ID: 1, Identifier: "desc", Name: "Desc", Content: "Profile: {{description}}", Enabled: true, Order: 0, Zone: "before"},
+		{ID: 2, Identifier: "dyn", Name: "Dyn", Content: "CHOICE={{random::optA::optB}}", Enabled: true, Order: 1, Zone: "before"},
+		{ID: 3, Identifier: "hist", Name: "Hist", Enabled: true, Marker: true, Order: 2, Zone: "before"},
+	}
+
+	buildRound := func(branch []model.Message, hp int) Built {
+		statData, err := state.ParseJSON([]byte(fmt.Sprintf(`{"hp":[%d,"生命值"],"mood":"calm"}`, hp)))
+		if err != nil {
+			t.Fatalf("ParseJSON: %v", err)
+		}
+		r, err := ejs.NewRenderer(ejs.Env{
+			Message: map[string]any{"stat_data": statData},
+		})
+		if err != nil {
+			t.Fatalf("NewRenderer: %v", err)
+		}
+		lore := []model.LoreEntry{
+			{
+				ID:       10,
+				Title:    "StatusYAML",
+				Zone:     "tail",
+				Constant: true,
+				Enabled:  true,
+				Content:  "状态:\n{{format_message_variable::stat_data}}",
+			},
+		}
+		b, err := Build(Input{
+			Character: ch,
+			Preset:    preset,
+			Lore:      lore,
+			Branch:    branch,
+			Render:    r.Render,
+		})
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		return b
+	}
+
+	branch1 := []model.Message{
+		{Role: "assistant", Content: "History {{random}} and {{random::x::y}} by {{char}}."},
+		{Role: "user", Content: "Hello"},
+	}
+	b1 := buildRound(branch1, 80)
+
+	// (3) {{description}} expanded into ① prefix.
+	if !strings.Contains(b1.Prefix, "Profile: Silver-haired mage") {
+		t.Fatalf("expected {{description}} replaced in ① prefix, got:\n%s", b1.Prefix)
+	}
+	// (1) {{random::optA::optB}} relocated out of ① into ④.
+	if strings.Contains(b1.Prefix, "CHOICE=") || strings.Contains(b1.Prefix, "optA") || strings.Contains(b1.Prefix, "optB") {
+		t.Fatalf("expected dynamic macro excluded from ① prefix, got:\n%s", b1.Prefix)
+	}
+	if !strings.Contains(b1.Tail, "CHOICE=optA") && !strings.Contains(b1.Tail, "CHOICE=optB") {
+		t.Fatalf("expected rendered {{random}} in ④ tail, got:\n%s", b1.Tail)
+	}
+	// (2) {{format_message_variable::stat_data}} rendered as YAML in ④.
+	if !strings.Contains(b1.Tail, "hp:\n    - 80\n    - 生命值") || !strings.Contains(b1.Tail, "mood: calm") {
+		t.Fatalf("expected YAML state in ④ tail, got:\n%s", b1.Tail)
+	}
+	// (4) History message keeps {{random}} / {{random::x::y}} verbatim while substituting static {{char}}.
+	var histText string
+	for _, m := range b1.Request.Messages {
+		if m.Role == "assistant" {
+			histText = m.Parts[0].Text
+			break
+		}
+	}
+	if histText != "History {{random}} and {{random::x::y}} by Alice." {
+		t.Fatalf("unexpected history message text: %q", histText)
+	}
+
+	branch2 := append(append([]model.Message(nil), branch1...),
+		model.Message{Role: "assistant", Content: "Reply"},
+		model.Message{Role: "user", Content: "Next"},
+	)
+	b2 := buildRound(branch2, 45)
+	if b2.Prefix != b1.Prefix {
+		t.Fatalf("expected ① prefix identical across rounds:\n1: %q\n2: %q", b1.Prefix, b2.Prefix)
+	}
+	if !strings.Contains(b2.Tail, "- 45") || strings.Contains(b2.Tail, "- 80") {
+		t.Fatalf("expected updated YAML state (45) in ④ tail on next round, got:\n%s", b2.Tail)
 	}
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
 )
 
 const maxKeywordHits = 5
@@ -23,6 +24,11 @@ func ScanKeywords(branch []model.Message, lore []model.LoreEntry) *llm.ToolStep 
 // against enabled, non-constant, search-zone lore entries, skipping entries already loaded
 // in Branch via ToolEvents, and rendering EJS templates when render is provided.
 func ScanKeywordsWithRender(branch []model.Message, lore []model.LoreEntry, render func(string) (string, error)) *llm.ToolStep {
+	return ScanKeywordsWithMacros(branch, lore, prompt.StaticMacros{}, render)
+}
+
+// ScanKeywordsWithMacros behaves like ScanKeywordsWithRender and expands static/dynamic macros before EJS rendering.
+func ScanKeywordsWithMacros(branch []model.Message, lore []model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error)) *llm.ToolStep {
 	if len(branch) == 0 || len(lore) == 0 {
 		return nil
 	}
@@ -84,14 +90,19 @@ func ScanKeywordsWithRender(branch []model.Message, lore []model.LoreEntry, rend
 		step.Results = append(step.Results, llm.ToolResult{
 			CallID: callID,
 			Name:   "lore_read",
-			Output: renderLoreEntry(e, render, false),
+			Output: renderLoreEntryWithMacros(e, macros, render, false),
 		})
 	}
 	return step
 }
 
-func renderLoreEntry(e model.LoreEntry, render func(string) (string, error), annotateUnrendered bool) string {
-	out := e.Content
+func renderLoreEntryWithMacros(e model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), annotateUnrendered bool) string {
+	if e.ID > 0 {
+		macros.Source = fmt.Sprintf("lore:%d", e.ID)
+	} else {
+		macros.Source = "lore:" + e.Title
+	}
+	out := prompt.ExpandMacros(e.Content, macros)
 	if !(e.HasEJS || strings.Contains(out, "<%")) {
 		return out
 	}

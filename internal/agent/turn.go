@@ -77,6 +77,7 @@ type TurnInput struct {
 	MaxContextTokens int
 	ReviewEnabled    bool
 	Macros           prompt.Macros
+	Model            string
 	State            *WorkingState
 	StateView        string
 	Render           func(tpl string) (string, error)
@@ -115,6 +116,14 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		maxSteps = defaultMaxSteps
 	}
 
+	staticMacros := prompt.StaticMacrosFrom(in.Character, in.Persona, in.Model)
+	if staticMacros.Char == "" {
+		staticMacros.Char = in.Macros.Char
+	}
+	if in.Persona == nil && in.Macros.User != "" {
+		staticMacros.User = in.Macros.User
+	}
+
 	// Step 1: Keyword scan and synthetic step 0 pseudo-call placeholder for prompt.Build.
 	var retainedSteps []llm.ToolStep
 	rawWindow := in.Branch
@@ -122,7 +131,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		rawWindow = in.PromptBranch
 	}
 	var kwPlaceholder *model.Message
-	if kwStep := ScanKeywordsWithRender(in.Branch, in.Lore, in.Render); kwStep != nil {
+	if kwStep := ScanKeywordsWithMacros(in.Branch, in.Lore, staticMacros, in.Render); kwStep != nil {
 		retainedSteps = append(retainedSteps, *kwStep)
 		kwJSON, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
 		kwPlaceholder = &model.Message{
@@ -154,6 +163,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Branch:    makeBuildBranch(rawWindow),
 		Memory:    in.Memory,
 		StateView: stateView,
+		Model:     in.Model,
 		Render:    in.Render,
 	})
 	if err != nil {
@@ -192,6 +202,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					Branch:    makeBuildBranch(trimmed),
 					Memory:    in.Memory,
 					StateView: stateView,
+					Model:     in.Model,
 					Render:    in.Render,
 				})
 				if err != nil {
@@ -217,11 +228,12 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	defer cancel()
 
 	tb := &Toolbox{
-		Character: in.Character,
-		Lore:      in.Lore,
-		Branch:    in.Branch,
-		State:     in.State,
-		Render:    in.Render,
+		Character:    in.Character,
+		Lore:         in.Lore,
+		Branch:       in.Branch,
+		State:        in.State,
+		StaticMacros: staticMacros,
+		Render:       in.Render,
 	}
 	mainTools := tb.MainTurnTools()
 

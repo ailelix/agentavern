@@ -41,6 +41,7 @@ type PolishInput struct {
 	Mode         string // "polish" | "fix" (empty falls back to instruction presence)
 	Instruction  string
 	Macros       prompt.Macros
+	Model        string
 	StateView    string
 	Render       func(tpl string) (string, error)
 }
@@ -115,6 +116,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		Branch:    buildBranch,
 		Memory:    in.Memory,
 		StateView: in.StateView,
+		Model:     in.Model,
 		Render:    in.Render,
 	})
 	if err != nil {

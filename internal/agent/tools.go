@@ -12,6 +12,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/dice"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
 )
 
@@ -25,15 +26,16 @@ const (
 
 // Toolbox holds the per-turn state and builds llm.Tool definitions for the Agent.
 type Toolbox struct {
-	Character *model.Character
-	Lore      []model.LoreEntry
-	Branch    []model.Message
-	State     *WorkingState
-	Render    func(tpl string) (string, error)
-	Draft     *string
-	Committed bool
-	OnEdit    func(oldText, newText string)
-	randIntN  func(n int) int // optional test hook; defaults to rand.IntN
+	Character    *model.Character
+	Lore         []model.LoreEntry
+	Branch       []model.Message
+	State        *WorkingState
+	StaticMacros prompt.StaticMacros
+	Render       func(tpl string) (string, error)
+	Draft        *string
+	Committed    bool
+	OnEdit       func(oldText, newText string)
+	randIntN     func(n int) int // optional test hook; defaults to rand.IntN
 }
 
 // MainTurnTools returns the tools exposed during the main narrative generation loop.
@@ -160,7 +162,7 @@ func (tb *Toolbox) loreReadTool() llm.Tool {
 			}
 			for _, e := range tb.Lore {
 				if e.ID == uint64(args.ID) {
-					return renderLoreEntry(e, tb.Render, true), nil
+					return renderLoreEntryWithMacros(e, tb.StaticMacros, tb.Render, true), nil
 				}
 			}
 			return "", fmt.Errorf("未找到 ID 为 %d 的世界书条目", args.ID)

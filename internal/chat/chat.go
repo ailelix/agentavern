@@ -193,7 +193,7 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 
 	if greetingText != "" {
 		if strings.Contains(greetingText, "<%") {
-			renderFn, rErr := s.buildRenderer(ctx, chat.ID, initStateData)
+			renderFn, rErr := s.buildRenderer(ctx, ch.ID, chat.ID, initStateData, nil)
 			if rErr != nil {
 				s.log.Warn("init greeting ejs renderer failed", "chat_id", chat.ID, "err", rErr)
 				greetingText = ""
@@ -389,7 +389,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderFn, err := s.buildRenderer(ctx, targetMsg.ChatID, initData)
+	renderFn, err := s.buildRenderer(ctx, turnCtx.char.ID, targetMsg.ChatID, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -417,6 +417,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Mode:         mode,
 			Instruction:  instruction,
 			Macros:       turnCtx.macros,
+			Model:        turnCtx.conn.Model,
 			StateView:    agent.FormatStatePrompt(ws),
 			Render:       renderFn,
 		}, func(ev agent.Event) {
@@ -478,11 +479,14 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 			activeMem = m
 		}
 		rawWindow := memory.RawWindow(branch, activeMem)
+		envBranch := branch
 		if strings.TrimSpace(req.UserInput) != "" {
-			rawWindow = append(rawWindow, model.Message{
+			userMsg := model.Message{
 				Role:    "user",
 				Content: model.LongText(req.UserInput),
-			})
+			}
+			rawWindow = append(rawWindow, userMsg)
+			envBranch = append(append([]model.Message(nil), branch...), userMsg)
 		}
 
 		ws, err := s.loadWorkingState(genCtx, tc.char.ID, tc.stateSchema, branch)
@@ -493,7 +497,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		if ws != nil && ws.HasState() {
 			initData = ws.InitialData
 		}
-		renderFn, err := s.buildRenderer(genCtx, tc.chat.ID, initData)
+		renderFn, err := s.buildRenderer(genCtx, tc.char.ID, tc.chat.ID, initData, envBranch)
 		if err != nil {
 			return "", err
 		}
@@ -506,6 +510,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 			Branch:    rawWindow,
 			Memory:    activeMem,
 			StateView: agent.FormatStatePrompt(ws),
+			Model:     tc.conn.Model,
 			Render:    renderFn,
 		})
 		if err != nil {
@@ -767,7 +772,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderFn, err := s.buildRenderer(ctx, tc.chat.ID, initData)
+	renderFn, err := s.buildRenderer(ctx, tc.char.ID, tc.chat.ID, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -796,6 +801,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			MaxContextTokens: tc.maxContextTokens,
 			ReviewEnabled:    tc.reviewEnabled,
 			Macros:           tc.macros,
+			Model:            tc.conn.Model,
 			State:            ws,
 			StateView:        stateView,
 			Render:           renderFn,
@@ -869,25 +875,59 @@ func (s *Service) loadWorkingState(ctx context.Context, charID uint64, schema *s
 	return agent.NewWorkingState(data, *schema, baseSnapID), nil
 }
 
-func (s *Service) buildRenderer(ctx context.Context, chatID uint64, stateData *state.OrderedValue) (func(string) (string, error), error) {
-	rawVars, err := s.store.GetVariables(ctx, "chat", chatID)
+func (s *Service) loadVarsMap(ctx context.Context, scope string, ownerID uint64) (map[string]any, error) {
+	rawVars, err := s.store.GetVariables(ctx, scope, ownerID)
 	if err != nil {
-		return nil, fmt.Errorf("load chat variables: %w", err)
+		return nil, fmt.Errorf("load %s variables: %w", scope, err)
 	}
-	var chatVars map[string]any
+	var vars map[string]any
 	if len(rawVars) > 0 {
-		if err := json.Unmarshal(rawVars, &chatVars); err != nil {
-			s.log.Warn("unmarshal chat variables failed, using empty map", "chat_id", chatID, "err", err)
-			chatVars = map[string]any{}
+		if err := json.Unmarshal(rawVars, &vars); err != nil {
+			s.log.Warn("unmarshal variables failed, using empty map", "scope", scope, "owner_id", ownerID, "err", err)
+			vars = map[string]any{}
 		}
 	}
-	msgEnv := map[string]any{}
+	return vars, nil
+}
+
+func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, stateData *state.OrderedValue, branch []model.Message) (func(string) (string, error), error) {
+	chatVars, err := s.loadVarsMap(ctx, "chat", chatID)
+	if err != nil {
+		return nil, err
+	}
+	charVars, err := s.loadVarsMap(ctx, "character", charID)
+	if err != nil {
+		return nil, err
+	}
+	globalVars, err := s.loadVarsMap(ctx, "global", 0)
+	if err != nil {
+		return nil, err
+	}
+
+	msgEnv := make(map[string]any)
 	if stateData != nil {
 		msgEnv["stat_data"] = stateData
 	}
+
+	envMsgs := make([]ejs.EnvMessage, 0, len(branch))
+	for _, m := range branch {
+		if m.Role != "user" && m.Role != "assistant" {
+			continue
+		}
+		envMsgs = append(envMsgs, ejs.EnvMessage{
+			Role:    m.Role,
+			Content: string(m.Content),
+		})
+	}
+
 	renderer, err := ejs.NewRenderer(ejs.Env{
-		Message: msgEnv,
-		Chat:    chatVars,
+		Message:   msgEnv,
+		Chat:      chatVars,
+		Character: charVars,
+		Global:    globalVars,
+		Messages:  envMsgs,
+		ChatID:    chatID,
+		Now:       time.Now(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init ejs renderer: %w", err)
