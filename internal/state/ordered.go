@@ -381,6 +381,60 @@ func FromYAMLNode(node *yaml.Node) (*OrderedValue, error) {
 	}
 }
 
+// ToYAMLNode converts v into a yaml.v3 Node while preserving object key insertion order.
+func (v *OrderedValue) ToYAMLNode() *yaml.Node {
+	if v == nil {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
+	}
+	switch v.Kind {
+	case KindNull:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
+	case KindBool:
+		val := "false"
+		if v.Bool {
+			val = "true"
+		}
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: val}
+	case KindNumber:
+		num := v.Number
+		if num == "" {
+			num = "0"
+		}
+		tag := "!!int"
+		if strings.ContainsAny(num, ".eE") {
+			tag = "!!float"
+		}
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: num}
+	case KindString:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v.Str}
+	case KindArray:
+		n := &yaml.Node{
+			Kind:    yaml.SequenceNode,
+			Tag:     "!!seq",
+			Content: make([]*yaml.Node, len(v.Array)),
+		}
+		for i, el := range v.Array {
+			n.Content[i] = el.ToYAMLNode()
+		}
+		return n
+	case KindObject:
+		n := &yaml.Node{
+			Kind:    yaml.MappingNode,
+			Tag:     "!!map",
+			Content: make([]*yaml.Node, 0, len(v.Fields)*2),
+		}
+		for _, f := range v.Fields {
+			n.Content = append(n.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: f.Key},
+				f.Value.ToYAMLNode(),
+			)
+		}
+		return n
+	default:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
+	}
+}
+
 // ParseYAML decodes YAML into an OrderedValue preserving key order.
 func ParseYAML(data []byte) (*OrderedValue, error) {
 	var doc yaml.Node

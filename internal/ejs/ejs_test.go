@@ -2,8 +2,13 @@ package ejs
 
 import (
 	"errors"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/ailelix/AgenTavern/internal/state"
 )
 
 func TestTagsTrimmingAndEscaping(t *testing.T) {
@@ -134,5 +139,142 @@ func TestTimeoutInterruptAndOutputLimit(t *testing.T) {
 	_, err = r.Render(`<% for (var i = 0; i < 7000; i++) { print("0123456789"); } %>`)
 	if !errors.Is(err, ErrOutputLimitExceeded) {
 		t.Fatalf("expected ErrOutputLimitExceeded, got %v", err)
+	}
+}
+
+func TestMacroHelpersRandomPickRollLastNow(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 6, 9, 5, 7, 0, time.Local) // Sunday
+	env := Env{
+		ChatID: 101,
+		Now:    fixedNow,
+		Messages: []EnvMessage{
+			{Role: "assistant", Content: "Hello there"},
+			{Role: "user", Content: "First user"},
+			{Role: "assistant", Content: "Char reply"},
+			{Role: "user", Content: "Current input"},
+		},
+	}
+
+	r1, err := NewRenderer(env)
+	if err != nil {
+		t.Fatalf("NewRenderer 1: %v", err)
+	}
+
+	// __random returns one of the choices.
+	choices := []string{"alpha", "beta", "gamma"}
+	gotRand, err := r1.Render(`<%- __random(["alpha","beta","gamma"]) %>`)
+	if err != nil || !slices.Contains(choices, gotRand) {
+		t.Fatalf("__random = %q err=%v", gotRand, err)
+	}
+
+	// __pick is deterministic for same ChatID + key across renderers, and differs across ChatIDs.
+	pickItems := `["p0","p1","p2","p3","p4","p5","p6","p7","p8","p9","p10","p11","p12","p13","p14","p15"]`
+	p1a, err := r1.Render(`<%- __pick(` + pickItems + `, "lore:1#0") %>`)
+	if err != nil {
+		t.Fatalf("__pick 1a: %v", err)
+	}
+	r1b, err := NewRenderer(env)
+	if err != nil {
+		t.Fatalf("NewRenderer 1b: %v", err)
+	}
+	p1b, err := r1b.Render(`<%- __pick(` + pickItems + `, "lore:1#0") %>`)
+	if err != nil || p1a != p1b {
+		t.Fatalf("expected deterministic __pick for same ChatID: %q vs %q (err=%v)", p1a, p1b, err)
+	}
+
+	differs := false
+	for cid := uint64(102); cid < 110; cid++ {
+		envOther := env
+		envOther.ChatID = cid
+		rOther, err := NewRenderer(envOther)
+		if err != nil {
+			t.Fatalf("NewRenderer other: %v", err)
+		}
+		po, err := rOther.Render(`<%- __pick(` + pickItems + `, "lore:1#0") %>`)
+		if err != nil {
+			t.Fatalf("__pick other: %v", err)
+		}
+		if po != p1a {
+			differs = true
+			break
+		}
+	}
+	if !differs {
+		t.Fatalf("expected __pick to vary across different ChatIDs")
+	}
+
+	// __roll supports standard and large-sided ST dice and returns total sum.
+	rollOut, err := r1.Render(`<%- __roll("2d1+3") %>|<%- __roll("1d999999") %>`)
+	if err != nil {
+		t.Fatalf("__roll: %v", err)
+	}
+	rollParts := strings.Split(rollOut, "|")
+	if len(rollParts) != 2 || rollParts[0] != "5" {
+		t.Fatalf("unexpected __roll output: %q", rollOut)
+	}
+	if n, err := strconv.Atoi(rollParts[1]); err != nil || n < 1 || n > 999999 {
+		t.Fatalf("unexpected 1d999999 roll result: %q err=%v", rollParts[1], err)
+	}
+
+	// __last covers message, user, char, id, input.
+	lastOut, err := r1.Render(`<%- __last("message") %>|<%- __last("user") %>|<%- __last("char") %>|<%- __last("id") %>|<%- __last("input") %>`)
+	if err != nil {
+		t.Fatalf("__last: %v", err)
+	}
+	if lastOut != "Current input|Current input|Char reply|3|Current input" {
+		t.Fatalf("__last = %q", lastOut)
+	}
+
+	// __now covers time, date, weekday, isotime, isodate.
+	nowOut, err := r1.Render(`<%- __now("time") %>|<%- __now("date") %>|<%- __now("weekday") %>|<%- __now("isotime") %>|<%- __now("isodate") %>`)
+	if err != nil {
+		t.Fatalf("__now: %v", err)
+	}
+	if nowOut != "09:05|2026年12月6日|星期日|09:05:07|2026-12-06" {
+		t.Fatalf("__now = %q", nowOut)
+	}
+}
+
+func TestMacroHelpersGetvAndFmtv(t *testing.T) {
+	statData, err := state.ParseJSON([]byte(`{"z_last":[33,"好感度描述"],"a_first":{"nested":"ok"},"m_mid":[1,2]}`))
+	if err != nil {
+		t.Fatalf("ParseJSON: %v", err)
+	}
+	r, err := NewRenderer(Env{
+		Message:   map[string]any{"stat_data": statData},
+		Chat:      map[string]any{"weather": "sunny", "tags": []string{"a", "b"}},
+		Character: map[string]any{"mood": "calm"},
+		Global:    map[string]any{"theme": "dark"},
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	gotGetv, err := r.Render(`<%- __getv("message", "stat_data.z_last") %>|<%- __getv("chat", "weather") %>|<%- __getv("character", "mood") %>|<%- __getv("global", "theme") %>|<%- __getv("message", "stat_data.missing") %>`)
+	if err != nil {
+		t.Fatalf("__getv: %v", err)
+	}
+	wantGetv := `[33,"好感度描述"]|sunny|calm|dark|`
+	if gotGetv != wantGetv {
+		t.Fatalf("__getv = %q, want %q", gotGetv, wantGetv)
+	}
+
+	gotFmtv, err := r.Render(`<%- __fmtv("message", "stat_data") %>`)
+	if err != nil {
+		t.Fatalf("__fmtv: %v", err)
+	}
+	if strings.HasSuffix(gotFmtv, "\n") {
+		t.Fatalf("expected __fmtv to trim trailing newline, got %q", gotFmtv)
+	}
+	idxZ := strings.Index(gotFmtv, "z_last:")
+	idxA := strings.Index(gotFmtv, "a_first:")
+	idxM := strings.Index(gotFmtv, "m_mid:")
+	if !(idxZ >= 0 && idxZ < idxA && idxA < idxM) {
+		t.Fatalf("expected __fmtv to preserve key order (z_last < a_first < m_mid), got:\n%s", gotFmtv)
+	}
+
+	missingFmtv, err := r.Render(`<%- __fmtv("global", "nope") %>`)
+	if err != nil || missingFmtv != "" {
+		t.Fatalf("expected empty string for missing __fmtv, got %q err=%v", missingFmtv, err)
 	}
 }

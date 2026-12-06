@@ -6,11 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/ailelix/AgenTavern/internal/dice"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
@@ -22,8 +21,6 @@ const (
 	maxHistorySearchResults = 10
 	maxHistoryReadCount     = 20
 	maxHistoryReadRunes     = 12000
-	maxDiceCount            = 100
-	maxDiceSides            = 1000
 )
 
 // Toolbox holds the per-turn state and builds llm.Tool definitions for the Agent.
@@ -293,88 +290,11 @@ func (tb *Toolbox) diceRollTool() llm.Tool {
 }
 
 func (tb *Toolbox) evalDice(expr string) (string, error) {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(expr), " ", "")
-	if cleaned == "" {
-		return "", errors.New("骰子表达式不能为空")
+	res, err := dice.Eval(expr, dice.DefaultMaxCount, dice.DefaultMaxSides, tb.randIntN)
+	if err != nil {
+		return "", err
 	}
-
-	// Tokenize signed terms split by '+' or '-'.
-	var terms []string
-	start := 0
-	for i := 0; i < len(cleaned); i++ {
-		if (cleaned[i] == '+' || cleaned[i] == '-') && i > start {
-			terms = append(terms, cleaned[start:i])
-			start = i
-		}
-	}
-	terms = append(terms, cleaned[start:])
-
-	var details []string
-	total := 0
-	hasDice := false
-
-	for _, term := range terms {
-		sign := 1
-		body := term
-		if strings.HasPrefix(body, "+") {
-			body = body[1:]
-		} else if strings.HasPrefix(body, "-") {
-			sign = -1
-			body = body[1:]
-		}
-		if body == "" {
-			return "", fmt.Errorf("无效的骰子表达式 %q", expr)
-		}
-
-		lower := strings.ToLower(body)
-		if idx := strings.IndexByte(lower, 'd'); idx >= 0 {
-			hasDice = true
-			nStr := lower[:idx]
-			mStr := lower[idx+1:]
-			n := 1
-			if nStr != "" {
-				var err error
-				n, err = strconv.Atoi(nStr)
-				if err != nil || n <= 0 || n > maxDiceCount {
-					return "", fmt.Errorf("骰子数量须在 1 到 %d 之间：%q", maxDiceCount, term)
-				}
-			}
-			m, err := strconv.Atoi(mStr)
-			if err != nil || m <= 0 || m > maxDiceSides {
-				return "", fmt.Errorf("骰子面数须在 1 到 %d 之间：%q", maxDiceSides, term)
-			}
-
-			rolls := make([]string, n)
-			sum := 0
-			for i := 0; i < n; i++ {
-				v := tb.rollDie(m)
-				sum += v
-				rolls[i] = strconv.Itoa(v)
-			}
-			total += sign * sum
-			prefix := ""
-			if sign < 0 {
-				prefix = "-"
-			}
-			details = append(details, fmt.Sprintf("%s%dd%d=[%s]", prefix, n, m, strings.Join(rolls, ", ")))
-		} else {
-			k, err := strconv.Atoi(body)
-			if err != nil {
-				return "", fmt.Errorf("无法解析项 %q", term)
-			}
-			total += sign * k
-			if sign < 0 {
-				details = append(details, fmt.Sprintf("-%d", k))
-			} else {
-				details = append(details, fmt.Sprintf("+%d", k))
-			}
-		}
-	}
-
-	if !hasDice {
-		return "", fmt.Errorf("表达式 %q 中缺少骰子项（例如 NdM）", expr)
-	}
-	return fmt.Sprintf("投掷 %s：%s，总和 = %d", cleaned, strings.Join(details, " "), total), nil
+	return res.Summary, nil
 }
 
 func (tb *Toolbox) readDraftTool() llm.Tool {
@@ -518,13 +438,6 @@ func (tb *Toolbox) statePatchTool() llm.Tool {
 			return string(b), nil
 		},
 	}
-}
-
-func (tb *Toolbox) rollDie(sides int) int {
-	if tb.randIntN != nil {
-		return tb.randIntN(sides) + 1
-	}
-	return rand.IntN(sides) + 1
 }
 
 func truncateRunes(s string, max int) string {
