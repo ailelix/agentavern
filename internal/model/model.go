@@ -63,6 +63,8 @@ type MVUReport struct {
 	OutputFormatEntries []string `json:"output_format_entries,omitempty"`
 	BundleScripts       []string `json:"bundle_scripts,omitempty"`
 	ZodScripts          []string `json:"zod_scripts,omitempty"`
+	// ZodApplied is set once the browser-parsed exact schema has been stored.
+	ZodApplied bool `json:"zod_applied,omitempty"`
 }
 
 type Character struct {
@@ -252,8 +254,8 @@ type MemoryVersion struct {
 	ID              uint64 `gorm:"primaryKey"`
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
-	ChatID          uint64   `gorm:"index"`
-	AnchorMessageID uint64   `gorm:"index"`
+	ChatID          uint64 `gorm:"index"`
+	AnchorMessageID uint64 `gorm:"index"`
 	Pending         bool
 	Abstract        LongText `gorm:"type:text"`
 	Profiles        LongText `gorm:"type:text"`

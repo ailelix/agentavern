@@ -209,6 +209,9 @@ func countSchemaStats(n *state.Node) (fields int, tuples int) {
 }
 
 func collectZodWarnings(report model.ImportReport) []string {
+	if report.MVU != nil && report.MVU.ZodApplied {
+		return nil
+	}
 	var out []string
 	for _, w := range report.Warnings {
 		if strings.Contains(strings.ToLower(w), "zod") {
@@ -216,7 +219,7 @@ func collectZodWarnings(report model.ImportReport) []string {
 		}
 	}
 	if report.MVU != nil && len(report.MVU.ZodScripts) > 0 && len(out) == 0 {
-		out = append(out, "检测到 MVU zod 脚本（"+strings.Join(report.MVU.ZodScripts, "、")+"），精确 schema 将在 4b 解析")
+		out = append(out, "检测到 MVU zod 脚本（"+strings.Join(report.MVU.ZodScripts, "、")+"），精确 schema 尚未解析，可在角色详情页重新解析")
 	}
 	return out
 }

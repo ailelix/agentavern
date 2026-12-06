@@ -10,11 +10,22 @@ export interface MacroHit {
 
 export interface MVUReport {
 	signals?: string[];
-	initvar_entries?: string[];
+	init_var_entries?: string[];
 	rule_entries?: string[];
 	output_format_entries?: string[];
 	bundle_scripts?: string[];
 	zod_scripts?: string[];
+}
+
+export interface PTFeature {
+	feature: string;
+	handling: string; // 兼容 | 已转换 | 暂不显示
+	entries?: string[];
+}
+
+export interface PTReport {
+	features?: PTFeature[];
+	hidden_render_count?: number;
 }
 
 export interface ImportReport {
@@ -24,6 +35,7 @@ export interface ImportReport {
 	assistant_entries?: string[];
 	dropped_regex?: string[];
 	mvu?: MVUReport;
+	prompt_template?: PTReport;
 }
 
 export interface ImportResult {
@@ -282,7 +294,10 @@ export interface MemoryDocument {
 	abstract: string;
 	profiles: Array<{ name: string; traits: string }>;
 	relationships: Array<{ a: string; b: string; relation: string }>;
-	timeline: Array<{ chapter: string; entries: Array<{ summary: string; from: number; to: number }> }>;
+	timeline: Array<{
+		chapter: string;
+		entries: Array<{ summary: string; from: number; to: number }>;
+	}>;
 	items: Array<{ name: string; holder: string; note: string }>;
 }
 

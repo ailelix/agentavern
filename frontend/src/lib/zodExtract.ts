@@ -21,14 +21,16 @@ function rewriteImportsForLocal(
 		/(import\s+[\s\S]*?\s+from\s+['"])([^'"]+)(['"])/g,
 		(full, prefix: string, spec: string, suffix: string) => {
 			const lower = spec.toLowerCase();
+			// MVU first: helper modules such as ".../util/mvu_zod.js" also contain "zod"
+			// but export registerMvuSchema, not z.
+			if (lower.includes('magvarupdate') || lower.includes('mvu')) {
+				return `${prefix}${mvuBlobUrl}${suffix}`;
+			}
 			if (lower.includes('zod')) {
 				return `${prefix}${zodBlobUrl}${suffix}`;
 			}
 			if (lower.includes('lodash')) {
 				return `${prefix}${lodashBlobUrl}${suffix}`;
-			}
-			if (lower.includes('magvarupdate') || lower.includes('mvu')) {
-				return `${prefix}${mvuBlobUrl}${suffix}`;
 			}
 			return full;
 		}
@@ -40,7 +42,9 @@ function rewriteImportsForLocal(
  * with stubbed registerMvuSchema/Mvu globals, convert the captured Zod schema via
  * z.toJSONSchema, and fail cleanly after 5s.
  */
-export function extractJsonSchemaFromScript(script: CardScriptFull): Promise<Record<string, unknown>> {
+export function extractJsonSchemaFromScript(
+	script: CardScriptFull
+): Promise<Record<string, unknown>> {
 	return new Promise((resolve, reject) => {
 		if (typeof window === 'undefined' || typeof document === 'undefined') {
 			reject(new Error('仅支持在浏览器环境中解析 Zod schema'));
@@ -141,7 +145,25 @@ export function extractJsonSchemaFromScript(script: CardScriptFull): Promise<Rec
 				notify({ ok: false, error: 'Zod v4 toJSONSchema 不可用' });
 				return;
 			}
-			var jsonSchema = zRef.toJSONSchema(schema);
+			// MVU schemas use .transform(v => _.clamp(v, lo, hi)) etc., which plain
+			// toJSONSchema rejects. Take the input side of pipes, degrade other
+			// unrepresentable parts to {}, and recover recognisable clamps as bounds.
+			var jsonSchema = zRef.toJSONSchema(schema, {
+				io: 'input',
+				unrepresentable: 'any',
+				override: function (ctx) {
+					try {
+						var def = ctx.zodSchema && ctx.zodSchema._zod && ctx.zodSchema._zod.def;
+						var out = def && def.type === 'pipe' && def.out && def.out._zod && def.out._zod.def;
+						if (!out || out.type !== 'transform' || typeof out.transform !== 'function') return;
+						var m = /clamp\\(\\s*[\\w$.]+\\s*,\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\)/.exec(String(out.transform));
+						if (m) {
+							ctx.jsonSchema.minimum = Number(m[1]);
+							ctx.jsonSchema.maximum = Number(m[2]);
+						}
+					} catch (_) {}
+				}
+			});
 			notify({ ok: true, schema: jsonSchema });
 		} catch (e) {
 			notify({ ok: false, error: (e && e.message) || String(e) });
@@ -180,6 +202,8 @@ export function extractJsonSchemaFromScript(script: CardScriptFull): Promise<Rec
 
 		iframe.srcdoc = [
 			'<!doctype html><html><head><meta charset="utf-8">',
+			// Schema scripts commonly register inside $(() => ...), so jQuery must exist.
+			`<script src="/compat/vendor/jquery.min.js">${endScript}`,
 			`<script src="/compat/vendor/lodash.min.js">${endScript}`,
 			`<script src="/compat/vendor/yaml.min.js">${endScript}`,
 			`<script src="/compat/vendor/zod.min.js">${endScript}`,

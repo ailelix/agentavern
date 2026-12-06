@@ -113,7 +113,7 @@ func processCardMVU(card *st.Card, entries []model.LoreEntry, regexes []model.Re
 	}
 
 	if hasZod {
-		res.Warnings = append(res.Warnings, "zod schema 需在 4b 解析")
+		res.Warnings = append(res.Warnings, "zod schema 会在导入后由浏览器解析；在此之前状态字段只有推断出的类型")
 		if schema.Root == nil {
 			schema = state.Schema{Root: &state.Node{Type: "object"}}
 			initialJSON = "{}"
@@ -128,7 +128,7 @@ func processCardMVU(card *st.Card, entries []model.LoreEntry, regexes []model.Re
 		}
 		content := entries[i].Content
 		isOutputFmt := looksLikeOutputFormat(content)
-		isRule := looksLikeRule(content, schemaKeys)
+		isRule := looksLikeRule(entries[i].Title, content, schemaKeys)
 
 		switch {
 		case isOutputFmt && isRule:
@@ -326,10 +326,28 @@ func looksLikeOutputFormat(content string) bool {
 		strings.Contains(content, "_.remove(")
 }
 
-func looksLikeRule(content string, schemaPaths []string) bool {
-	ruleWords := []string{"更新", "变化", "规则", "范围", "每次", "增减", "上限", "下限"}
+// looksLikeRule is deliberately conservative: a rule entry gets disabled, so a
+// false positive silently removes world-building or persona text from the
+// prompt. Persona/world entries routinely mention character names and words
+// like 变化/范围, so require an explicit rule-ish title, skip EJS templates
+// (they read variables to adapt prose), and only accept dotted state paths.
+func looksLikeRule(title, content string, schemaPaths []string) bool {
+	if strings.Contains(content, "<%") {
+		return false
+	}
+	lowerTitle := strings.ToLower(title)
+	titleMarked := false
+	for _, w := range []string{"mvu", "变量", "规则", "update", "rule"} {
+		if strings.Contains(lowerTitle, w) {
+			titleMarked = true
+			break
+		}
+	}
+	if !titleMarked {
+		return false
+	}
 	hasRuleWord := false
-	for _, w := range ruleWords {
+	for _, w := range []string{"更新", "变化", "规则", "范围", "每次", "增减", "上限", "下限"} {
 		if strings.Contains(content, w) {
 			hasRuleWord = true
 			break
@@ -342,7 +360,14 @@ func looksLikeRule(content string, schemaPaths []string) bool {
 		return true
 	}
 	for _, p := range schemaPaths {
-		if p != "" && strings.Contains(content, p) {
+		if strings.Contains(p, ".") && strings.Contains(content, p) {
+			return true
+		}
+	}
+	// A rule-titled entry with rule words but no explicit path (e.g. "好感度每次互动变化 -5~+8")
+	// is still a rule entry when it names a top-level state key.
+	for _, p := range schemaPaths {
+		if p != "" && !strings.Contains(p, ".") && strings.Contains(content, p) {
 			return true
 		}
 	}

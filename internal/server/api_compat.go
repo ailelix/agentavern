@@ -442,6 +442,9 @@ func (s *Server) putCharacterStateSchema(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
+	if err := s.store.MarkZodSchemaApplied(ctx, charID); err != nil {
+		s.log.Warn("mark zod schema applied", "character", charID, "err", err)
+	}
 
 	fields, tuples := countSchemaStats(tpl.Schema.Root)
 	c.JSON(http.StatusOK, gin.H{

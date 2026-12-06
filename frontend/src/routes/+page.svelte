@@ -150,7 +150,9 @@
 			onchange={onFileChange}
 		/>
 		<div class="drop-title">拖放文件到此处，或点击选择文件（支持多选）</div>
-		<div class="muted drop-sub">支持 PNG / JSON 角色卡、预设、世界书与正则脚本（单文件上限 20MB）</div>
+		<div class="muted drop-sub">
+			支持 PNG / JSON 角色卡、预设、世界书与正则脚本（单文件上限 20MB）
+		</div>
 	</section>
 
 	{#if imports.length > 0}
@@ -242,9 +244,45 @@
 									<div>
 										<strong>MVU 识别：</strong>
 										<span class="muted">信号：{rep.mvu.signals?.join('、') || '无'}</span>
+										<ul>
+											{#if rep.mvu.init_var_entries?.length}
+												<li>初始值条目：{rep.mvu.init_var_entries.join('、')}</li>
+											{/if}
+											{#if rep.mvu.rule_entries?.length}
+												<li>规则条目：{rep.mvu.rule_entries.join('、')}</li>
+											{/if}
+											{#if rep.mvu.output_format_entries?.length}
+												<li>已禁用的输出格式条目：{rep.mvu.output_format_entries.join('、')}</li>
+											{/if}
+											{#if rep.mvu.zod_scripts?.length}
+												<li>zod schema 脚本：{rep.mvu.zod_scripts.join('、')}</li>
+											{/if}
+											{#if rep.mvu.bundle_scripts?.length}
+												<li>MVU 脚本包（由内置 Mvu 代替）：{rep.mvu.bundle_scripts.join('、')}</li>
+											{/if}
+										</ul>
 									</div>
 								{/if}
-								{#if !rep.warnings?.length && !rep.unsupported_macros?.length && !rep.skipped_markers?.length && !rep.dropped_regex?.length && !rep.assistant_entries?.length && !rep.mvu}
+								{#if rep.prompt_template?.features?.length || rep.prompt_template?.hidden_render_count}
+									<div>
+										<strong>Prompt Template（EJS 扩展）：</strong>
+										<ul>
+											{#each rep.prompt_template.features ?? [] as f}
+												<li>
+													<code>{f.feature}</code>：{f.handling}{#if f.entries?.length}<span
+															class="muted"
+														>
+															（{f.entries.join('、')}）
+														</span>{/if}
+												</li>
+											{/each}
+											{#if rep.prompt_template.hidden_render_count}
+												<li>楼层渲染条目暂不显示：{rep.prompt_template.hidden_render_count} 条</li>
+											{/if}
+										</ul>
+									</div>
+								{/if}
+								{#if !rep.warnings?.length && !rep.unsupported_macros?.length && !rep.skipped_markers?.length && !rep.dropped_regex?.length && !rep.assistant_entries?.length && !rep.mvu && !rep.prompt_template}
 									<span class="muted">没有任何警告或异常条目。</span>
 								{/if}
 							</div>
@@ -319,7 +357,9 @@
 		text-align: center;
 		padding: 24px 16px;
 		cursor: pointer;
-		transition: border-color 0.15s, background 0.15s;
+		transition:
+			border-color 0.15s,
+			background 0.15s;
 	}
 	.dropzone:hover,
 	.dropzone.dragging {
@@ -389,7 +429,9 @@
 		gap: 10px;
 		color: inherit;
 		text-decoration: none;
-		transition: border-color 0.15s, transform 0.15s;
+		transition:
+			border-color 0.15s,
+			transform 0.15s;
 	}
 	.char-card:hover {
 		border-color: var(--accent);

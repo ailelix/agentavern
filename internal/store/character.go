@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"gorm.io/gorm"
 
@@ -220,4 +221,28 @@ func (s *Store) SetCardScriptEnabled(ctx context.Context, id uint64, enabled boo
 		return nil, err
 	}
 	return &sc, nil
+}
+
+// MarkZodSchemaApplied records on the character's import report that the exact
+// zod schema has been stored, and drops the now-stale "zod pending" warnings.
+func (s *Store) MarkZodSchemaApplied(ctx context.Context, characterID uint64) error {
+	ch, err := s.GetCharacter(ctx, characterID)
+	if err != nil {
+		return err
+	}
+	rep := ch.Report
+	if rep.MVU == nil {
+		rep.MVU = &model.MVUReport{}
+	}
+	rep.MVU.ZodApplied = true
+	kept := rep.Warnings[:0]
+	for _, w := range rep.Warnings {
+		if !strings.Contains(strings.ToLower(w), "zod") {
+			kept = append(kept, w)
+		}
+	}
+	rep.Warnings = kept
+	// Select+struct so GORM runs the JSON serializer (a map update would not).
+	return s.db.WithContext(ctx).Model(&model.Character{ID: characterID}).
+		Select("report").Updates(&model.Character{Report: rep}).Error
 }

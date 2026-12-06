@@ -161,3 +161,24 @@ func TestMVUScriptClassification(t *testing.T) {
 		}
 	}
 }
+
+// Persona/world entries mention character names and words like 变化 but must
+// never be classified as MVU rule entries (which get disabled).
+func TestLooksLikeRuleIsConservative(t *testing.T) {
+	paths := []string{"好感度", "冠红", "冠红.好感度"}
+	cases := []struct {
+		title, content string
+		want           bool
+	}{
+		{"变量更新规则", "好感度每次互动变化 -5~+8，范围 0~100。", true},
+		{"[mvu_update]规则", "冠红.好感度 每次亲密互动后上升", true},
+		{"世界观", "冠红的心情会随季节变化，好感度高时更主动。", false},
+		{"冠红_性格调色盘", "<% if (getvar('stat_data.冠红.好感度') > 50) { %>更主动<% } %>，性格随好感度变化", false},
+		{"变量说明", "<%- getvar('stat_data') %> 每次更新", false},
+	}
+	for _, c := range cases {
+		if got := looksLikeRule(c.title, c.content, paths); got != c.want {
+			t.Errorf("looksLikeRule(%q) = %v, want %v", c.title, got, c.want)
+		}
+	}
+}
