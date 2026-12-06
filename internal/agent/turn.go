@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
@@ -67,17 +68,19 @@ type TurnInput struct {
 	Preset        []model.PresetEntry
 	Lore          []model.LoreEntry
 	Regex         []model.RegexScript
-	Branch        []model.Message
-	Memory        *model.MemoryVersion
-	Connection    *model.Connection
-	ParentMsgID   uint64
-	MaxSteps      int
-	ReviewEnabled bool
-	Macros        prompt.Macros
-	State         *WorkingState
-	StateView     string
-	Render        func(tpl string) (string, error)
-	OnCommitted   func(TurnCommit)
+	Branch           []model.Message // full branch from root to parent (used for history_* tools)
+	PromptBranch     []model.Message // raw window slice for ③ context; defaults to Branch when nil
+	Memory           *model.MemoryVersion
+	Connection       *model.Connection
+	ParentMsgID      uint64
+	MaxSteps         int
+	MaxContextTokens int
+	ReviewEnabled    bool
+	Macros           prompt.Macros
+	State            *WorkingState
+	StateView        string
+	Render           func(tpl string) (string, error)
+	OnCommitted      func(TurnCommit)
 }
 
 type stepSummary struct {
@@ -114,15 +117,27 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 
 	// Step 1: Keyword scan and synthetic step 0 pseudo-call placeholder for prompt.Build.
 	var retainedSteps []llm.ToolStep
-	buildBranch := slices.Clone(in.Branch)
+	rawWindow := in.Branch
+	if in.PromptBranch != nil {
+		rawWindow = in.PromptBranch
+	}
+	var kwPlaceholder *model.Message
 	if kwStep := ScanKeywordsWithRender(in.Branch, in.Lore, in.Render); kwStep != nil {
 		retainedSteps = append(retainedSteps, *kwStep)
 		kwJSON, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
-		buildBranch = append(buildBranch, model.Message{
+		kwPlaceholder = &model.Message{
 			Role:       "assistant",
 			Content:    "",
 			ToolEvents: model.LongText(kwJSON),
-		})
+		}
+	}
+
+	makeBuildBranch := func(win []model.Message) []model.Message {
+		out := slices.Clone(win)
+		if kwPlaceholder != nil {
+			out = append(out, *kwPlaceholder)
+		}
+		return out
 	}
 
 	stateView := in.StateView
@@ -136,7 +151,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Preset:    in.Preset,
 		Lore:      in.Lore,
 		Regex:     in.Regex,
-		Branch:    buildBranch,
+		Branch:    makeBuildBranch(rawWindow),
 		Memory:    in.Memory,
 		StateView: stateView,
 		Render:    in.Render,
@@ -144,6 +159,47 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
 		return
+	}
+
+	if in.MaxContextTokens > 0 {
+		fixedTokens := memory.EstimateTokens(built.Prefix) +
+			memory.EstimateTokens(memory.Format(in.Memory)) +
+			memory.EstimateTokens(built.Tail)
+		if fixedTokens+memory.EstimateMessagesTokens(rawWindow) > in.MaxContextTokens {
+			dropped := 0
+			trimmed := slices.Clone(rawWindow)
+			for fixedTokens+memory.EstimateMessagesTokens(trimmed) > in.MaxContextTokens {
+				next, ok := dropOldestTurn(trimmed)
+				if !ok {
+					break
+				}
+				trimmed = next
+				dropped++
+			}
+			if dropped > 0 {
+				log.Warn("raw window truncated due to max_context_tokens overflow",
+					"chat_id", in.Chat.ID,
+					"dropped_turns", dropped,
+					"max_context_tokens", in.MaxContextTokens,
+					"remaining_messages", len(trimmed),
+				)
+				built, err = buildFn(prompt.Input{
+					Character: in.Character,
+					Persona:   in.Persona,
+					Preset:    in.Preset,
+					Lore:      in.Lore,
+					Regex:     in.Regex,
+					Branch:    makeBuildBranch(trimmed),
+					Memory:    in.Memory,
+					StateView: stateView,
+					Render:    in.Render,
+				})
+				if err != nil {
+					emit(Event{Kind: "error", Err: fmt.Errorf("rebuild truncated prompt: %w", err)})
+					return
+				}
+			}
+		}
 	}
 
 	run := &model.AgentRun{
@@ -617,4 +673,21 @@ func shortError(err error, apiKey string) string {
 		msg = msg[:200]
 	}
 	return fmt.Sprintf("%T: %s", err, msg)
+}
+
+func dropOldestTurn(w []model.Message) ([]model.Message, bool) {
+	if len(w) <= 1 {
+		return w, false
+	}
+	if w[0].Role != "user" {
+		return w[1:], true
+	}
+	i := 1
+	for i < len(w)-1 && w[i].Role != "user" {
+		i++
+	}
+	if i == len(w)-1 && w[i].Role != "user" {
+		return w, false
+	}
+	return w[i:], true
 }

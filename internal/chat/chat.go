@@ -18,6 +18,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/jobs"
 	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
@@ -346,6 +347,11 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, instruction stri
 	if err != nil {
 		return nil, err
 	}
+	activeMem, err := s.loadActiveMemory(ctx, targetMsg.ID)
+	if err != nil {
+		return nil, err
+	}
+	rawWindow := memory.RawWindow(branch, activeMem)
 	var initData *state.OrderedValue
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
@@ -360,23 +366,25 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, instruction stri
 		defer mu.Unlock()
 		defer close(out)
 		agent.RunPolish(ctx, agent.PolishInput{
-			Store:       s.store,
-			Log:         s.log,
-			RunFn:       s.resolveRunFunc(),
-			BuildFn:     s.resolveBuildFunc(),
-			Chat:        turnCtx.chat,
-			Character:   turnCtx.char,
-			Persona:     turnCtx.persona,
-			Preset:      turnCtx.preset,
-			Lore:        turnCtx.lore,
-			Regex:       turnCtx.regexes,
-			Branch:      branch,
-			Connection:  turnCtx.conn,
-			TargetMsg:   targetMsg,
-			Instruction: instruction,
-			Macros:      turnCtx.macros,
-			StateView:   agent.FormatStatePrompt(ws),
-			Render:      renderFn,
+			Store:        s.store,
+			Log:          s.log,
+			RunFn:        s.resolveRunFunc(),
+			BuildFn:      s.resolveBuildFunc(),
+			Chat:         turnCtx.chat,
+			Character:    turnCtx.char,
+			Persona:      turnCtx.persona,
+			Preset:       turnCtx.preset,
+			Lore:         turnCtx.lore,
+			Regex:        turnCtx.regexes,
+			Branch:       branch,
+			PromptBranch: rawWindow,
+			Memory:       activeMem,
+			Connection:   turnCtx.conn,
+			TargetMsg:    targetMsg,
+			Instruction:  instruction,
+			Macros:       turnCtx.macros,
+			StateView:    agent.FormatStatePrompt(ws),
+			Render:       renderFn,
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
 		})
@@ -397,6 +405,7 @@ type turnContext struct {
 	bgConn           *model.Connection
 	macros           prompt.Macros
 	maxSteps         int
+	maxContextTokens int
 	reviewEnabled    bool
 	extractorEnabled bool
 	stateSchema      *state.Schema
@@ -474,6 +483,13 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		}
 	}
 
+	maxContextTokens := memory.DefaultMaxContextTokens
+	if mcStr, err := s.store.GetSetting(ctx, store.SettingMaxContextTokens); err == nil && mcStr != "" {
+		if v, convErr := strconv.Atoi(strings.TrimSpace(mcStr)); convErr == nil && v > 0 {
+			maxContextTokens = v
+		}
+	}
+
 	reviewEnabled := s.boolSetting(ctx, store.SettingReviewEnabled)
 	extractorEnabled := s.boolSetting(ctx, store.SettingStateExtractorEnabled)
 	bgConn := s.loadBackgroundConnection(ctx, conn)
@@ -497,6 +513,7 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		bgConn:           bgConn,
 		macros:           prompt.Macros{Char: char.Name, User: userName},
 		maxSteps:         maxSteps,
+		maxContextTokens: maxContextTokens,
 		reviewEnabled:    reviewEnabled,
 		extractorEnabled: extractorEnabled,
 		stateSchema:      stateSchema,
@@ -554,6 +571,12 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 		return nil, fmt.Errorf("load branch: %w", err)
 	}
 
+	activeMem, err := s.loadActiveMemory(ctx, parentMsgID)
+	if err != nil {
+		return nil, err
+	}
+	rawWindow := memory.RawWindow(branch, activeMem)
+
 	ws, err := s.loadWorkingState(ctx, tc.char.ID, tc.stateSchema, branch)
 	if err != nil {
 		return nil, err
@@ -574,49 +597,58 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 		defer mu.Unlock()
 		defer close(out)
 		agent.RunTurn(ctx, agent.TurnInput{
-			Store:         s.store,
-			Log:           s.log,
-			RunFn:         s.resolveRunFunc(),
-			BuildFn:       s.resolveBuildFunc(),
-			Chat:          tc.chat,
-			Character:     tc.char,
-			Persona:       tc.persona,
-			Preset:        tc.preset,
-			Lore:          tc.lore,
-			Regex:         tc.regexes,
-			Branch:        branch,
-			Connection:    tc.conn,
-			ParentMsgID:   parentMsgID,
-			MaxSteps:      tc.maxSteps,
-			ReviewEnabled: tc.reviewEnabled,
-			Macros:        tc.macros,
-			State:         ws,
-			StateView:     stateView,
-			Render:        renderFn,
+			Store:            s.store,
+			Log:              s.log,
+			RunFn:            s.resolveRunFunc(),
+			BuildFn:          s.resolveBuildFunc(),
+			Chat:             tc.chat,
+			Character:        tc.char,
+			Persona:          tc.persona,
+			Preset:           tc.preset,
+			Lore:             tc.lore,
+			Regex:            tc.regexes,
+			Branch:           branch,
+			PromptBranch:     rawWindow,
+			Memory:           activeMem,
+			Connection:       tc.conn,
+			ParentMsgID:      parentMsgID,
+			MaxSteps:         tc.maxSteps,
+			MaxContextTokens: tc.maxContextTokens,
+			ReviewEnabled:    tc.reviewEnabled,
+			Macros:           tc.macros,
+			State:            ws,
+			StateView:        stateView,
+			Render:           renderFn,
 			OnCommitted: func(c agent.TurnCommit) {
-				if !tc.extractorEnabled || tc.stateSchema == nil || s.jobs == nil {
-					return
-				}
-				bgConn := tc.bgConn
-				if bgConn == nil {
-					bgConn = tc.conn
-				}
 				runFn := s.resolveRunFunc()
-				s.jobs.Submit(tc.chat.ID, "state_extract", func(jobCtx context.Context) error {
-					return agent.RunStateExtract(jobCtx, agent.ExtractInput{
-						Store:            s.store,
-						Log:              s.log,
-						RunFn:            runFn,
-						ChatID:           tc.chat.ID,
-						AssistantMsgID:   c.AssistantMsg.ID,
-						ParentSnapshotID: c.BaseSnapshotID,
-						Connection:       bgConn,
-						InitialStateView: c.InitialStateView,
-						MainPatches:      c.MainPatches,
-						UserText:         c.UserText,
-						AssistantText:    string(c.AssistantMsg.Content),
+				if tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
+					bgConn := tc.bgConn
+					if bgConn == nil {
+						bgConn = tc.conn
+					}
+					s.jobs.Submit(tc.chat.ID, "state_extract", func(jobCtx context.Context) error {
+						return agent.RunStateExtract(jobCtx, agent.ExtractInput{
+							Store:            s.store,
+							Log:              s.log,
+							RunFn:            runFn,
+							ChatID:           tc.chat.ID,
+							AssistantMsgID:   c.AssistantMsg.ID,
+							ParentSnapshotID: c.BaseSnapshotID,
+							Connection:       bgConn,
+							InitialStateView: c.InitialStateView,
+							MainPatches:      c.MainPatches,
+							UserText:         c.UserText,
+							AssistantText:    string(c.AssistantMsg.Content),
+						})
 					})
-				})
+				}
+				if s.jobs != nil && c.AssistantMsg != nil {
+					msgID := c.AssistantMsg.ID
+					s.jobs.Submit(tc.chat.ID, "memory", func(jobCtx context.Context) error {
+						compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
+						return compactor.ProcessAfterTurn(jobCtx, tc.chat.ID, msgID)
+					})
+				}
 			},
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
@@ -677,6 +709,17 @@ func (s *Service) buildRenderer(ctx context.Context, chatID uint64, stateData *s
 		return nil, fmt.Errorf("init ejs renderer: %w", err)
 	}
 	return renderer.Render, nil
+}
+
+func (s *Service) loadActiveMemory(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {
+	mv, err := s.store.LatestMemoryOnBranch(ctx, leafID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load active memory: %w", err)
+	}
+	return mv, nil
 }
 
 func latestSnapshotID(branch []model.Message) *uint64 {

@@ -33,8 +33,9 @@ type PolishInput struct {
 	Preset      []model.PresetEntry
 	Lore        []model.LoreEntry
 	Regex       []model.RegexScript
-	Branch      []model.Message // root -> target assistant message (inclusive)
-	Memory      *model.MemoryVersion
+	Branch       []model.Message // root -> target assistant message (inclusive)
+	PromptBranch []model.Message // raw window slice for ③ context; defaults to Branch when nil
+	Memory       *model.MemoryVersion
 	Connection  *model.Connection
 	TargetMsg   *model.Message
 	Instruction string // empty => /polish; non-empty => /fix
@@ -81,7 +82,11 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	draft := original
 
 	userPrompt := fmt.Sprintf("%s\n\n当前正文：\n%s", inst, original)
-	buildBranch := append(slices.Clone(in.Branch), model.Message{
+	promptBase := in.Branch
+	if in.PromptBranch != nil {
+		promptBase = in.PromptBranch
+	}
+	buildBranch := append(slices.Clone(promptBase), model.Message{
 		Role:    "user",
 		Content: model.LongText(userPrompt),
 	})
