@@ -1,0 +1,319 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ailelix/AgenTavern/internal/model"
+)
+
+func collectEvents(t *testing.T, ch <-chan Event) (text string, reasoning string, done *Event) {
+	t.Helper()
+	var tb, rb strings.Builder
+	for ev := range ch {
+		switch ev.Kind {
+		case EventText:
+			tb.WriteString(ev.Text)
+		case EventReasoning:
+			rb.WriteString(ev.Text)
+		case EventDone:
+			copyEv := ev
+			done = &copyEv
+		case EventError:
+			t.Fatalf("unexpected EventError: %v", ev.Err)
+		}
+	}
+	if done == nil {
+		t.Fatal("stream closed without EventDone")
+	}
+	return tb.String(), rb.String(), done
+}
+
+func sampleLayeredRequest() Request {
+	return Request{
+		Messages: []Message{
+			{
+				Role: "system",
+				Parts: []Part{
+					{Text: "Layer 1 stable prefix.", CacheBreak: true},
+				},
+			},
+			{
+				Role: "user",
+				Parts: []Part{
+					{Text: "Hello"},
+				},
+			},
+			{
+				Role: "assistant",
+				Parts: []Part{
+					{Text: "Hi there"},
+				},
+			},
+			{
+				Role: "user",
+				Parts: []Part{
+					{Text: "What next?", CacheBreak: true},
+					{Text: "Layer 4 volatile tail.", CacheBreak: false},
+				},
+			},
+		},
+	}
+}
+
+func flushWrite(w http.ResponseWriter, chunk string) {
+	_, _ = fmt.Fprint(w, chunk)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func TestReplayAnthropic(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flushWrite(w, `data: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4","usage":{"input_tokens":120,"cache_read_input_tokens":80,"cache_creation_input_tokens":20}}}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan."}}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_stop","index":0}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"First "}}`+"\n\n")
+		time.Sleep(50 * time.Millisecond)
+		flushWrite(w, `data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"part."}}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_stop","index":1}`+"\n\n")
+		flushWrite(w, `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}`+"\n\n")
+		flushWrite(w, `data: {"type":"message_stop"}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	conn := &model.Connection{
+		Provider: "anthropic",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-ant-secret",
+		Model:    "claude-sonnet-4",
+		Params:   map[string]any{"temperature": 0.7, "max_output_tokens": 512, "ignored_key": "x"},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Stream(ctx, conn, sampleLayeredRequest())
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	text, reasoning, done := collectEvents(t, ch)
+
+	if text != "First part." {
+		t.Fatalf("text = %q, want %q", text, "First part.")
+	}
+	if reasoning != "Plan." {
+		t.Fatalf("reasoning = %q, want %q", reasoning, "Plan.")
+	}
+	if done.Usage.Input != 120 || done.Usage.Output != 15 || done.Usage.CacheRead != 80 || done.Usage.CacheWrite != 20 {
+		t.Fatalf("unexpected usage: %+v", done.Usage)
+	}
+	if gotPath != "/v1/messages" {
+		t.Fatalf("path = %q, want /v1/messages", gotPath)
+	}
+
+	// Verify Anthropic system block cache_control and last-user breakpoint vs tail.
+	sysBlocks, _ := gotBody["system"].([]any)
+	if len(sysBlocks) == 0 {
+		t.Fatalf("missing system blocks in body: %+v", gotBody)
+	}
+	lastSys, _ := sysBlocks[len(sysBlocks)-1].(map[string]any)
+	if lastSys["cache_control"] == nil {
+		t.Fatalf("expected cache_control on last system block, got %+v", lastSys)
+	}
+
+	msgs, _ := gotBody["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(msgs))
+	}
+	lastMsg, _ := msgs[2].(map[string]any)
+	parts, _ := lastMsg["content"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 parts in final user message, got %d", len(parts))
+	}
+	p0, _ := parts[0].(map[string]any)
+	p1, _ := parts[1].(map[string]any)
+	if p0["cache_control"] == nil {
+		t.Fatalf("expected cache_control on history part (CacheBreak=true), got %+v", p0)
+	}
+	if p1["cache_control"] != nil {
+		t.Fatalf("expected NO cache_control on tail part (CacheBreak=false), got %+v", p1)
+	}
+}
+
+func TestReplayOpenAIChat(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{"reasoning_content":"Think "}}]}`+"\n\n")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{"content":"Hello "}}]}`+"\n\n")
+		time.Sleep(50 * time.Millisecond)
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{"content":"world"}}]}`+"\n\n")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":30}}}`+"\n\n")
+		flushWrite(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	conn := &model.Connection{
+		Provider: "openai_chat",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-openai-secret",
+		Model:    "gpt-4o",
+		Params:   map[string]any{"top_p": 0.9},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Stream(ctx, conn, sampleLayeredRequest())
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	text, reasoning, done := collectEvents(t, ch)
+
+	if text != "Hello world" {
+		t.Fatalf("text = %q, want %q", text, "Hello world")
+	}
+	if reasoning != "Think " {
+		t.Fatalf("reasoning = %q, want %q", reasoning, "Think ")
+	}
+	if done.Usage.Output != 10 || done.Usage.CacheRead != 30 {
+		t.Fatalf("unexpected usage: %+v", done.Usage)
+	}
+	if gotPath != "/chat/completions" {
+		t.Fatalf("path = %q, want /chat/completions", gotPath)
+	}
+	msgs, _ := gotBody["messages"].([]any)
+	if len(msgs) == 0 {
+		t.Fatalf("missing messages in body")
+	}
+	first, _ := msgs[0].(map[string]any)
+	if first["role"] != "system" {
+		t.Fatalf("first message role = %v, want system", first["role"])
+	}
+}
+
+func TestReplayOpenAIResponses(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flushWrite(w, "event: response.output_text.delta\n")
+		flushWrite(w, `data: {"delta":"Resp "}`+"\n\n")
+		time.Sleep(50 * time.Millisecond)
+		flushWrite(w, "event: response.output_text.delta\n")
+		flushWrite(w, `data: {"delta":"OK"}`+"\n\n")
+		flushWrite(w, "event: response.completed\n")
+		flushWrite(w, `data: {"response":{"usage":{"input_tokens":40,"output_tokens":7,"input_tokens_details":{"cached_tokens":20}}}}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	conn := &model.Connection{
+		Provider: "openai_responses",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-resp-secret",
+		Model:    "o3",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Stream(ctx, conn, sampleLayeredRequest())
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	text, _, done := collectEvents(t, ch)
+
+	if text != "Resp OK" {
+		t.Fatalf("text = %q, want %q", text, "Resp OK")
+	}
+	if done.Usage.Output != 7 || done.Usage.CacheRead != 20 {
+		t.Fatalf("unexpected usage: %+v", done.Usage)
+	}
+	if gotPath != "/responses" {
+		t.Fatalf("path = %q, want /responses", gotPath)
+	}
+	if _, ok := gotBody["instructions"]; !ok {
+		t.Fatalf("expected instructions in responses request body: %+v", gotBody)
+	}
+}
+
+func TestReplayGemini(t *testing.T) {
+	var gotBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flushWrite(w, `data: {"candidates":[{"content":{"parts":[{"text":"Gem "}]}}]}`+"\n\n")
+		time.Sleep(50 * time.Millisecond)
+		flushWrite(w, `data: {"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":9,"thoughtsTokenCount":4,"cachedContentTokenCount":60}}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	conn := &model.Connection{
+		Provider: "gemini",
+		BaseURL:  srv.URL,
+		APIKey:   "gem-secret",
+		Model:    "gemini-2.5-flash",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Stream(ctx, conn, sampleLayeredRequest())
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	text, _, done := collectEvents(t, ch)
+
+	if text != "Gem done" {
+		t.Fatalf("text = %q, want %q", text, "Gem done")
+	}
+	if done.Usage.Input != 40 || done.Usage.Output != 9 || done.Usage.Reasoning != 4 || done.Usage.CacheRead != 60 {
+		t.Fatalf("unexpected usage: %+v", done.Usage)
+	}
+	if gotBody["systemInstruction"] == nil {
+		t.Fatalf("expected systemInstruction in Gemini request body: %+v", gotBody)
+	}
+	contents, _ := gotBody["contents"].([]any)
+	if len(contents) != 3 {
+		t.Fatalf("expected 3 contents entries, got %d", len(contents))
+	}
+	wantRoles := []string{"user", "model", "user"}
+	for i, c := range contents {
+		m, _ := c.(map[string]any)
+		if m["role"] != wantRoles[i] {
+			t.Fatalf("contents[%d].role = %v, want %q", i, m["role"], wantRoles[i])
+		}
+	}
+}
