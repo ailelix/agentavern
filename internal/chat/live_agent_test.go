@@ -73,10 +73,13 @@ func TestLiveAgentToolThenProse(t *testing.T) {
 			LorebookID: *ch.LorebookID,
 			Title:      "星辉钟楼",
 			Content:    "星辉钟楼位于学院北翼顶端，每逢子夜会敲响十三声银铃，钟室内存放着历代星象仪。",
-			Keys:       []string{"星辉钟楼"},
-			Enabled:    true,
-			Zone:       "search",
-			Order:      99,
+			// No keywords: the user message names this place, so a keyword would
+			// make the keyword scan pre-load it and the model would never need
+			// to call lore_search itself — which is what this test verifies.
+			Keys:    nil,
+			Enabled: true,
+			Zone:    "search",
+			Order:   99,
 		}).Error; err != nil {
 			t.Fatalf("insert searchable lore entry: %v", err)
 		}
