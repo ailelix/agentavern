@@ -11,6 +11,8 @@ import (
 const (
 	SettingMainConnection = "main_connection_id"
 	SettingActivePreset   = "active_preset_id"
+	SettingAgentMaxSteps  = "agent_max_steps"
+	SettingReviewEnabled  = "review_enabled"
 )
 
 // CreateAgentRun creates a new AgentRun record.

@@ -1,0 +1,539 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+const (
+	defaultMaxSteps = 6
+	reviewMaxSteps  = 6
+	streamTimeout   = 10 * time.Minute
+)
+
+const reviewInstruction = "请审稿并核对上一轮生成的草稿：核对角色设定、过往历史（必要时使用 history_search / history_read / lore_search / lore_read），如发现设定冲突、剧情前后矛盾或文笔问题请用 edit_draft 修改；确认无误后调用 commit_draft 提交。"
+
+// RunFunc matches llm.Run for dependency injection in tests.
+type RunFunc func(ctx context.Context, conn *model.Connection, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
+
+// BuildFunc matches prompt.Build for dependency injection in tests.
+type BuildFunc func(in prompt.Input) (prompt.Built, error)
+
+// Event represents a streaming update emitted by RunTurn and RunPolish.
+type Event struct {
+	Kind    string // "delta" | "reasoning" | "scratch" | "tool_call" | "tool_result" | "draft_edit" | "done" | "error"
+	Step    int
+	Text    string
+	Name    string
+	Summary string
+	Old     string
+	New     string
+	Message *model.Message
+	Usage   model.TokenUsage
+	Err     error
+}
+
+// TurnInput supplies all context required to execute one Agent narrative turn.
+type TurnInput struct {
+	Store         *store.Store
+	Log           *slog.Logger
+	RunFn         RunFunc
+	BuildFn       BuildFunc
+	Chat          *model.Chat
+	Character     *model.Character
+	Persona       *model.Persona
+	Preset        []model.PresetEntry
+	Lore          []model.LoreEntry
+	Regex         []model.RegexScript
+	Branch        []model.Message
+	Memory        *model.MemoryVersion
+	Connection    *model.Connection
+	ParentMsgID   uint64
+	MaxSteps      int
+	ReviewEnabled bool
+	Macros        prompt.Macros
+}
+
+type stepSummary struct {
+	Step         int      `json:"step"`
+	HadToolCalls bool     `json:"had_tool_calls"`
+	Tools        []string `json:"tools,omitempty"`
+	TextLen      int      `json:"text_len"`
+}
+
+type turnRunSteps struct {
+	Steps     []stepSummary `json:"steps"`
+	Reasoning string        `json:"reasoning,omitempty"`
+}
+
+// RunTurn executes keyword pseudo-calls, the main tool loop, optional fallback draft generation,
+// optional review, storage-side regexes, and persists the resulting assistant message and AgentRun.
+func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
+	log := in.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	runFn := in.RunFn
+	if runFn == nil {
+		runFn = llm.Run
+	}
+	buildFn := in.BuildFn
+	if buildFn == nil {
+		buildFn = prompt.Build
+	}
+	maxSteps := in.MaxSteps
+	if maxSteps < 1 {
+		maxSteps = defaultMaxSteps
+	}
+
+	// Step 1: Keyword scan and synthetic step 0 pseudo-call placeholder for prompt.Build.
+	var retainedSteps []llm.ToolStep
+	buildBranch := slices.Clone(in.Branch)
+	if kwStep := ScanKeywords(in.Branch, in.Lore); kwStep != nil {
+		retainedSteps = append(retainedSteps, *kwStep)
+		kwJSON, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
+		buildBranch = append(buildBranch, model.Message{
+			Role:       "assistant",
+			Content:    "",
+			ToolEvents: model.LongText(kwJSON),
+		})
+	}
+
+	built, err := buildFn(prompt.Input{
+		Character: in.Character,
+		Persona:   in.Persona,
+		Preset:    in.Preset,
+		Lore:      in.Lore,
+		Regex:     in.Regex,
+		Branch:    buildBranch,
+		Memory:    in.Memory,
+	})
+	if err != nil {
+		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
+		return
+	}
+
+	run := &model.AgentRun{
+		ChatID:    in.Chat.ID,
+		MessageID: &in.ParentMsgID,
+		Kind:      "turn",
+		Status:    "running",
+	}
+	if err := in.Store.CreateAgentRun(ctx, run); err != nil {
+		emit(Event{Kind: "error", Err: fmt.Errorf("create agent run: %w", err)})
+		return
+	}
+
+	streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
+	defer cancel()
+
+	tb := &Toolbox{
+		Character: in.Character,
+		Lore:      in.Lore,
+		Branch:    in.Branch,
+	}
+	mainTools := tb.MainTurnTools()
+
+	// Step 2: Main Agent loop.
+	evCh, err := runFn(streamCtx, in.Connection, built.Request, mainTools, maxSteps, "auto")
+	if err != nil {
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, nil, "", err, emit)
+		return
+	}
+
+	var (
+		totalUsage       model.TokenUsage
+		reasoningBuf     strings.Builder
+		stepSummaries    []stepSummary
+		scratchParts     []string
+		loopTranscript   []llm.Message
+		draft            string
+		lastStepHadTools bool
+	)
+
+	res, err := consumeLoopEvents(evCh, emit, consumeOpts{
+		forwardText: true,
+		forwardTool: true,
+	})
+	if err != nil {
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, res.summaries, res.reasoning, err, emit)
+		return
+	}
+	totalUsage = addUsage(totalUsage, res.usage)
+	reasoningBuf.WriteString(res.reasoning)
+	stepSummaries = append(stepSummaries, res.summaries...)
+	scratchParts = append(scratchParts, res.scratches...)
+	loopTranscript = append(loopTranscript, res.transcript...)
+	for _, stp := range res.toolSteps {
+		if filtered := filterRetainedToolStep(stp); filtered != nil {
+			retainedSteps = append(retainedSteps, *filtered)
+		}
+	}
+	draft = res.finalDraft
+	lastStepHadTools = res.lastHadTools
+
+	// Step 3: If loop stopped on a tool call step (hit maxSteps), force a no-tool draft step.
+	if lastStepHadTools {
+		draftMsgs := make([]llm.Message, 0, len(built.Request.Messages)+len(loopTranscript))
+		draftMsgs = append(draftMsgs, built.Request.Messages...)
+		draftMsgs = append(draftMsgs, loopTranscript...)
+
+		fallbackCh, err := runFn(streamCtx, in.Connection, llm.Request{Messages: draftMsgs}, mainTools, 1, "none")
+		if err != nil {
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			return
+		}
+		fbRes, err := consumeLoopEvents(fallbackCh, emit, consumeOpts{
+			forwardText: true,
+			stepOffset:  len(stepSummaries),
+		})
+		if err != nil {
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String()+fbRes.reasoning, err, emit)
+			return
+		}
+		totalUsage = addUsage(totalUsage, fbRes.usage)
+		reasoningBuf.WriteString(fbRes.reasoning)
+		stepSummaries = append(stepSummaries, fbRes.summaries...)
+		draft = fbRes.finalDraft
+	}
+
+	// Step 4: Optional review loop (tool calls here are NOT written to ToolEvents).
+	if in.ReviewEnabled {
+		tb.Draft = &draft
+		tb.OnEdit = func(oldText, newText string) {
+			emit(Event{Kind: "draft_edit", Old: oldText, New: newText})
+		}
+
+		reviewMsgs := make([]llm.Message, 0, len(built.Request.Messages)+len(loopTranscript)+2)
+		reviewMsgs = append(reviewMsgs, built.Request.Messages...)
+		reviewMsgs = append(reviewMsgs, loopTranscript...)
+		if draft != "" {
+			reviewMsgs = append(reviewMsgs, llm.Message{
+				Role:  "assistant",
+				Parts: []llm.Part{{Text: draft}},
+			})
+		}
+		reviewMsgs = append(reviewMsgs, llm.Message{
+			Role:  "user",
+			Parts: []llm.Part{{Text: reviewInstruction}},
+		})
+
+		revCh, err := runFn(streamCtx, in.Connection, llm.Request{Messages: reviewMsgs}, tb.ReviewTools(), reviewMaxSteps, "auto")
+		if err != nil {
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			return
+		}
+		revRes, err := consumeLoopEvents(revCh, emit, consumeOpts{
+			forwardText: false,
+			forwardTool: true,
+			stepOffset:  len(stepSummaries),
+		})
+		if err != nil {
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String()+revRes.reasoning, err, emit)
+			return
+		}
+		totalUsage = addUsage(totalUsage, revRes.usage)
+		reasoningBuf.WriteString(revRes.reasoning)
+		stepSummaries = append(stepSummaries, revRes.summaries...)
+	}
+
+	if ctx.Err() != nil {
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), ctx.Err(), emit)
+		return
+	}
+
+	// Step 5: Apply storage-side AI regex (placement 2, promptSide=false) and persist assistant message.
+	aiRules := prompt.Select(in.Regex, 2, false)
+	storedContent := prompt.ApplyScripts(aiRules, draft, 0, in.Macros)
+
+	var toolEventsJSON string
+	if len(retainedSteps) > 0 {
+		b, _ := json.Marshal(llm.ToolEvents{Steps: retainedSteps})
+		toolEventsJSON = string(b)
+	}
+
+	assistantMsg := &model.Message{
+		ChatID:     in.Chat.ID,
+		ParentID:   &in.ParentMsgID,
+		Role:       "assistant",
+		Content:    model.LongText(storedContent),
+		Scratch:    model.LongText(strings.Join(scratchParts, "\n\n")),
+		ToolEvents: model.LongText(toolEventsJSON),
+		Status:     "committed",
+	}
+	if err := in.Store.AppendMessage(ctx, assistantMsg); err != nil {
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Connection.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+		return
+	}
+
+	stepsBytes, _ := json.Marshal(turnRunSteps{
+		Steps:     stepSummaries,
+		Reasoning: reasoningBuf.String(),
+	})
+	if err := in.Store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsBytes), totalUsage); err != nil {
+		log.Warn("finish agent run failed", "run_id", run.ID, "err", err)
+	}
+
+	emit(Event{
+		Kind:    "done",
+		Message: assistantMsg,
+		Usage:   totalUsage,
+	})
+}
+
+type consumeOpts struct {
+	forwardText bool
+	forwardTool bool
+	stepOffset  int
+}
+
+type consumeResult struct {
+	finalDraft   string
+	lastHadTools bool
+	scratches    []string
+	summaries    []stepSummary
+	toolSteps    []llm.ToolStep
+	transcript   []llm.Message
+	reasoning    string
+	usage        model.TokenUsage
+}
+
+func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) (consumeResult, error) {
+	var out consumeResult
+	var reasoningBuf strings.Builder
+
+	type stepAcc struct {
+		text    strings.Builder
+		calls   []llm.ToolCall
+		results []llm.ToolResult
+		ended   bool
+	}
+	cur := &stepAcc{}
+	curStepNum := 1
+	var gotDone bool
+
+	finalizeStep := func(step int, hadTools bool, fullText string) {
+		if cur.ended {
+			return
+		}
+		cur.ended = true
+		text := fullText
+		if text == "" {
+			text = cur.text.String()
+		}
+		var toolNames []string
+		for _, c := range cur.calls {
+			toolNames = append(toolNames, c.Name)
+		}
+		out.summaries = append(out.summaries, stepSummary{
+			Step:         opts.stepOffset + step,
+			HadToolCalls: hadTools,
+			Tools:        toolNames,
+			TextLen:      utf8.RuneCountInString(text),
+		})
+
+		if hadTools {
+			out.lastHadTools = true
+			if strings.TrimSpace(text) != "" {
+				out.scratches = append(out.scratches, text)
+				if opts.forwardText {
+					emit(Event{Kind: "scratch", Step: opts.stepOffset + step, Text: text})
+				}
+			}
+			if len(cur.calls) > 0 || len(cur.results) > 0 {
+				out.toolSteps = append(out.toolSteps, llm.ToolStep{
+					Calls:   cur.calls,
+					Results: cur.results,
+				})
+				var aParts []llm.Part
+				if text != "" {
+					aParts = append(aParts, llm.Part{Text: text})
+				}
+				for i := range cur.calls {
+					c := cur.calls[i]
+					aParts = append(aParts, llm.Part{ToolCall: &c})
+				}
+				out.transcript = append(out.transcript, llm.Message{Role: "assistant", Parts: aParts})
+				if len(cur.results) > 0 {
+					rParts := make([]llm.Part, len(cur.results))
+					for i := range cur.results {
+						r := cur.results[i]
+						rParts[i] = llm.Part{ToolResult: &r}
+					}
+					out.transcript = append(out.transcript, llm.Message{Role: "tool", Parts: rParts})
+				}
+			}
+		} else {
+			out.lastHadTools = false
+			out.finalDraft = text
+		}
+
+		cur = &stepAcc{}
+		curStepNum++
+	}
+
+	for ev := range ch {
+		step := ev.Step
+		if step <= 0 {
+			step = curStepNum
+		}
+		switch ev.Kind {
+		case llm.EventText:
+			cur.text.WriteString(ev.Text)
+			if opts.forwardText {
+				emit(Event{Kind: "delta", Step: opts.stepOffset + step, Text: ev.Text})
+			}
+		case llm.EventReasoning:
+			reasoningBuf.WriteString(ev.Text)
+			emit(Event{Kind: "reasoning", Step: opts.stepOffset + step, Text: ev.Text})
+		case llm.EventToolCall:
+			if ev.ToolCall != nil {
+				cur.calls = append(cur.calls, *ev.ToolCall)
+				if opts.forwardTool {
+					emit(Event{
+						Kind:    "tool_call",
+						Step:    opts.stepOffset + step,
+						Name:    ev.ToolCall.Name,
+						Summary: summarizeToolCall(*ev.ToolCall),
+					})
+				}
+			}
+		case llm.EventToolResult:
+			if ev.ToolResult != nil {
+				cur.results = append(cur.results, *ev.ToolResult)
+				if opts.forwardTool {
+					emit(Event{
+						Kind:    "tool_result",
+						Step:    opts.stepOffset + step,
+						Name:    ev.ToolResult.Name,
+						Summary: summarizeToolResult(*ev.ToolResult),
+					})
+				}
+			}
+		case llm.EventStepEnd:
+			finalizeStep(step, ev.HadToolCalls, ev.Text)
+		case llm.EventDone:
+			gotDone = true
+			out.usage = ev.Usage
+			if !cur.ended && (cur.text.Len() > 0 || len(cur.calls) > 0) {
+				finalizeStep(curStepNum, len(cur.calls) > 0, cur.text.String())
+			}
+		case llm.EventError:
+			out.reasoning = reasoningBuf.String()
+			return out, ev.Err
+		}
+	}
+
+	out.reasoning = reasoningBuf.String()
+	if !gotDone {
+		return out, errors.New("stream closed without done event")
+	}
+	return out, nil
+}
+
+func filterRetainedToolStep(step llm.ToolStep) *llm.ToolStep {
+	keepCall := make(map[string]bool)
+	var calls []llm.ToolCall
+	for _, c := range step.Calls {
+		if isRetainedToolName(c.Name) {
+			keepCall[c.ID] = true
+			calls = append(calls, c)
+		}
+	}
+	var results []llm.ToolResult
+	for _, r := range step.Results {
+		if keepCall[r.CallID] || isRetainedToolName(r.Name) {
+			results = append(results, r)
+		}
+	}
+	if len(calls) == 0 && len(results) == 0 {
+		return nil
+	}
+	return &llm.ToolStep{Calls: calls, Results: results}
+}
+
+func isRetainedToolName(name string) bool {
+	return strings.HasPrefix(name, "lore_") ||
+		strings.HasPrefix(name, "history_") ||
+		strings.HasPrefix(name, "state_") ||
+		name == "dice_roll"
+}
+
+func summarizeToolCall(tc llm.ToolCall) string {
+	s := strings.TrimSpace(string(tc.Input))
+	if s == "" || s == "{}" {
+		return tc.Name
+	}
+	return tc.Name + " " + truncateRunes(s, 80)
+}
+
+func summarizeToolResult(tr llm.ToolResult) string {
+	if tr.IsError {
+		return "error: " + truncateRunes(tr.Output, 80)
+	}
+	return truncateRunes(strings.ReplaceAll(tr.Output, "\n", " "), 80)
+}
+
+func finishFailedRun(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, apiKey string, summaries []stepSummary, reasoning string, err error, emit func(Event)) {
+	status := "error"
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		status = "cancelled"
+	}
+	stepsBytes, _ := json.Marshal(turnRunSteps{
+		Steps:     summaries,
+		Reasoning: reasoning,
+	})
+	errMsg := shortError(err, apiKey)
+
+	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if dbErr := st.FinishAgentRun(dbCtx, runID, status, errMsg, model.LongText(stepsBytes), model.TokenUsage{}); dbErr != nil {
+		log.Warn("finish failed agent run error", "run_id", runID, "err", dbErr)
+	}
+
+	emit(Event{Kind: "error", Err: sanitizeError(err, apiKey)})
+}
+
+func addUsage(a, b model.TokenUsage) model.TokenUsage {
+	return model.TokenUsage{
+		Input:      a.Input + b.Input,
+		Output:     a.Output + b.Output,
+		CacheRead:  a.CacheRead + b.CacheRead,
+		CacheWrite: a.CacheWrite + b.CacheWrite,
+		Reasoning:  a.Reasoning + b.Reasoning,
+	}
+}
+
+func sanitizeError(err error, apiKey string) error {
+	if err == nil || apiKey == "" {
+		return err
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, apiKey) {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
+}
+
+func shortError(err error, apiKey string) string {
+	if err == nil {
+		return ""
+	}
+	msg := sanitizeError(err, apiKey).Error()
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	return fmt.Sprintf("%T: %s", err, msg)
+}
