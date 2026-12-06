@@ -21,6 +21,8 @@ type Server struct {
 	Port int    `toml:"port"`
 	// Public base URL, used when generating absolute links. Optional.
 	URL string `toml:"url"`
+	// Optional single-user access password. Empty disables authentication.
+	Password string `toml:"password"`
 }
 
 func (s Server) Addr() string { return fmt.Sprintf("%s:%d", s.Host, s.Port) }

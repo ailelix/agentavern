@@ -1,0 +1,60 @@
+package server
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/chat"
+	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+const (
+	CodeNotFound     = "not_found"
+	CodeBadRequest   = "bad_request"
+	CodeBusy         = "busy"
+	CodeNoConnection = "no_connection"
+	CodeUnauthorized = "unauthorized"
+	CodeInternal     = "internal"
+)
+
+// ErrorResponse is the unified JSON error envelope returned by all API endpoints.
+type ErrorResponse struct {
+	Error string `json:"error"`
+	Code  string `json:"code"`
+}
+
+func writeErr(c *gin.Context, status int, code, msg string) {
+	c.AbortWithStatusJSON(status, ErrorResponse{
+		Error: msg,
+		Code:  code,
+	})
+}
+
+func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		writeErr(c, http.StatusNotFound, CodeNotFound, "请求的资源不存在")
+	case errors.Is(err, chat.ErrBusy):
+		writeErr(c, http.StatusConflict, CodeBusy, "当前聊天正在生成回复，请稍候")
+	case errors.Is(err, chat.ErrNoConnection):
+		writeErr(c, http.StatusBadRequest, CodeNoConnection, "尚未配置主连接，请先在设置中添加并设为主连接")
+	case errors.Is(err, store.ErrKeyRequiredForURLChange):
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "修改 Base URL 时必须重新填写 API Key")
+	case errors.Is(err, chat.ErrCannotRegenerate):
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "当前消息无法重新生成")
+	case errors.Is(err, chat.ErrCannotPolish):
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "只能润色或修改 AI 回复消息")
+	case errors.Is(err, importer.ErrUnknownFormat):
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "无法识别导入文件的格式")
+	case errors.Is(err, assets.ErrInvalidPath):
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "非法的资源路径")
+	default:
+		s.log.Error("api error", "method", c.Request.Method, "path", c.Request.URL.Path, "err", err)
+		writeErr(c, http.StatusInternalServerError, CodeInternal, "服务器内部错误")
+	}
+}

@@ -8,24 +8,69 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/chat"
+	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/jobs"
+	"github.com/ailelix/AgenTavern/internal/store"
 	"github.com/ailelix/AgenTavern/internal/version"
 )
 
+// Deps supplies all dependencies required by the HTTP server.
+type Deps struct {
+	DB       *gorm.DB
+	Store    *store.Store
+	Importer *importer.Importer
+	Chat     *chat.Service
+	Jobs     *jobs.Queue
+	Assets   *assets.Store
+	Log      *slog.Logger
+	Password string
+	SPA      fs.FS
+}
+
+// Server serves the REST/SSE API and embedded Svelte SPA.
 type Server struct {
-	db  *gorm.DB
-	log *slog.Logger
-	spa fs.FS
+	db       *gorm.DB
+	store    *store.Store
+	importer *importer.Importer
+	chat     *chat.Service
+	jobs     *jobs.Queue
+	assets   *assets.Store
+	log      *slog.Logger
+	password string
+	spa      fs.FS
+
+	secretMu sync.Mutex
+	secret   []byte
 }
 
-func New(db *gorm.DB, log *slog.Logger, spa fs.FS) *Server {
-	return &Server{db: db, log: log, spa: spa}
+// New constructs a Server from deps.
+func New(deps Deps) *Server {
+	log := deps.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Server{
+		db:       deps.DB,
+		store:    deps.Store,
+		importer: deps.Importer,
+		chat:     deps.Chat,
+		jobs:     deps.Jobs,
+		assets:   deps.Assets,
+		log:      log,
+		password: deps.Password,
+		spa:      deps.SPA,
+	}
 }
 
+// Handler builds the gin router with middleware, API routes, and SPA fallback.
 func (s *Server) Handler(debug bool) http.Handler {
 	if !debug {
 		gin.SetMode(gin.ReleaseMode)
@@ -36,25 +81,51 @@ func (s *Server) Handler(debug bool) http.Handler {
 	api := r.Group("/api")
 	api.GET("/health", s.health)
 
+	auth := api.Group("/auth")
+	auth.GET("/status", s.authStatus)
+	auth.POST("/login", s.authLogin)
+	auth.POST("/logout", s.authLogout)
+
+	authed := api.Group("")
+	authed.Use(s.authMiddleware())
+	s.registerRoutes(authed)
+
 	r.NoRoute(s.spaHandler())
 	return r
 }
 
+func (s *Server) registerRoutes(api *gin.RouterGroup) {
+	// Populated in T3 and T4.
+}
+
 func (s *Server) health(c *gin.Context) {
 	status := "ok"
-	if sqlDB, err := s.db.DB(); err != nil || sqlDB.PingContext(c.Request.Context()) != nil {
-		status = "degraded"
+	if s.db != nil {
+		if sqlDB, err := s.db.DB(); err != nil || sqlDB.PingContext(c.Request.Context()) != nil {
+			status = "degraded"
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"status": status, "version": version.Version})
 }
 
 // spaHandler serves built assets and falls back to 200.html so client-side
-// routes survive a page reload. Unknown /api/* paths stay 404.
+// routes survive a page reload. Unknown /api/* paths stay 404 (or 401 when auth is enabled).
 func (s *Server) spaHandler() gin.HandlerFunc {
-	files := http.FileServerFS(s.spa)
+	var files http.Handler
+	if s.spa != nil {
+		files = http.FileServerFS(s.spa)
+	}
 	return func(c *gin.Context) {
 		if strings.HasPrefix(c.Request.URL.Path, "/api/") {
-			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+			if s.password != "" && !s.isAuthenticated(c) {
+				writeErr(c, http.StatusUnauthorized, CodeUnauthorized, "请先输入访问密码登录")
+				return
+			}
+			writeErr(c, http.StatusNotFound, CodeNotFound, "接口不存在")
+			return
+		}
+		if s.spa == nil {
+			c.String(http.StatusNotFound, "frontend not configured")
 			return
 		}
 		name := strings.TrimPrefix(path.Clean(c.Request.URL.Path), "/")

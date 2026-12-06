@@ -41,12 +41,25 @@ func Run(ctx context.Context, cfg conf.Config) error {
 		return fmt.Errorf("init asset store: %w", err)
 	}
 	stStore := store.New(gdb)
-	_ = importer.New(stStore, assetStore, log)
-	_ = chat.New(stStore, log)
+	imp := importer.New(stStore, assetStore, log)
+	chatSvc := chat.New(stStore, log)
+	jobsQueue := chatSvc.Jobs()
+
+	srvHandler := server.New(server.Deps{
+		DB:       gdb,
+		Store:    stStore,
+		Importer: imp,
+		Chat:     chatSvc,
+		Jobs:     jobsQueue,
+		Assets:   assetStore,
+		Log:      log,
+		Password: cfg.Server.Password,
+		SPA:      web.FS(),
+	}).Handler(cfg.Log.Level == "debug")
 
 	srv := &http.Server{
 		Addr:              cfg.Server.Addr(),
-		Handler:           server.New(gdb, log, web.FS()).Handler(cfg.Log.Level == "debug"),
+		Handler:           srvHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		// No WriteTimeout: generation responses are long-lived SSE streams.
 	}
@@ -66,7 +79,16 @@ func Run(ctx context.Context, cfg conf.Config) error {
 	case <-ctx.Done():
 		log.Info("shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		srvErr := srv.Shutdown(shutdownCtx)
+		cancel()
+
+		if jobsQueue != nil {
+			jobCtx, jCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if err := jobsQueue.WaitAll(jobCtx); err != nil {
+				log.Warn("timed out waiting for background jobs on shutdown", "err", err)
+			}
+			jCancel()
+		}
+		return srvErr
 	}
 }

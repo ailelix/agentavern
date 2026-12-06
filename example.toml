@@ -1,7 +1,8 @@
 [server]
 host = "127.0.0.1"
 port = 28080
-url = "" # public base URL, optional
+url = ""      # public base URL, optional
+# password = "" # optional access password; leave empty to disable authentication
 
 [database]
 type = "sqlite" # sqlite | mysql | postgres
