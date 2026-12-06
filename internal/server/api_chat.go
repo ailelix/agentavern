@@ -1,0 +1,929 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"github.com/ailelix/AgenTavern/internal/chat"
+	"github.com/ailelix/AgenTavern/internal/jobs"
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/memory"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/state"
+)
+
+type chatListItem struct {
+	ID         uint64    `json:"id"`
+	Title      string    `json:"title"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	FloorCount int       `json:"floor_count"`
+}
+
+type swipeInfo struct {
+	Index    int      `json:"index"`
+	Total    int      `json:"total"`
+	Siblings []uint64 `json:"siblings"`
+}
+
+type toolStepDTO struct {
+	Name    string `json:"name"`
+	Summary string `json:"summary"`
+}
+
+type messageDTO struct {
+	ID        uint64        `json:"id"`
+	Role      string        `json:"role"`
+	Content   string        `json:"content"`
+	Status    string        `json:"status"`
+	Floor     int           `json:"floor"`
+	CreatedAt time.Time     `json:"created_at"`
+	Scratch   string        `json:"scratch"`
+	ToolSteps []toolStepDTO `json:"tool_steps"`
+	Swipe     swipeInfo     `json:"swipe"`
+}
+
+type chatDetailDTO struct {
+	ID              uint64       `json:"id"`
+	CharacterID     uint64       `json:"character_id"`
+	CharacterName   string       `json:"character_name"`
+	CharacterAvatar string       `json:"character_avatar"`
+	PersonaID       *uint64      `json:"persona_id"`
+	PersonaName     string       `json:"persona_name"`
+	Title           string       `json:"title"`
+	CurrentLeafID   *uint64      `json:"current_leaf_id"`
+	HasState        bool         `json:"has_state"`
+	CreatedAt       time.Time    `json:"created_at"`
+	UpdatedAt       time.Time    `json:"updated_at"`
+	Messages        []messageDTO `json:"messages"`
+}
+
+func (s *Server) listCharacterChats(c *gin.Context) {
+	charID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetCharacter(ctx, charID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	chats, err := s.store.ListChatsByCharacter(ctx, charID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	items := make([]chatListItem, len(chats))
+	for i, ch := range chats {
+		floors := 0
+		if ch.CurrentLeafID != nil {
+			if branch, bErr := s.store.Branch(ctx, *ch.CurrentLeafID); bErr == nil {
+				floors = len(branch)
+			}
+		}
+		items[i] = chatListItem{
+			ID:         ch.ID,
+			Title:      ch.Title,
+			UpdatedAt:  ch.UpdatedAt,
+			FloorCount: floors,
+		}
+	}
+	c.JSON(http.StatusOK, items)
+}
+
+func (s *Server) createCharacterChat(c *gin.Context) {
+	charID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		PersonaID *uint64 `json:"persona_id"`
+		Greeting  int     `json:"greeting"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+
+	ctx := c.Request.Context()
+	ch, err := s.chat.CreateChat(ctx, charID, req.PersonaID, req.Greeting)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+		if strings.Contains(err.Error(), "invalid greeting index") {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "无效的开场白编号")
+			return
+		}
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	detail, err := s.buildChatDetail(ctx, ch)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, detail)
+}
+
+func (s *Server) getChat(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	ch, err := s.store.GetChat(ctx, chatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	detail, err := s.buildChatDetail(ctx, ch)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+func (s *Server) patchChat(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Title string `json:"title"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "聊天标题不能为空")
+		return
+	}
+	ctx := c.Request.Context()
+	ch, err := s.store.GetChat(ctx, chatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.UpdateChatTitle(ctx, chatID, title); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	ch.Title = title
+	c.JSON(http.StatusOK, gin.H{
+		"id":         ch.ID,
+		"title":      ch.Title,
+		"updated_at": ch.UpdatedAt,
+	})
+}
+
+func (s *Server) deleteChat(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetChat(ctx, chatID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.DeleteChat(ctx, chatID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) selectMessage(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	leafID, err := s.store.DescendToLatestLeaf(ctx, msg.ChatID, msg.ID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.SetCurrentLeaf(ctx, msg.ChatID, &leafID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	ch, err := s.store.GetChat(ctx, msg.ChatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	detail, err := s.buildChatDetail(ctx, ch)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+func (s *Server) patchMessage(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Content *string `json:"content"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.Content == nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "必须提供 content 字段")
+		return
+	}
+
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.UpdateMessageContent(ctx, msg.ID, model.LongText(*req.Content)); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	msg.Content = model.LongText(*req.Content)
+
+	// Invalidate affected memory versions on the active branch and schedule compaction check.
+	ch, err := s.store.GetChat(ctx, msg.ChatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	var branch []model.Message
+	editIdx := -1
+	if ch.CurrentLeafID != nil {
+		b, bErr := s.store.Branch(ctx, *ch.CurrentLeafID)
+		if bErr != nil {
+			s.mapAndWriteErr(c, bErr)
+			return
+		}
+		branch = b
+		for i := range branch {
+			if branch[i].ID == msg.ID {
+				editIdx = i
+				break
+			}
+		}
+	}
+	if editIdx >= 0 {
+		invalidated, invErr := s.store.InvalidateBranchMemoriesFrom(ctx, msg.ChatID, branch, editIdx)
+		if invErr != nil {
+			s.mapAndWriteErr(c, invErr)
+			return
+		}
+		if invalidated && s.chat != nil {
+			s.chat.ScheduleCompaction(msg.ChatID)
+		}
+	}
+
+	loreTitles := s.loadChatLoreTitles(ctx, ch.CharacterID)
+	floor := 0
+	if editIdx >= 0 {
+		floor = editIdx
+	} else if b, bErr := s.store.Branch(ctx, msg.ID); bErr == nil && len(b) > 0 {
+		floor = len(b) - 1
+	}
+	dto, err := s.buildMessageDTO(ctx, *msg, floor, loreTitles)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, dto)
+}
+
+func (s *Server) deleteMessage(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if msg.ParentID == nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "开场白（根消息）不允许删除")
+		return
+	}
+	deletedIDs, nextLeaf, err := s.store.DeleteMessageSubtree(ctx, msg)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"deleted_ids":     deletedIDs,
+		"current_leaf_id": nextLeaf,
+	})
+}
+
+func (s *Server) sendChatMessage(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "发送内容不能为空")
+		return
+	}
+	evCh, err := s.chat.Send(c.Request.Context(), chatID, req.Text)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	s.streamChatEvents(c, chatID, evCh)
+}
+
+func (s *Server) regenerateChat(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	evCh, err := s.chat.Regenerate(c.Request.Context(), chatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	s.streamChatEvents(c, chatID, evCh)
+}
+
+func (s *Server) polishMessage(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Instruction string `json:"instruction"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	msg, err := s.store.GetMessage(c.Request.Context(), msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	evCh, err := s.chat.Polish(c.Request.Context(), msgID, req.Instruction)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	s.streamChatEvents(c, msg.ChatID, evCh)
+}
+
+func (s *Server) streamChatEvents(c *gin.Context, chatID uint64, evCh <-chan chat.Event) {
+	initSSE(c)
+	ticker := time.NewTicker(sseHeartbeatInterval)
+	defer ticker.Stop()
+
+	ctx := c.Request.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := writeSSEPing(c); err != nil {
+				return
+			}
+		case ev, ok := <-evCh:
+			if !ok {
+				return
+			}
+			var payload any
+			switch ev.Kind {
+			case "delta", "reasoning", "scratch":
+				payload = gin.H{
+					"step": ev.Step,
+					"text": ev.Text,
+				}
+			case "tool_call", "tool_result":
+				payload = gin.H{
+					"step":    ev.Step,
+					"name":    ev.Name,
+					"summary": ev.Summary,
+				}
+			case "draft_edit":
+				payload = gin.H{
+					"old": ev.Old,
+					"new": ev.New,
+				}
+			case "done":
+				var msgDTO *messageDTO
+				if ev.Message != nil {
+					dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					dto, dErr := s.buildSingleMessageDTO(dbCtx, chatID, *ev.Message)
+					cancel()
+					if dErr == nil {
+						msgDTO = &dto
+					}
+				}
+				payload = gin.H{
+					"message": msgDTO,
+					"usage":   ev.Usage,
+				}
+			case "error":
+				errText := "生成失败"
+				if ev.Err != nil {
+					errText = s.sanitizeServerError(ev.Err)
+				}
+				payload = gin.H{
+					"error": errText,
+				}
+			default:
+				payload = gin.H{
+					"step":    ev.Step,
+					"text":    ev.Text,
+					"name":    ev.Name,
+					"summary": ev.Summary,
+				}
+			}
+			if err := writeSSE(c, ev.Kind, payload); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) sanitizeServerError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	dbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if views, lErr := s.store.ListConnections(dbCtx); lErr == nil {
+		for _, v := range views {
+			if full, fErr := s.store.ConnectionWithKey(dbCtx, v.ID); fErr == nil && full.APIKey != "" {
+				msg = sanitizeSecretText(msg, full.APIKey)
+			}
+		}
+	}
+	return msg
+}
+
+type agentRunDTO struct {
+	ID        uint64           `json:"id"`
+	ChatID    uint64           `json:"chat_id"`
+	MessageID *uint64          `json:"message_id"`
+	Kind      string           `json:"kind"`
+	Status    string           `json:"status"`
+	Error     string           `json:"error"`
+	Steps     json.RawMessage  `json:"steps"`
+	Usage     model.TokenUsage `json:"usage"`
+	CreatedAt time.Time        `json:"created_at"`
+	UpdatedAt time.Time        `json:"updated_at"`
+}
+
+func (s *Server) listMessageRuns(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	runs, err := s.store.ListRunsForMessage(ctx, msg)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]agentRunDTO, len(runs))
+	for i, r := range runs {
+		var stepsRaw json.RawMessage
+		if trimmed := strings.TrimSpace(string(r.Steps)); trimmed != "" && json.Valid([]byte(trimmed)) {
+			stepsRaw = json.RawMessage(trimmed)
+		} else {
+			stepsRaw = json.RawMessage("null")
+		}
+		out[i] = agentRunDTO{
+			ID:        r.ID,
+			ChatID:    r.ChatID,
+			MessageID: r.MessageID,
+			Kind:      r.Kind,
+			Status:    r.Status,
+			Error:     r.Error,
+			Steps:     stepsRaw,
+			Usage:     r.Usage,
+			CreatedAt: r.CreatedAt,
+			UpdatedAt: r.UpdatedAt,
+		}
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) getMessageState(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	ss, err := s.store.GetStateSchema(ctx, msg.ChatID)
+	if errors.Is(err, gorm.ErrRecordNotFound) || ss == nil || ss.Schema.Root == nil {
+		c.JSON(http.StatusOK, nil)
+		return
+	}
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	branch, err := s.store.Branch(ctx, msg.ID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	var snapID *uint64
+	for i := len(branch) - 1; i >= 0; i-- {
+		if branch[i].StateSnapshotID != nil {
+			id := *branch[i].StateSnapshotID
+			snapID = &id
+			break
+		}
+	}
+	if snapID == nil {
+		c.JSON(http.StatusOK, nil)
+		return
+	}
+	snap, err := s.store.GetSnapshotByID(ctx, *snapID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	data, err := state.ParseJSON([]byte(snap.Data))
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	view := state.View(data, ss.Schema, 0)
+	c.JSON(http.StatusOK, gin.H{
+		"view":   view,
+		"data":   state.Unwrap(data, ss.Schema.Root),
+		"schema": ss.Schema,
+	})
+}
+
+type memoryVersionDTO struct {
+	ID              uint64          `json:"id"`
+	ChatID          uint64          `json:"chat_id"`
+	AnchorMessageID uint64          `json:"anchor_message_id"`
+	Pending         bool            `json:"pending"`
+	CreatedAt       time.Time       `json:"created_at"`
+	Document        memory.Document `json:"document"`
+	Formatted       string          `json:"formatted"`
+}
+
+func toMemoryVersionDTO(mv *model.MemoryVersion) *memoryVersionDTO {
+	if mv == nil {
+		return nil
+	}
+	mvCopy := *mv
+	mvCopy.Pending = false
+	return &memoryVersionDTO{
+		ID:              mv.ID,
+		ChatID:          mv.ChatID,
+		AnchorMessageID: mv.AnchorMessageID,
+		Pending:         mv.Pending,
+		CreatedAt:       mv.CreatedAt,
+		Document:        memory.ParseDocument(mv),
+		Formatted:       memory.Format(&mvCopy),
+	}
+}
+
+func (s *Server) getChatMemory(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	ch, err := s.store.GetChat(ctx, chatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if ch.CurrentLeafID == nil {
+		c.JSON(http.StatusOK, gin.H{"effective": nil, "latest": nil})
+		return
+	}
+	eff, err := s.store.LatestMemoryOnBranch(ctx, *ch.CurrentLeafID)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	lat, err := s.store.LatestAnyMemoryOnBranch(ctx, *ch.CurrentLeafID)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"effective": toMemoryVersionDTO(eff),
+		"latest":    toMemoryVersionDTO(lat),
+	})
+}
+
+func (s *Server) streamChatJobEvents(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	if _, err := s.store.GetChat(c.Request.Context(), chatID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	initSSE(c)
+	ticker := time.NewTicker(sseHeartbeatInterval)
+	defer ticker.Stop()
+
+	if s.jobs == nil {
+		if err := writeSSE(c, "jobs", []jobs.JobInfo{}); err != nil {
+			return
+		}
+		for {
+			select {
+			case <-c.Request.Context().Done():
+				return
+			case <-ticker.C:
+				if err := writeSSEPing(c); err != nil {
+					return
+				}
+			}
+		}
+	}
+
+	subCh, unsub := s.jobs.Subscribe(chatID)
+	defer unsub()
+
+	if err := writeSSE(c, "jobs", s.jobs.Status(chatID)); err != nil {
+		return
+	}
+
+	ctx := c.Request.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := writeSSEPing(c); err != nil {
+				return
+			}
+		case snap, ok := <-subCh:
+			if !ok {
+				return
+			}
+			if snap == nil {
+				snap = []jobs.JobInfo{}
+			}
+			if err := writeSSE(c, "jobs", snap); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDetailDTO, error) {
+	char, err := s.store.GetCharacter(ctx, ch.CharacterID)
+	if err != nil {
+		return nil, err
+	}
+	personaName := "User"
+	if ch.PersonaID != nil {
+		if p, pErr := s.store.GetPersona(ctx, *ch.PersonaID); pErr == nil && p.Name != "" {
+			personaName = p.Name
+		}
+	}
+
+	hasState := false
+	if ss, err := s.store.GetStateSchema(ctx, ch.ID); err == nil && ss != nil && ss.Schema.Root != nil {
+		hasState = true
+	}
+
+	var branch []model.Message
+	if ch.CurrentLeafID != nil {
+		branch, err = s.store.Branch(ctx, *ch.CurrentLeafID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	loreTitles := s.loadChatLoreTitles(ctx, ch.CharacterID)
+	msgs := make([]messageDTO, len(branch))
+	for i, m := range branch {
+		dto, err := s.buildMessageDTO(ctx, m, i, loreTitles)
+		if err != nil {
+			return nil, err
+		}
+		msgs[i] = dto
+	}
+
+	return &chatDetailDTO{
+		ID:              ch.ID,
+		CharacterID:     ch.CharacterID,
+		CharacterName:   char.Name,
+		CharacterAvatar: assetURL(char.AvatarPath),
+		PersonaID:       ch.PersonaID,
+		PersonaName:     personaName,
+		Title:           ch.Title,
+		CurrentLeafID:   ch.CurrentLeafID,
+		HasState:        hasState,
+		CreatedAt:       ch.CreatedAt,
+		UpdatedAt:       ch.UpdatedAt,
+		Messages:        msgs,
+	}, nil
+}
+
+func (s *Server) buildSingleMessageDTO(ctx context.Context, chatID uint64, msg model.Message) (messageDTO, error) {
+	ch, err := s.store.GetChat(ctx, chatID)
+	if err != nil {
+		return messageDTO{}, err
+	}
+	branch, err := s.store.Branch(ctx, msg.ID)
+	if err != nil {
+		return messageDTO{}, err
+	}
+	floor := 0
+	if len(branch) > 0 {
+		floor = len(branch) - 1
+	}
+	loreTitles := s.loadChatLoreTitles(ctx, ch.CharacterID)
+	return s.buildMessageDTO(ctx, msg, floor, loreTitles)
+}
+
+func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int, loreTitles map[uint64]string) (messageDTO, error) {
+	siblings, err := s.store.Children(ctx, m.ParentID, m.ChatID)
+	if err != nil {
+		return messageDTO{}, err
+	}
+	sibIDs := make([]uint64, len(siblings))
+	idx := 1
+	for i, sib := range siblings {
+		sibIDs[i] = sib.ID
+		if sib.ID == m.ID {
+			idx = i + 1
+		}
+	}
+	total := len(siblings)
+	if total == 0 {
+		total = 1
+		sibIDs = []uint64{m.ID}
+	}
+
+	return messageDTO{
+		ID:        m.ID,
+		Role:      m.Role,
+		Content:   string(m.Content),
+		Status:    m.Status,
+		Floor:     floor,
+		CreatedAt: m.CreatedAt,
+		Scratch:   string(m.Scratch),
+		ToolSteps: parseToolStepDTOs(string(m.ToolEvents), loreTitles),
+		Swipe: swipeInfo{
+			Index:    idx,
+			Total:    total,
+			Siblings: sibIDs,
+		},
+	}, nil
+}
+
+func (s *Server) loadChatLoreTitles(ctx context.Context, charID uint64) map[uint64]string {
+	ch, err := s.store.GetCharacter(ctx, charID)
+	if err != nil || ch.LorebookID == nil {
+		return nil
+	}
+	entries, err := s.store.ListLoreEntries(ctx, *ch.LorebookID)
+	if err != nil {
+		return nil
+	}
+	out := make(map[uint64]string, len(entries))
+	for _, e := range entries {
+		out[e.ID] = e.Title
+	}
+	return out
+}
+
+func parseToolStepDTOs(raw string, loreTitles map[uint64]string) []toolStepDTO {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []toolStepDTO{}
+	}
+	var te llm.ToolEvents
+	if err := json.Unmarshal([]byte(trimmed), &te); err != nil {
+		return []toolStepDTO{}
+	}
+	out := make([]toolStepDTO, 0)
+	for _, step := range te.Steps {
+		resByID := make(map[string]llm.ToolResult, len(step.Results))
+		for _, r := range step.Results {
+			resByID[r.CallID] = r
+		}
+		for i, c := range step.Calls {
+			var res llm.ToolResult
+			if r, ok := resByID[c.ID]; ok {
+				res = r
+			} else if i < len(step.Results) {
+				res = step.Results[i]
+			}
+			out = append(out, toolStepDTO{
+				Name:    c.Name,
+				Summary: summarizeToolStep(c, res, loreTitles),
+			})
+		}
+	}
+	return out
+}
+
+func summarizeToolStep(c llm.ToolCall, r llm.ToolResult, loreTitles map[uint64]string) string {
+	switch c.Name {
+	case "lore_read":
+		var args struct {
+			ID uint64 `json:"id"`
+		}
+		if json.Unmarshal(c.Input, &args) == nil && args.ID > 0 {
+			if title := loreTitles[args.ID]; title != "" {
+				return "lore_read：" + title
+			}
+			return fmt.Sprintf("lore_read：#%d", args.ID)
+		}
+	case "lore_search", "history_search":
+		var args struct {
+			Query string `json:"query"`
+		}
+		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.Query) != "" {
+			return c.Name + "：" + strings.TrimSpace(args.Query)
+		}
+	case "history_read":
+		var args struct {
+			From int `json:"from"`
+			To   int `json:"to"`
+		}
+		if json.Unmarshal(c.Input, &args) == nil {
+			return fmt.Sprintf("history_read：#%d–#%d", args.From, args.To)
+		}
+	case "dice_roll":
+		var args struct {
+			Expr string `json:"expr"`
+		}
+		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.Expr) != "" {
+			expr := strings.TrimSpace(args.Expr)
+			if idx := strings.LastIndex(r.Output, "总和 = "); idx >= 0 {
+				sum := strings.TrimSpace(r.Output[idx+len("总和 = "):])
+				return fmt.Sprintf("dice_roll：%s=%s", expr, sum)
+			}
+			return "dice_roll：" + expr
+		}
+	case "state_get":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.Path) != "" {
+			return "state_get：" + strings.TrimSpace(args.Path)
+		}
+		return "state_get：完整状态"
+	case "state_patch":
+		var args struct {
+			Ops []json.RawMessage `json:"ops"`
+		}
+		if json.Unmarshal(c.Input, &args) == nil {
+			return fmt.Sprintf("state_patch：%d 项变更", len(args.Ops))
+		}
+	}
+	return c.Name
+}

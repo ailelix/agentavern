@@ -118,3 +118,143 @@ func (s *Store) UpdateMessageMemoryVersion(ctx context.Context, messageID uint64
 		Where("id = ?", messageID).
 		Update("memory_version_id", mvID).Error
 }
+
+// ListChatsByCharacter returns all chats for characterID ordered by latest update first.
+func (s *Store) ListChatsByCharacter(ctx context.Context, characterID uint64) ([]model.Chat, error) {
+	var chats []model.Chat
+	if err := s.db.WithContext(ctx).
+		Where("character_id = ?", characterID).
+		Order("updated_at desc, id desc").
+		Find(&chats).Error; err != nil {
+		return nil, err
+	}
+	return chats, nil
+}
+
+// UpdateChatTitle updates a chat's title.
+func (s *Store) UpdateChatTitle(ctx context.Context, chatID uint64, title string) error {
+	return s.db.WithContext(ctx).
+		Model(&model.Chat{}).
+		Where("id = ?", chatID).
+		Update("title", title).Error
+}
+
+// DeleteChat removes a chat and all of its messages, state, memory, agent runs, and variables.
+func (s *Store) DeleteChat(ctx context.Context, chatID uint64) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, m := range []any{
+			&model.Message{},
+			&model.StateSchema{},
+			&model.StateSnapshot{},
+			&model.MemoryVersion{},
+			&model.AgentRun{},
+		} {
+			if err := tx.Where("chat_id = ?", chatID).Delete(m).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Where("scope = ? AND owner_id = ?", "chat", chatID).Delete(&model.VariableBag{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&model.Chat{}, chatID).Error
+	})
+}
+
+// DescendToLatestLeaf walks down from startMsgID picking the child with the largest ID at each level.
+func (s *Store) DescendToLatestLeaf(ctx context.Context, chatID, startMsgID uint64) (uint64, error) {
+	cur := startMsgID
+	for {
+		children, err := s.Children(ctx, &cur, chatID)
+		if err != nil {
+			return 0, err
+		}
+		if len(children) == 0 {
+			return cur, nil
+		}
+		cur = children[len(children)-1].ID
+	}
+}
+
+// DeleteMessageSubtree deletes rootMsgID and all its descendants along with owned snapshots,
+// memory versions, and agent runs, returning the deleted message IDs and the resulting current_leaf_id.
+func (s *Store) DeleteMessageSubtree(ctx context.Context, msg *model.Message) ([]uint64, *uint64, error) {
+	var deletedIDs []uint64
+	var nextLeaf *uint64
+
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var allMsgs []model.Message
+		if err := tx.Select("id", "parent_id").Where("chat_id = ?", msg.ChatID).Find(&allMsgs).Error; err != nil {
+			return err
+		}
+		childrenMap := make(map[uint64][]uint64, len(allMsgs))
+		for _, m := range allMsgs {
+			if m.ParentID != nil {
+				childrenMap[*m.ParentID] = append(childrenMap[*m.ParentID], m.ID)
+			}
+		}
+
+		queue := []uint64{msg.ID}
+		subtreeSet := map[uint64]bool{msg.ID: true}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			deletedIDs = append(deletedIDs, cur)
+			for _, childID := range childrenMap[cur] {
+				if !subtreeSet[childID] {
+					subtreeSet[childID] = true
+					queue = append(queue, childID)
+				}
+			}
+		}
+
+		var chat model.Chat
+		if err := tx.First(&chat, msg.ChatID).Error; err != nil {
+			return err
+		}
+		nextLeaf = chat.CurrentLeafID
+		if chat.CurrentLeafID != nil && subtreeSet[*chat.CurrentLeafID] {
+			nextLeaf = msg.ParentID
+			if err := tx.Model(&model.Chat{}).Where("id = ?", msg.ChatID).Update("current_leaf_id", nextLeaf).Error; err != nil {
+				return err
+			}
+		}
+
+		if err := tx.Where("chat_id = ? AND message_id IN ?", msg.ChatID, deletedIDs).Delete(&model.AgentRun{}).Error; err != nil {
+			return err
+		}
+
+		var survivingSnapIDs []uint64
+		if err := tx.Model(&model.Message{}).
+			Where("chat_id = ? AND id NOT IN ? AND state_snapshot_id IS NOT NULL", msg.ChatID, deletedIDs).
+			Pluck("state_snapshot_id", &survivingSnapIDs).Error; err != nil {
+			return err
+		}
+		snapDel := tx.Where("chat_id = ? AND message_id IN ?", msg.ChatID, deletedIDs)
+		if len(survivingSnapIDs) > 0 {
+			snapDel = snapDel.Where("id NOT IN ?", survivingSnapIDs)
+		}
+		if err := snapDel.Delete(&model.StateSnapshot{}).Error; err != nil {
+			return err
+		}
+
+		var survivingMVIDs []uint64
+		if err := tx.Model(&model.Message{}).
+			Where("chat_id = ? AND id NOT IN ? AND memory_version_id IS NOT NULL", msg.ChatID, deletedIDs).
+			Pluck("memory_version_id", &survivingMVIDs).Error; err != nil {
+			return err
+		}
+		mvDel := tx.Where("chat_id = ? AND anchor_message_id IN ?", msg.ChatID, deletedIDs)
+		if len(survivingMVIDs) > 0 {
+			mvDel = mvDel.Where("id NOT IN ?", survivingMVIDs)
+		}
+		if err := mvDel.Delete(&model.MemoryVersion{}).Error; err != nil {
+			return err
+		}
+
+		return tx.Where("chat_id = ? AND id IN ?", msg.ChatID, deletedIDs).Delete(&model.Message{}).Error
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return deletedIDs, nextLeaf, nil
+}

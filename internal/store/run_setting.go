@@ -73,3 +73,30 @@ func (s *Store) ListSettings(ctx context.Context, keys []string) (map[string]str
 	}
 	return out, nil
 }
+
+// ListRunsForMessage returns AgentRuns associated with msg.
+// For assistant messages, it also includes the matching turn AgentRun recorded on ParentID.
+func (s *Store) ListRunsForMessage(ctx context.Context, msg *model.Message) ([]model.AgentRun, error) {
+	var direct []model.AgentRun
+	if err := s.db.WithContext(ctx).
+		Where("chat_id = ? AND message_id = ?", msg.ChatID, msg.ID).
+		Order("id asc").
+		Find(&direct).Error; err != nil {
+		return nil, err
+	}
+	if msg.Role == "assistant" && msg.ParentID != nil {
+		var turnRuns []model.AgentRun
+		if err := s.db.WithContext(ctx).
+			Where("chat_id = ? AND message_id = ? AND kind = ? AND created_at <= ?",
+				msg.ChatID, *msg.ParentID, "turn", msg.CreatedAt).
+			Order("id desc").
+			Limit(1).
+			Find(&turnRuns).Error; err != nil {
+			return nil, err
+		}
+		if len(turnRuns) > 0 {
+			direct = append(turnRuns, direct...)
+		}
+	}
+	return direct, nil
+}

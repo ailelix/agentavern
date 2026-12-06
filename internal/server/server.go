@@ -126,6 +126,23 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 
 	api.GET("/settings", s.getSettings)
 	api.PUT("/settings", s.putSettings)
+
+	api.GET("/characters/:id/chats", s.listCharacterChats)
+	api.POST("/characters/:id/chats", s.createCharacterChat)
+	api.GET("/chats/:id", s.getChat)
+	api.PATCH("/chats/:id", s.patchChat)
+	api.DELETE("/chats/:id", s.deleteChat)
+	api.POST("/chats/:id/send", s.sendChatMessage)
+	api.POST("/chats/:id/regenerate", s.regenerateChat)
+	api.GET("/chats/:id/memory", s.getChatMemory)
+	api.GET("/chats/:id/jobs/events", s.streamChatJobEvents)
+
+	api.POST("/messages/:id/select", s.selectMessage)
+	api.PATCH("/messages/:id", s.patchMessage)
+	api.DELETE("/messages/:id", s.deleteMessage)
+	api.POST("/messages/:id/polish", s.polishMessage)
+	api.GET("/messages/:id/runs", s.listMessageRuns)
+	api.GET("/messages/:id/state", s.getMessageState)
 }
 
 func (s *Server) health(c *gin.Context) {
