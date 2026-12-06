@@ -98,10 +98,28 @@ func importCleanSamplesForTest(t *testing.T) (*model.Character, []model.PresetEn
 func TestBuildOrderingInvariant(t *testing.T) {
 	ch, presetEntries, loreEntries, allRx := importCleanSamplesForTest(t)
 
+	toolEventsJSON, err := json.Marshal(llm.ToolEvents{
+		Steps: []llm.ToolStep{{
+			Calls: []llm.ToolCall{{
+				ID:    "kw_2_1",
+				Name:  "lore_read",
+				Input: json.RawMessage(`{"id":1}`),
+			}},
+			Results: []llm.ToolResult{{
+				CallID: "kw_2_1",
+				Name:   "lore_read",
+				Output: "Library lore entry.",
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal ToolEvents: %v", err)
+	}
+
 	branch1 := []model.Message{
 		{Role: "assistant", Content: model.LongText(ch.FirstMes)},
 		{Role: "user", Content: "Turn 1 user"},
-		{Role: "assistant", Content: "Turn 1 assistant"},
+		{Role: "assistant", Content: "Turn 1 assistant", ToolEvents: model.LongText(toolEventsJSON)},
 		{Role: "user", Content: "Turn 2 user"},
 	}
 	built1, err := Build(Input{
@@ -148,6 +166,26 @@ func TestBuildOrderingInvariant(t *testing.T) {
 			t.Fatalf("message[%d] drifted between turns:\n1: %+v\n2: %+v",
 				i, built1.Request.Messages[i], built2.Request.Messages[i])
 		}
+	}
+
+	// Verify ToolEvents expanded immediately before "Turn 1 assistant" prose.
+	var proseIdx int = -1
+	for i, m := range built1.Request.Messages {
+		if m.Role == "assistant" && len(m.Parts) == 1 && m.Parts[0].Text == "Turn 1 assistant" {
+			proseIdx = i
+			break
+		}
+	}
+	if proseIdx < 2 {
+		t.Fatalf("expected expanded ToolEvents before Turn 1 assistant prose, got proseIdx=%d", proseIdx)
+	}
+	callMsg := built1.Request.Messages[proseIdx-2]
+	resMsg := built1.Request.Messages[proseIdx-1]
+	if callMsg.Role != "assistant" || len(callMsg.Parts) != 1 || callMsg.Parts[0].ToolCall == nil || callMsg.Parts[0].ToolCall.ID != "kw_2_1" {
+		t.Fatalf("expected tool_call message at proseIdx-2, got %+v", callMsg)
+	}
+	if resMsg.Role != "tool" || len(resMsg.Parts) != 1 || resMsg.Parts[0].ToolResult == nil || resMsg.Parts[0].ToolResult.CallID != "kw_2_1" {
+		t.Fatalf("expected tool_result message at proseIdx-1, got %+v", resMsg)
 	}
 
 	// ④ must appear only on the final user message.

@@ -2,6 +2,7 @@ package prompt
 
 import (
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"sort"
@@ -78,12 +79,22 @@ func Build(in Input) (Built, error) {
 
 	// Mark breakpoint at the end of ③ (before ④).
 	lastIdx := len(convMsgs) - 1
-	convMsgs[lastIdx].Parts[0].CacheBreak = true
+	lastParts := convMsgs[lastIdx].Parts
+	lastParts[len(lastParts)-1].CacheBreak = true
 	if tail != "" {
-		convMsgs[lastIdx].Parts = append(convMsgs[lastIdx].Parts, llm.Part{
-			Text:       tail,
-			CacheBreak: false,
-		})
+		if convMsgs[lastIdx].Role == "user" {
+			convMsgs[lastIdx].Parts = append(convMsgs[lastIdx].Parts, llm.Part{
+				Text:       tail,
+				CacheBreak: false,
+			})
+		} else {
+			// When ③ ends with a synthetic keyword tool-result message, attach ④ as a final user message
+			// because OpenAI Chat/Responses ignore text parts on tool-role messages.
+			convMsgs = append(convMsgs, llm.Message{
+				Role:  "user",
+				Parts: []llm.Part{{Text: tail, CacheBreak: false}},
+			})
+		}
 	}
 
 	reqMsgs := make([]llm.Message, 0, 1+len(convMsgs))
@@ -306,8 +317,14 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 	if len(turns) == 0 {
 		return nil, errors.New("prompt: branch has no user or assistant messages")
 	}
-	if turns[len(turns)-1].Role != "user" {
+
+	lastTurn := turns[len(turns)-1]
+	hasTrailingPlaceholder := lastTurn.Role == "assistant" && lastTurn.Content == "" && lastTurn.ToolEvents != ""
+	if lastTurn.Role != "user" && !hasTrailingPlaceholder {
 		return nil, errors.New("prompt: last message in branch must be user")
+	}
+	if hasTrailingPlaceholder && (len(turns) < 2 || turns[len(turns)-2].Role != "user") {
+		return nil, errors.New("prompt: placeholder assistant must follow a user message")
 	}
 
 	userScripts := Select(regexes, 1, true)
@@ -321,9 +338,25 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 		})
 	}
 
-	n := len(turns)
+	// Exclude the synthetic trailing placeholder from regex depth calculation so user message stays depth 0.
+	realCount := len(turns)
+	if hasTrailingPlaceholder {
+		realCount--
+	}
+
 	for i, m := range turns {
-		depth := (n - 1) - i
+		depth := (realCount - 1) - i
+		if depth < 0 {
+			depth = 0
+		}
+
+		if m.Role == "assistant" && m.ToolEvents != "" {
+			out = appendToolEventsReplay(out, string(m.ToolEvents))
+			if m.Content == "" {
+				continue
+			}
+		}
+
 		text := string(m.Content)
 		if m.Role == "user" {
 			text = ApplyScripts(userScripts, text, depth, macros)
@@ -337,6 +370,39 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 		})
 	}
 	return out, nil
+}
+
+func appendToolEventsReplay(out []llm.Message, raw string) []llm.Message {
+	var te llm.ToolEvents
+	if err := json.Unmarshal([]byte(raw), &te); err != nil {
+		slog.Warn("invalid ToolEvents JSON, skipping replay", "err", err)
+		return out
+	}
+	for _, step := range te.Steps {
+		if len(step.Calls) > 0 {
+			parts := make([]llm.Part, len(step.Calls))
+			for i := range step.Calls {
+				c := step.Calls[i]
+				parts[i] = llm.Part{ToolCall: &c}
+			}
+			out = append(out, llm.Message{
+				Role:  "assistant",
+				Parts: parts,
+			})
+		}
+		if len(step.Results) > 0 {
+			parts := make([]llm.Part, len(step.Results))
+			for i := range step.Results {
+				r := step.Results[i]
+				parts[i] = llm.Part{ToolResult: &r}
+			}
+			out = append(out, llm.Message{
+				Role:  "tool",
+				Parts: parts,
+			})
+		}
+	}
+	return out
 }
 
 func hasEJS(s string) bool {
