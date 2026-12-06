@@ -469,6 +469,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 	if err != nil {
 		return nil, err
 	}
+	stateView := agent.FormatStatePrompt(ws)
 
 	out := make(chan Event, 64)
 	go func() {
@@ -492,6 +493,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			ReviewEnabled: tc.reviewEnabled,
 			Macros:        tc.macros,
 			State:         ws,
+			StateView:     stateView,
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
 		})

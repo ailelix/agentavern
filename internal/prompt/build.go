@@ -28,6 +28,7 @@ type Input struct {
 	Regex     []model.RegexScript
 	Branch    []model.Message
 	Memory    *model.MemoryVersion
+	StateView string
 }
 
 // Built holds the assembled LLM request along with rendered Prefix and Tail strings for inspection/testing.
@@ -216,6 +217,9 @@ func collectPrefixLore(lore []model.LoreEntry, pos int) []model.LoreEntry {
 
 func buildTail(in Input, macros Macros) string {
 	var segs []string
+	if strings.TrimSpace(in.StateView) != "" {
+		segs = append(segs, in.StateView)
+	}
 	appendSeg := func(raw string, label string) {
 		if strings.TrimSpace(raw) == "" {
 			return

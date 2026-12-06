@@ -13,6 +13,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/state"
 )
 
 const (
@@ -30,27 +31,36 @@ type Toolbox struct {
 	Character *model.Character
 	Lore      []model.LoreEntry
 	Branch    []model.Message
+	State     *WorkingState
 	Draft     *string
 	Committed bool
 	OnEdit    func(oldText, newText string)
 	randIntN  func(n int) int // optional test hook; defaults to rand.IntN
 }
 
-func (tb *Toolbox) rollDie(sides int) int {
-	if tb.randIntN != nil {
-		return tb.randIntN(sides) + 1
-	}
-	return rand.IntN(sides) + 1
-}
-
 // MainTurnTools returns the tools exposed during the main narrative generation loop.
 func (tb *Toolbox) MainTurnTools() []llm.Tool {
-	return []llm.Tool{
+	tools := []llm.Tool{
 		tb.loreSearchTool(),
 		tb.loreReadTool(),
 		tb.historySearchTool(),
 		tb.historyReadTool(),
 		tb.diceRollTool(),
+	}
+	if tb.State != nil && tb.State.HasState() {
+		tools = append(tools, tb.stateGetTool(), tb.statePatchTool())
+	}
+	return tools
+}
+
+// StateTools returns only the structured-state inspection and mutation tools.
+func (tb *Toolbox) StateTools() []llm.Tool {
+	if tb.State == nil || !tb.State.HasState() {
+		return nil
+	}
+	return []llm.Tool{
+		tb.stateGetTool(),
+		tb.statePatchTool(),
 	}
 }
 
@@ -429,6 +439,95 @@ func (tb *Toolbox) commitDraftTool() llm.Tool {
 			return "已提交", nil
 		},
 	}
+}
+
+func (tb *Toolbox) stateGetTool() llm.Tool {
+	return llm.Tool{
+		Name:        "state_get",
+		Description: "读取当前结构化状态。传入 path 时返回该路径的值（JSON）及描述、更新规则、是否可扩展；path 留空时返回完整状态视图。",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"可选的状态路径，如 \"理.好感度\" 或 \"背包[0]\"；留空则返回完整状态视图。"}}}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			if tb.State == nil || !tb.State.HasState() {
+				return "", errors.New("当前聊天没有启用结构化状态")
+			}
+			var args struct {
+				Path string `json:"path"`
+			}
+			if len(strings.TrimSpace(string(input))) > 0 {
+				if err := json.Unmarshal(input, &args); err != nil {
+					return "", fmt.Errorf("参数格式错误：%v", err)
+				}
+			}
+			p := strings.TrimSpace(args.Path)
+			if p == "" {
+				view := tb.State.View(0)
+				if view == "" {
+					return "（当前状态为空）", nil
+				}
+				return view, nil
+			}
+			val, node, err := tb.State.Get(p)
+			if err != nil {
+				return "", fmt.Errorf("读取状态失败：%v", err)
+			}
+			unwrapped := state.UnwrapInner(val, node)
+			resp := struct {
+				Path        string              `json:"path"`
+				Value       *state.OrderedValue `json:"value"`
+				Description string              `json:"description,omitempty"`
+				Rule        string              `json:"rule,omitempty"`
+				Extensible  bool                `json:"extensible"`
+			}{
+				Path:  p,
+				Value: unwrapped,
+			}
+			if node != nil {
+				resp.Description = node.Description
+				resp.Rule = node.Rule
+				resp.Extensible = node.Extensible
+			}
+			b, err := json.Marshal(resp)
+			if err != nil {
+				return "", err
+			}
+			return string(b), nil
+		},
+	}
+}
+
+func (tb *Toolbox) statePatchTool() llm.Tool {
+	return llm.Tool{
+		Name:        "state_patch",
+		Description: `按顺序更新当前结构化状态。op 支持 set（设置值）、add（数值增减或数组追加元素）、assign（对象合并或在可增删节点按键赋值）、remove（删除键或数组元素）。示例：{"ops":[{"op":"add","path":"理.好感度","value":5},{"op":"set","path":"理.心情","value":"开心"},{"op":"assign","path":"背包","value":"手电筒"},{"op":"remove","path":"背包","key":"旧钥匙"}]}`,
+		Schema:      json.RawMessage(`{"type":"object","properties":{"ops":{"type":"array","description":"按顺序执行的状态修改操作列表","items":{"type":"object","properties":{"op":{"type":"string","enum":["set","add","assign","remove"],"description":"操作类型"},"path":{"type":"string","description":"目标路径，如 \"理.好感度\" 或 \"背包\""},"key":{"description":"可选键名或下标（assign/remove 等操作时使用）"},"value":{"description":"新值、增量或要追加的内容（任意 JSON 值）"}},"required":["op","path"]}}},"required":["ops"]}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			if tb.State == nil || !tb.State.HasState() {
+				return "", errors.New("当前聊天没有启用结构化状态")
+			}
+			var args struct {
+				Ops []state.PatchOp `json:"ops"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return "", fmt.Errorf("参数格式错误：%v", err)
+			}
+			if len(args.Ops) == 0 {
+				return "", errors.New("ops 不能为空")
+			}
+			results := tb.State.Apply(args.Ops)
+			b, err := json.Marshal(results)
+			if err != nil {
+				return "", err
+			}
+			return string(b), nil
+		},
+	}
+}
+
+func (tb *Toolbox) rollDie(sides int) int {
+	if tb.randIntN != nil {
+		return tb.randIntN(sides) + 1
+	}
+	return rand.IntN(sides) + 1
 }
 
 func truncateRunes(s string, max int) string {

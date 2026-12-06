@@ -147,6 +147,17 @@ func splitDescribedTuple(val *OrderedValue, node *Node) (*OrderedValue, string) 
 	return inner, desc
 }
 
+// Unwrap returns a deep copy of val with any described [value, description] tuples unwrapped.
+func Unwrap(val *OrderedValue, node *Node) *OrderedValue {
+	return unwrapForDisplay(val, node)
+}
+
+// UnwrapInner unwraps nested tuples inside val without unwrapping val itself
+// (for values already returned by GetAt).
+func UnwrapInner(val *OrderedValue, node *Node) *OrderedValue {
+	return unwrapInnerForDisplay(val, node)
+}
+
 func unwrapForDisplay(val *OrderedValue, node *Node) *OrderedValue {
 	if val == nil {
 		return nil

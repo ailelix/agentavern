@@ -65,6 +65,7 @@ type TurnInput struct {
 	ReviewEnabled bool
 	Macros        prompt.Macros
 	State         *WorkingState
+	StateView     string
 }
 
 type stepSummary struct {
@@ -112,6 +113,11 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		})
 	}
 
+	stateView := in.StateView
+	if stateView == "" && in.State != nil {
+		stateView = FormatStatePrompt(in.State)
+	}
+
 	built, err := buildFn(prompt.Input{
 		Character: in.Character,
 		Persona:   in.Persona,
@@ -120,6 +126,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Regex:     in.Regex,
 		Branch:    buildBranch,
 		Memory:    in.Memory,
+		StateView: stateView,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
@@ -144,6 +151,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Character: in.Character,
 		Lore:      in.Lore,
 		Branch:    in.Branch,
+		State:     in.State,
 	}
 	mainTools := tb.MainTurnTools()
 

@@ -403,3 +403,24 @@ func TestBuildAnthropicBreakpointsReplay(t *testing.T) {
 		t.Fatalf("expected NO cache_control on volatile tail (④)")
 	}
 }
+
+func TestBuildPrependsStateViewToTail(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	built, err := Build(Input{
+		Character: ch,
+		Lore: []model.LoreEntry{
+			{ID: 1, Title: "TailLore", Zone: "tail", Constant: true, Enabled: true, Content: "Tail lore content"},
+		},
+		Branch:    []model.Message{{Role: "user", Content: "hi"}},
+		StateView: "【当前状态】\nhp: 100",
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if !strings.HasPrefix(built.Tail, "【当前状态】\nhp: 100") {
+		t.Fatalf("expected StateView at start of tail, got %q", built.Tail)
+	}
+	if !strings.Contains(built.Tail, "Tail lore content") {
+		t.Fatalf("expected existing tail lore preserved, got %q", built.Tail)
+	}
+}

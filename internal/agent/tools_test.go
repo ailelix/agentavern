@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/state"
 )
 
 func TestDiceRollTool(t *testing.T) {
@@ -125,5 +126,59 @@ func TestLoreSearchFallbackAndRead(t *testing.T) {
 	}
 	if !strings.Contains(readOut, "（含模板，3c 前未渲染）") {
 		t.Fatalf("expected EJS note in lore_read, got %q", readOut)
+	}
+}
+
+func TestStateGetAndPatchTools(t *testing.T) {
+	rawVal, err := state.ParseMVUData(`{
+		"好感度": [30, "角色好感"],
+		"背包": [["钥匙", "$__META_EXTENSIBLE__$"], "随身物品"]
+	}`)
+	if err != nil {
+		t.Fatalf("ParseMVUData: %v", err)
+	}
+	data, schema, err := state.FromMVU(rawVal)
+	if err != nil {
+		t.Fatalf("FromMVU: %v", err)
+	}
+	schema.Root.Rule = "好感度每次最多变化 10"
+
+	ws := NewWorkingState(data, schema, nil)
+	tb := &Toolbox{State: ws}
+
+	if got := len(tb.MainTurnTools()); got != 7 {
+		t.Fatalf("expected 7 MainTurnTools when State active, got %d", got)
+	}
+	if got := len((&Toolbox{}).MainTurnTools()); got != 5 {
+		t.Fatalf("expected 5 MainTurnTools when no State, got %d", got)
+	}
+
+	fullOut, err := tb.stateGetTool().Execute(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("state_get empty failed: %v", err)
+	}
+	if !strings.Contains(fullOut, "好感度: 30") {
+		t.Fatalf("expected full state view, got %q", fullOut)
+	}
+
+	patchOut, err := tb.statePatchTool().Execute(context.Background(), json.RawMessage(`{"ops":[{"op":"add","path":"好感度","value":5},{"op":"assign","path":"背包","value":"手电筒"}]}`))
+	if err != nil {
+		t.Fatalf("state_patch failed: %v", err)
+	}
+	if !strings.Contains(patchOut, `"OK":true`) {
+		t.Fatalf("expected ok patch results, got %q", patchOut)
+	}
+
+	getOut, err := tb.stateGetTool().Execute(context.Background(), json.RawMessage(`{"path":"好感度"}`))
+	if err != nil {
+		t.Fatalf("state_get 好感度 failed: %v", err)
+	}
+	if !strings.Contains(getOut, `"value":35`) || !strings.Contains(getOut, `"description":"角色好感"`) {
+		t.Fatalf("unexpected state_get response: %q", getOut)
+	}
+
+	promptBlock := FormatStatePrompt(ws)
+	if !strings.Contains(promptBlock, "【当前状态】\n好感度: 30") || !strings.Contains(promptBlock, "【状态更新规则】\n好感度每次最多变化 10") || !strings.Contains(promptBlock, "先调用 state_patch 再写正文") {
+		t.Fatalf("unexpected FormatStatePrompt (should show turn-initial state 30): %q", promptBlock)
 	}
 }

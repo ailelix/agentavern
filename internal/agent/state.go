@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"sync"
 
 	"github.com/ailelix/AgenTavern/internal/state"
@@ -98,4 +99,25 @@ func (ws *WorkingState) MarshalData() ([]byte, error) {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	return json.Marshal(ws.Data)
+}
+
+// FormatStatePrompt builds the initial-state tail section injected at the start of ④.
+// Returns an empty string when ws has no state schema.
+func FormatStatePrompt(ws *WorkingState) string {
+	if !ws.HasState() {
+		return ""
+	}
+	view := ws.InitialView(4000)
+	if view == "" {
+		view = "（空）"
+	}
+	var parts []string
+	parts = append(parts, "【当前状态】\n"+view)
+	if ws.Schema.Root != nil {
+		if rule := strings.TrimSpace(ws.Schema.Root.Rule); rule != "" {
+			parts = append(parts, "【状态更新规则】\n"+rule)
+		}
+	}
+	parts = append(parts, "本轮如有状态变化，先调用 state_patch 再写正文。")
+	return strings.Join(parts, "\n\n")
 }
