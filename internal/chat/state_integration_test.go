@@ -381,3 +381,61 @@ func TestCreateChatGreetingEJSRendered(t *testing.T) {
 		t.Fatalf("expected rendered greeting in DB, got %q", msg.Content)
 	}
 }
+
+func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	// Build two older turns before the final turn, without triggering compaction.
+	u1 := &model.Message{ChatID: chatObj.ID, ParentID: chatObj.CurrentLeafID, Role: "user", Content: model.LongText(strings.Repeat("古", 120)), Status: "committed"}
+	_ = st.AppendMessage(ctx, u1)
+	a1 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: model.LongText(strings.Repeat("早", 120)), Status: "committed"}
+	_ = st.AppendMessage(ctx, a1)
+
+	// Measure base context size (prefix + greeting + current turn) by setting max_context_tokens
+	// tighter than total with u1+a1, forcing u1+a1 to be dropped temporarily from ③.
+	_ = st.PutSetting(ctx, store.SettingMaxContextTokens, "300")
+
+	var capturedMsgs []llm.Message
+	svc.run = func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		if len(capturedMsgs) == 0 {
+			capturedMsgs = req.Messages
+		}
+		ch := make(chan llm.Event, 2)
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventText, Text: "Short answer."}
+			ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return ch, nil
+	}
+
+	evCh, err := svc.Send(ctx, chatObj.ID, "最新问题")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	msg := drainDoneMessage(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	for _, m := range capturedMsgs {
+		for _, p := range m.Parts {
+			if strings.Contains(p.Text, "古古古") || strings.Contains(p.Text, "早早早") {
+				t.Fatalf("expected oldest turn temporarily dropped from ③ request, still saw %q", p.Text)
+			}
+		}
+	}
+
+	// Database still holds every turn intact.
+	branch, err := st.Branch(ctx, msg.ID)
+	if err != nil {
+		t.Fatalf("Branch: %v", err)
+	}
+	if len(branch) != 5 {
+		t.Fatalf("expected all 5 messages preserved in DB branch, got %d", len(branch))
+	}
+}
