@@ -103,7 +103,11 @@ func (tb *Toolbox) loreSearchTool() llm.Tool {
 			var hits []string
 			var allTitles []string
 			for _, e := range tb.Lore {
-				if !e.Enabled {
+				pt := prompt.ParsePT(e.Title, e.Content)
+				if pt.Render || pt.Initial || pt.OnlyPreload || pt.DontActivate {
+					continue
+				}
+				if !(e.Enabled || pt.AlwaysEnabled) {
 					continue
 				}
 				if len(allTitles) < maxLoreFallbackTitles {
@@ -114,7 +118,7 @@ func (tb *Toolbox) loreSearchTool() llm.Tool {
 				}
 				if loreMatches(e, q) {
 					if len(hits) < maxLoreSearchResults {
-						hits = append(hits, fmt.Sprintf("[%d] %s：%s", e.ID, e.Title, truncateRunes(e.Content, 80)))
+						hits = append(hits, fmt.Sprintf("[%d] %s：%s", e.ID, e.Title, truncateRunes(pt.Body, 80)))
 					}
 				}
 			}

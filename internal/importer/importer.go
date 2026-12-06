@@ -13,6 +13,8 @@ import (
 	"github.com/ailelix/AgenTavern/internal/assets"
 	"github.com/ailelix/AgenTavern/internal/importer/st"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
+	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
@@ -209,6 +211,14 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 		rb.addWarning("角色卡包含自定义脚本，运行前端脚本存在同源权限风险")
 	}
 
+	// PT [InitialVariables] / @@initial_variables for non-MVU cards.
+	if ptTpl, ptWarns := processPTInitialVariables(loreEntries, mvuRes.MVUReport != nil); len(ptWarns) > 0 || ptTpl != nil {
+		rb.addWarnings(ptWarns...)
+		if ptTpl != nil && mvuRes.StateTemplate == nil {
+			mvuRes.StateTemplate = ptTpl
+		}
+	}
+
 	// Scan card text fields and non-initvar lore entries for macros / EJS.
 	scanField := func(loc, val string) string {
 		out, _, hits := ProcessTextMacros(loc, val)
@@ -227,7 +237,7 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 	card.PostHistoryInstructions = scanField("角色卡:历史后指令", card.PostHistoryInstructions)
 
 	for i := range loreEntries {
-		if loreEntries[i].MVURole == "initvar" {
+		if loreEntries[i].MVURole == "initvar" || prompt.ParsePT(loreEntries[i].Title, loreEntries[i].Content).Initial {
 			continue
 		}
 		out, hasEJS, hits := ProcessTextMacros("世界书:"+loreEntries[i].Title, loreEntries[i].Content)
@@ -444,4 +454,38 @@ func toModelRegexScripts(scope string, ownerID uint64, in []st.RegexScript) []mo
 		}
 	}
 	return out
+}
+
+func processPTInitialVariables(entries []model.LoreEntry, isMVU bool) (*model.StateTemplate, []string) {
+	var merged *state.OrderedValue
+	var warnings []string
+
+	for i := range entries {
+		pt := prompt.ParsePT(entries[i].Title, entries[i].Content)
+		if !pt.Initial {
+			continue
+		}
+		entries[i].Enabled = false
+		if isMVU {
+			continue
+		}
+		parsed, err := state.ParseMVUData(pt.Body)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("解析 [InitialVariables] 条目 %q 失败: %v", entries[i].Title, err))
+			continue
+		}
+		merged = state.MergeOrdered(merged, parsed)
+	}
+	if isMVU || merged == nil {
+		return nil, warnings
+	}
+	initialBytes, err := json.Marshal(merged)
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("序列化 [InitialVariables] 失败: %v", err))
+		return nil, warnings
+	}
+	return &model.StateTemplate{
+		Schema:  state.Infer(merged),
+		Initial: model.LongText(initialBytes),
+	}, warnings
 }

@@ -1,4 +1,4 @@
-package prompt
+package prompt_test
 
 import (
 	"context"
@@ -24,6 +24,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
@@ -124,7 +125,7 @@ func TestBuildOrderingInvariant(t *testing.T) {
 		{Role: "assistant", Content: "Turn 1 assistant", ToolEvents: model.LongText(toolEventsJSON)},
 		{Role: "user", Content: "Turn 2 user"},
 	}
-	built1, err := Build(Input{
+	built1, err := prompt.Build(prompt.Input{
 		Character: ch,
 		Persona:   &model.Persona{Name: "Tester", Description: "A curious reader."},
 		Preset:    presetEntries,
@@ -140,7 +141,7 @@ func TestBuildOrderingInvariant(t *testing.T) {
 		model.Message{Role: "assistant", Content: "Turn 2 assistant"},
 		model.Message{Role: "user", Content: "Turn 3 user"},
 	)
-	built2, err := Build(Input{
+	built2, err := prompt.Build(prompt.Input{
 		Character: ch,
 		Persona:   &model.Persona{Name: "Tester", Description: "A curious reader."},
 		Preset:    presetEntries,
@@ -222,7 +223,7 @@ func TestBuildMarkerPlacement(t *testing.T) {
 		{Identifier: "c", Name: "C", Content: "ENTRY_C", Enabled: true, Order: 4, Zone: "after"},
 	}
 
-	built, err := Build(Input{
+	built, err := prompt.Build(prompt.Input{
 		Character: ch,
 		Preset:    preset,
 		Branch:    []model.Message{{Role: "user", Content: "hi"}},
@@ -263,7 +264,7 @@ func TestBuildSkipsEJSInPrefix(t *testing.T) {
 		{Identifier: "chatHistory", Enabled: true, Marker: true, Order: 4, Zone: "before"},
 	}
 
-	built, err := Build(Input{
+	built, err := prompt.Build(prompt.Input{
 		Character: ch,
 		Preset:    preset,
 		Lore:      lore,
@@ -285,7 +286,7 @@ func TestBuildSkipsEJSInPrefix(t *testing.T) {
 
 func TestBuildStartNewChatWhenGreetingFirst(t *testing.T) {
 	ch := &model.Character{Name: "Alice"}
-	built, err := Build(Input{
+	built, err := prompt.Build(prompt.Input{
 		Character: ch,
 		Branch: []model.Message{
 			{Role: "assistant", Content: "Hello {{user}}!"},
@@ -300,7 +301,7 @@ func TestBuildStartNewChatWhenGreetingFirst(t *testing.T) {
 	if len(built.Request.Messages) != 4 {
 		t.Fatalf("expected 4 messages, got %d: %+v", len(built.Request.Messages), built.Request.Messages)
 	}
-	if built.Request.Messages[1].Role != "user" || built.Request.Messages[1].Parts[0].Text != StartNewChatPrompt {
+	if built.Request.Messages[1].Role != "user" || built.Request.Messages[1].Parts[0].Text != prompt.StartNewChatPrompt {
 		t.Fatalf("expected StartNewChatPrompt at index 1, got %+v", built.Request.Messages[1])
 	}
 	if built.Request.Messages[2].Parts[0].Text != "Hello User!" {
@@ -310,7 +311,7 @@ func TestBuildStartNewChatWhenGreetingFirst(t *testing.T) {
 
 func TestBuildMemorySummaryPart(t *testing.T) {
 	ch := &model.Character{Name: "Alice"}
-	built, err := Build(Input{
+	built, err := prompt.Build(prompt.Input{
 		Character: ch,
 		Memory: &model.MemoryVersion{
 			Abstract: "Summary so far.",
@@ -336,7 +337,7 @@ func TestBuildMemorySummaryPart(t *testing.T) {
 func TestBuildAnthropicBreakpointsReplay(t *testing.T) {
 	ch, presetEntries, loreEntries, allRx := importCleanSamplesForTest(t)
 
-	built, err := Build(Input{
+	built, err := prompt.Build(prompt.Input{
 		Character: ch,
 		Persona:   &model.Persona{Name: "Tester"},
 		Preset:    presetEntries,
@@ -408,7 +409,7 @@ func TestBuildAnthropicBreakpointsReplay(t *testing.T) {
 
 func TestBuildPrependsStateViewToTail(t *testing.T) {
 	ch := &model.Character{Name: "Alice"}
-	built, err := Build(Input{
+	built, err := prompt.Build(prompt.Input{
 		Character: ch,
 		Lore: []model.LoreEntry{
 			{ID: 1, Title: "TailLore", Zone: "tail", Constant: true, Enabled: true, Content: "Tail lore content"},
@@ -463,7 +464,7 @@ func TestBuildDynamicEJSLoreRelocatedAndUpdates(t *testing.T) {
 		},
 	}
 
-	buildForScore := func(score int) Built {
+	buildForScore := func(score int) prompt.Built {
 		r, err := ejs.NewRenderer(ejs.Env{
 			Message: map[string]any{
 				"stat_data": map[string]any{
@@ -474,7 +475,7 @@ func TestBuildDynamicEJSLoreRelocatedAndUpdates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRenderer: %v", err)
 		}
-		built, err := Build(Input{
+		built, err := prompt.Build(prompt.Input{
 			Character: ch,
 			Lore:      lore,
 			Branch:    []model.Message{{Role: "user", Content: "hi"}},
@@ -523,7 +524,7 @@ func TestBuildMacroIntegration(t *testing.T) {
 		{ID: 3, Identifier: "hist", Name: "Hist", Enabled: true, Marker: true, Order: 2, Zone: "before"},
 	}
 
-	buildRound := func(branch []model.Message, hp int) Built {
+	buildRound := func(branch []model.Message, hp int) prompt.Built {
 		statData, err := state.ParseJSON([]byte(fmt.Sprintf(`{"hp":[%d,"生命值"],"mood":"calm"}`, hp)))
 		if err != nil {
 			t.Fatalf("ParseJSON: %v", err)
@@ -544,7 +545,7 @@ func TestBuildMacroIntegration(t *testing.T) {
 				Content:  "状态:\n{{format_message_variable::stat_data}}",
 			},
 		}
-		b, err := Build(Input{
+		b, err := prompt.Build(prompt.Input{
 			Character: ch,
 			Preset:    preset,
 			Lore:      lore,
@@ -600,5 +601,108 @@ func TestBuildMacroIntegration(t *testing.T) {
 	}
 	if !strings.Contains(b2.Tail, "- 45") || strings.Contains(b2.Tail, "- 80") {
 		t.Fatalf("expected updated YAML state (45) in ④ tail on next round, got:\n%s", b2.Tail)
+	}
+}
+
+func TestPTTier2WorldinfoOrchestration(t *testing.T) {
+	ch := &model.Character{
+		Name:                    "Alice",
+		PostHistoryInstructions: "PHI_END",
+	}
+	lore := []model.LoreEntry{
+		{
+			ID:       1,
+			Title:    "PreloadDefs",
+			Zone:     "prefix",
+			Constant: true,
+			Enabled:  true,
+			Content:  "@@only_preload\n<% define('greetHelper', function(n) { return 'Hi,' + n + ',hp=' + this.getvar('hp'); }); %>",
+		},
+		{
+			ID:        2,
+			SourceUID: 202,
+			Title:     "HiddenTarget_Beta",
+			Zone:      "search",
+			Enabled:   false,
+			Content:   "@@dont_activate\nSecret:<%= who %>",
+		},
+		{
+			ID:       3,
+			Title:    "CondTrue",
+			Zone:     "prefix",
+			Constant: true,
+			Enabled:  true,
+			Content:  "@@if getvar('hp') > 50\nCOND_YES",
+		},
+		{
+			ID:       4,
+			Title:    "CondFalse",
+			Zone:     "tail",
+			Constant: true,
+			Enabled:  true,
+			Content:  "@@if getvar('hp') < 10\nCOND_NO",
+		},
+		{
+			ID:       5,
+			Title:    "GenBefore",
+			Zone:     "tail",
+			Constant: true,
+			Enabled:  true,
+			Content:  "@@generate_before\nBEFORE_FOUR",
+		},
+		{
+			ID:       6,
+			Title:    "GenAfter",
+			Zone:     "prefix",
+			Constant: true,
+			Enabled:  true,
+			Content:  "@@generate_after\nAFTER_FOUR",
+		},
+		{
+			ID:       7,
+			Title:    "GetWICaller",
+			Zone:     "tail",
+			Constant: true,
+			Enabled:  true,
+			Content:  "<%- greetHelper('Bob') %>|<%- await getwi(202, {who:'UID'}) %>|<%- await getwi('MainBook', 'HiddenTarget_Beta', {who:'TITLE'}) %>|<%- await getwi(/^HiddenTarget_/, {who:'RE'}) %>",
+		},
+	}
+
+	r, err := ejs.NewRenderer(ejs.Env{
+		Message: map[string]any{"hp": 80},
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	built, err := prompt.Build(prompt.Input{
+		Character:    ch,
+		Lore:         lore,
+		LorebookName: "MainBook",
+		StateView:    "STATE_VIEW",
+		Branch:       []model.Message{{Role: "user", Content: "hi"}},
+		Renderer:     r,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	// @@only_preload and @@if entries must not appear in ① prefix.
+	if strings.Contains(built.Prefix, "PreloadDefs") || strings.Contains(built.Prefix, "COND_YES") || strings.Contains(built.Prefix, "AFTER_FOUR") {
+		t.Fatalf("unexpected PT entry in ① prefix:\n%s", built.Prefix)
+	}
+	if !strings.Contains(built.Tail, "COND_YES") || strings.Contains(built.Tail, "COND_NO") {
+		t.Fatalf("unexpected @@if filtering in ④ tail:\n%s", built.Tail)
+	}
+	if !strings.Contains(built.Tail, "Hi,Bob,hp=80|Secret:UID|Secret:TITLE|Secret:RE") {
+		t.Fatalf("unexpected getwi / preload define output in ④ tail:\n%s", built.Tail)
+	}
+
+	idxBefore := strings.Index(built.Tail, "BEFORE_FOUR")
+	idxState := strings.Index(built.Tail, "STATE_VIEW")
+	idxPHI := strings.Index(built.Tail, "PHI_END")
+	idxAfter := strings.Index(built.Tail, "AFTER_FOUR")
+	if !(idxBefore >= 0 && idxBefore < idxState && idxState < idxPHI && idxPHI < idxAfter) {
+		t.Fatalf("unexpected ④ order (before=%d state=%d phi=%d after=%d) in:\n%s", idxBefore, idxState, idxPHI, idxAfter, built.Tail)
 	}
 }

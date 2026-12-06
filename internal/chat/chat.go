@@ -193,12 +193,30 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 
 	if greetingText != "" {
 		if strings.Contains(greetingText, "<%") {
-			renderFn, rErr := s.buildRenderer(ctx, ch.ID, chat.ID, initStateData, nil)
+			var lbName string
+			var lore []model.LoreEntry
+			if ch.LorebookID != nil {
+				if lb, lbErr := s.store.GetLorebook(ctx, *ch.LorebookID); lbErr == nil {
+					lbName = lb.Name
+				}
+				lore, _ = s.store.ListLoreEntries(ctx, *ch.LorebookID)
+			}
+			userName := "User"
+			if resolvedPersonaID != nil {
+				if p, pErr := s.store.GetPersona(ctx, *resolvedPersonaID); pErr == nil && p.Name != "" {
+					userName = p.Name
+				}
+			}
+			renderer, rErr := s.buildRenderer(ctx, ch.ID, chat.ID, userName, ch.Name, initStateData, nil)
 			if rErr != nil {
 				s.log.Warn("init greeting ejs renderer failed", "chat_id", chat.ID, "err", rErr)
 				greetingText = ""
 			} else {
-				rendered, rErr := renderFn(greetingText)
+				if len(lore) > 0 {
+					rt := prompt.NewPTRuntime(renderer, lbName, lore, prompt.StaticMacros{Char: ch.Name, User: userName})
+					rt.RunPreload()
+				}
+				rendered, rErr := renderer.Render(greetingText)
 				if rErr != nil {
 					s.log.Warn("render greeting ejs failed", "chat_id", chat.ID, "greeting", greeting, "err", rErr)
 					greetingText = ""
@@ -389,7 +407,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderFn, err := s.buildRenderer(ctx, turnCtx.char.ID, targetMsg.ChatID, initData, branch)
+	renderer, err := s.buildRenderer(ctx, turnCtx.char.ID, targetMsg.ChatID, turnCtx.macros.User, turnCtx.char.Name, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -408,6 +426,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Persona:      turnCtx.persona,
 			Preset:       turnCtx.preset,
 			Lore:         turnCtx.lore,
+			LorebookName: turnCtx.lorebookName,
 			Regex:        turnCtx.regexes,
 			Branch:       branch,
 			PromptBranch: rawWindow,
@@ -419,7 +438,8 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Macros:       turnCtx.macros,
 			Model:        turnCtx.conn.Model,
 			StateView:    agent.FormatStatePrompt(ws),
-			Render:       renderFn,
+			Render:       renderer.Render,
+			Renderer:     renderer,
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
 		})
@@ -497,21 +517,23 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		if ws != nil && ws.HasState() {
 			initData = ws.InitialData
 		}
-		renderFn, err := s.buildRenderer(genCtx, tc.char.ID, tc.chat.ID, initData, envBranch)
+		renderer, err := s.buildRenderer(genCtx, tc.char.ID, tc.chat.ID, tc.macros.User, tc.char.Name, initData, envBranch)
 		if err != nil {
 			return "", err
 		}
 		built, err := s.resolveBuildFunc()(prompt.Input{
-			Character: tc.char,
-			Persona:   tc.persona,
-			Preset:    tc.preset,
-			Lore:      tc.lore,
-			Regex:     tc.regexes,
-			Branch:    rawWindow,
-			Memory:    activeMem,
-			StateView: agent.FormatStatePrompt(ws),
-			Model:     tc.conn.Model,
-			Render:    renderFn,
+			Character:    tc.char,
+			Persona:      tc.persona,
+			Preset:       tc.preset,
+			Lore:         tc.lore,
+			LorebookName: tc.lorebookName,
+			Regex:        tc.regexes,
+			Branch:       rawWindow,
+			Memory:       activeMem,
+			StateView:    agent.FormatStatePrompt(ws),
+			Model:        tc.conn.Model,
+			Render:       renderer.Render,
+			Renderer:     renderer,
 		})
 		if err != nil {
 			return "", fmt.Errorf("build prompt: %w", err)
@@ -585,6 +607,7 @@ type turnContext struct {
 	persona          *model.Persona
 	preset           []model.PresetEntry
 	lore             []model.LoreEntry
+	lorebookName     string
 	regexes          []model.RegexScript
 	conn             *model.Connection
 	bgConn           *model.Connection
@@ -625,7 +648,11 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 	}
 
 	var lore []model.LoreEntry
+	var lorebookName string
 	if char.LorebookID != nil {
+		if lb, lbErr := s.store.GetLorebook(ctx, *char.LorebookID); lbErr == nil {
+			lorebookName = lb.Name
+		}
 		lore, err = s.store.ListLoreEntries(ctx, *char.LorebookID)
 		if err != nil {
 			return nil, fmt.Errorf("load lore entries: %w", err)
@@ -693,6 +720,7 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		persona:          persona,
 		preset:           presetEntries,
 		lore:             lore,
+		lorebookName:     lorebookName,
 		regexes:          allRegex,
 		conn:             conn,
 		bgConn:           bgConn,
@@ -772,7 +800,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderFn, err := s.buildRenderer(ctx, tc.char.ID, tc.chat.ID, initData, branch)
+	renderer, err := s.buildRenderer(ctx, tc.char.ID, tc.chat.ID, tc.macros.User, tc.char.Name, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -791,6 +819,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Persona:          tc.persona,
 			Preset:           tc.preset,
 			Lore:             tc.lore,
+			LorebookName:     tc.lorebookName,
 			Regex:            tc.regexes,
 			Branch:           branch,
 			PromptBranch:     rawWindow,
@@ -804,7 +833,8 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Model:            tc.conn.Model,
 			State:            ws,
 			StateView:        stateView,
-			Render:           renderFn,
+			Render:           renderer.Render,
+			Renderer:         renderer,
 			OnCommitted: func(c agent.TurnCommit) {
 				runFn := s.resolveRunFunc()
 				if tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
@@ -890,7 +920,7 @@ func (s *Service) loadVarsMap(ctx context.Context, scope string, ownerID uint64)
 	return vars, nil
 }
 
-func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, stateData *state.OrderedValue, branch []model.Message) (func(string) (string, error), error) {
+func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, userName, charName string, stateData *state.OrderedValue, branch []model.Message) (*ejs.Renderer, error) {
 	chatVars, err := s.loadVarsMap(ctx, "chat", chatID)
 	if err != nil {
 		return nil, err
@@ -902,6 +932,11 @@ func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, stat
 	globalVars, err := s.loadVarsMap(ctx, "global", 0)
 	if err != nil {
 		return nil, err
+	}
+
+	var initialVars map[string]any
+	if tpl, tplErr := s.store.GetStateTemplate(ctx, charID); tplErr == nil && strings.TrimSpace(string(tpl.Initial)) != "" {
+		_ = json.Unmarshal([]byte(tpl.Initial), &initialVars)
 	}
 
 	msgEnv := make(map[string]any)
@@ -925,14 +960,17 @@ func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, stat
 		Chat:      chatVars,
 		Character: charVars,
 		Global:    globalVars,
+		Initial:   initialVars,
 		Messages:  envMsgs,
 		ChatID:    chatID,
 		Now:       time.Now(),
+		UserName:  userName,
+		CharName:  charName,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init ejs renderer: %w", err)
 	}
-	return renderer.Render, nil
+	return renderer, nil
 }
 
 func (s *Service) loadActiveMemory(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {

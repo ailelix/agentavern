@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
 )
 
 func TestScanKeywordsHitDedupLimitCase(t *testing.T) {
@@ -56,5 +58,59 @@ func TestScanKeywordsHitDedupLimitCase(t *testing.T) {
 		if step.Calls[i].ID != want || step.Results[i].CallID != want || step.Calls[i].Name != "lore_read" {
 			t.Errorf("hit[%d] = call:%s res:%s, want %s", i, step.Calls[i].ID, step.Results[i].CallID, want)
 		}
+	}
+}
+
+func TestScanKeywordsWithPTPreprocessingAndActiveWI(t *testing.T) {
+	lore := []model.LoreEntry{
+		{
+			ID:       10,
+			Title:    "PreCtrl",
+			Zone:     "tail",
+			Constant: true,
+			Enabled:  true,
+			Content:  "@@preprocessing\n<% await activewi('ActiveOnly', true); %>\nrevealed_secret_keyword",
+		},
+		{
+			ID:      11,
+			Title:   "KeywordTriggered",
+			Keys:    []string{"revealed_secret_keyword"},
+			Zone:    "search",
+			Enabled: true,
+			Order:   1,
+			Content: "Triggered by preprocessing",
+		},
+		{
+			ID:      12,
+			Title:   "ActiveOnly",
+			Keys:    []string{"never_matches"},
+			Zone:    "search",
+			Enabled: false, // activewi activates even disabled entries
+			Order:   2,
+			Content: "Activated via activewi",
+		},
+		{
+			ID:      13,
+			Title:   "Blocked",
+			Keys:    []string{"revealed_secret_keyword"},
+			Zone:    "search",
+			Enabled: true,
+			Content: "@@dont_activate\nShould stay hidden",
+		},
+	}
+
+	r, err := ejs.NewRenderer(ejs.Env{})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+	rt := prompt.NewPTRuntime(r, "", lore, prompt.StaticMacros{})
+	branch := []model.Message{{ID: 1, Role: "user", Content: "hi"}}
+
+	step := ScanKeywordsWithPT(branch, lore, prompt.StaticMacros{}, r.Render, rt)
+	if step == nil || len(step.Results) != 2 {
+		t.Fatalf("expected 2 pseudo-calls (keyword from preprocessing + activewi), got %+v", step)
+	}
+	if step.Results[0].Output != "Triggered by preprocessing" || step.Results[1].Output != "Activated via activewi" {
+		t.Fatalf("unexpected outputs: %+v", step.Results)
 	}
 }

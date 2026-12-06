@@ -29,8 +29,20 @@ func ScanKeywordsWithRender(branch []model.Message, lore []model.LoreEntry, rend
 
 // ScanKeywordsWithMacros behaves like ScanKeywordsWithRender and expands static/dynamic macros before EJS rendering.
 func ScanKeywordsWithMacros(branch []model.Message, lore []model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error)) *llm.ToolStep {
+	return ScanKeywordsWithPT(branch, lore, macros, render, nil)
+}
+
+// ScanKeywordsWithPT executes PT preprocessing, scans keywords (including preprocessing output),
+// evaluates @@if, and merges activewi activations into a synthetic lore_read ToolStep.
+func ScanKeywordsWithPT(branch []model.Message, lore []model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), ptRT *prompt.PTRuntime) *llm.ToolStep {
 	if len(branch) == 0 || len(lore) == 0 {
 		return nil
+	}
+
+	var preText string
+	if ptRT != nil {
+		ptRT.RunPreload()
+		preText = ptRT.RunPreprocessing()
 	}
 
 	lastMsg := branch[len(branch)-1]
@@ -40,37 +52,91 @@ func ScanKeywordsWithMacros(branch []model.Message, lore []model.LoreEntry, macr
 		scanBuf.WriteByte('\n')
 	}
 	scanBuf.WriteString(string(lastMsg.Content))
-	scanText := strings.ToLower(scanBuf.String())
-	if strings.TrimSpace(scanText) == "" {
-		return nil
+	if strings.TrimSpace(preText) != "" {
+		scanBuf.WriteByte('\n')
+		scanBuf.WriteString(preText)
 	}
+	scanText := strings.ToLower(scanBuf.String())
 
 	alreadyLoaded := CollectLoadedLoreIDs(branch)
 
 	var matched []model.LoreEntry
-	for _, e := range lore {
-		if !e.Enabled || e.Constant || e.Zone != "search" {
-			continue
-		}
-		if alreadyLoaded[e.ID] {
-			continue
-		}
-		if anyKeyHit(scanText, e.Keys) {
+	matchedIDs := make(map[uint64]bool)
+
+	if strings.TrimSpace(scanText) != "" {
+		for i, e := range lore {
+			pt := ptMetaFor(ptRT, i, e)
+			if pt.Render || pt.Initial || pt.OnlyPreload || pt.DontActivate || pt.Activate || e.Constant {
+				continue
+			}
+			if pt.Inject != nil || pt.Generate.Mode == "index" || pt.Generate.Mode == "regex" {
+				continue
+			}
+			if !(e.Enabled || pt.AlwaysEnabled) || e.Zone != "search" {
+				continue
+			}
+			if alreadyLoaded[e.ID] {
+				continue
+			}
+			if !anyKeyHit(scanText, e.Keys) {
+				continue
+			}
+			if pt.IfExpr != "" && (ptRT == nil || !ptRT.EvalIf(i)) {
+				continue
+			}
+			if pt.GenerateBefore || pt.GenerateAfter {
+				if ptRT != nil && e.ID > 0 {
+					ptRT.MarkActivated(e.ID)
+				}
+				continue
+			}
 			matched = append(matched, e)
+			if e.ID > 0 {
+				matchedIDs[e.ID] = true
+			}
 		}
-	}
-	if len(matched) == 0 {
-		return nil
+		sort.SliceStable(matched, func(i, j int) bool {
+			if matched[i].Order != matched[j].Order {
+				return matched[i].Order < matched[j].Order
+			}
+			return matched[i].ID < matched[j].ID
+		})
+		if len(matched) > maxKeywordHits {
+			matched = matched[:maxKeywordHits]
+			matchedIDs = make(map[uint64]bool, len(matched))
+			for _, m := range matched {
+				if m.ID > 0 {
+					matchedIDs[m.ID] = true
+				}
+			}
+		}
 	}
 
-	sort.SliceStable(matched, func(i, j int) bool {
-		if matched[i].Order != matched[j].Order {
-			return matched[i].Order < matched[j].Order
+	if ptRT != nil {
+		for _, id := range ptRT.ActivatedIDs() {
+			if alreadyLoaded[id] || matchedIDs[id] {
+				continue
+			}
+			for i, e := range lore {
+				if e.ID != id {
+					continue
+				}
+				pt := ptMetaFor(ptRT, i, e)
+				if pt.DontActivate || pt.Render || pt.Initial || pt.OnlyPreload || pt.GenerateBefore || pt.GenerateAfter {
+					break
+				}
+				if pt.IfExpr != "" && !ptRT.EvalIf(i) {
+					break
+				}
+				matched = append(matched, e)
+				matchedIDs[id] = true
+				break
+			}
 		}
-		return matched[i].ID < matched[j].ID
-	})
-	if len(matched) > maxKeywordHits {
-		matched = matched[:maxKeywordHits]
+	}
+
+	if len(matched) == 0 {
+		return nil
 	}
 
 	step := &llm.ToolStep{
@@ -96,14 +162,17 @@ func ScanKeywordsWithMacros(branch []model.Message, lore []model.LoreEntry, macr
 	return step
 }
 
-func renderLoreEntryWithMacros(e model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), annotateUnrendered bool) string {
-	if e.ID > 0 {
-		macros.Source = fmt.Sprintf("lore:%d", e.ID)
-	} else {
-		macros.Source = "lore:" + e.Title
+func ptMetaFor(rt *prompt.PTRuntime, idx int, e model.LoreEntry) prompt.PTMeta {
+	if rt != nil {
+		return rt.MetaAt(idx)
 	}
-	out := prompt.ExpandMacros(e.Content, macros)
-	if !(e.HasEJS || strings.Contains(out, "<%")) {
+	return prompt.ParsePT(e.Title, e.Content)
+}
+
+func renderLoreEntryWithMacros(e model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), annotateUnrendered bool) string {
+	pt := prompt.ParsePT(e.Title, e.Content)
+	out, isEJS := prompt.PrepareLoreTemplate(e, pt, macros)
+	if !isEJS {
 		return out
 	}
 	if render == nil {

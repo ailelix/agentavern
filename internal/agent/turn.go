@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -65,9 +66,10 @@ type TurnInput struct {
 	Chat          *model.Chat
 	Character     *model.Character
 	Persona       *model.Persona
-	Preset        []model.PresetEntry
-	Lore          []model.LoreEntry
-	Regex         []model.RegexScript
+	Preset           []model.PresetEntry
+	Lore             []model.LoreEntry
+	LorebookName     string
+	Regex            []model.RegexScript
 	Branch           []model.Message // full branch from root to parent (used for history_* tools)
 	PromptBranch     []model.Message // raw window slice for ③ context; defaults to Branch when nil
 	Memory           *model.MemoryVersion
@@ -81,6 +83,7 @@ type TurnInput struct {
 	State            *WorkingState
 	StateView        string
 	Render           func(tpl string) (string, error)
+	Renderer         *ejs.Renderer
 	OnCommitted      func(TurnCommit)
 }
 
@@ -124,14 +127,23 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		staticMacros.User = in.Macros.User
 	}
 
-	// Step 1: Keyword scan and synthetic step 0 pseudo-call placeholder for prompt.Build.
+	renderFn := in.Render
+	if renderFn == nil && in.Renderer != nil {
+		renderFn = in.Renderer.Render
+	}
+	var ptRT *prompt.PTRuntime
+	if in.Renderer != nil {
+		ptRT = prompt.NewPTRuntime(in.Renderer, in.LorebookName, in.Lore, staticMacros)
+	}
+
+	// Step 1: Keyword scan (with PT preload/preprocessing/activewi) and synthetic step 0 pseudo-call placeholder.
 	var retainedSteps []llm.ToolStep
 	rawWindow := in.Branch
 	if in.PromptBranch != nil {
 		rawWindow = in.PromptBranch
 	}
 	var kwPlaceholder *model.Message
-	if kwStep := ScanKeywordsWithMacros(in.Branch, in.Lore, staticMacros, in.Render); kwStep != nil {
+	if kwStep := ScanKeywordsWithPT(in.Branch, in.Lore, staticMacros, renderFn, ptRT); kwStep != nil {
 		retainedSteps = append(retainedSteps, *kwStep)
 		kwJSON, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
 		kwPlaceholder = &model.Message{
@@ -155,16 +167,19 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 
 	built, err := buildFn(prompt.Input{
-		Character: in.Character,
-		Persona:   in.Persona,
-		Preset:    in.Preset,
-		Lore:      in.Lore,
-		Regex:     in.Regex,
-		Branch:    makeBuildBranch(rawWindow),
-		Memory:    in.Memory,
-		StateView: stateView,
-		Model:     in.Model,
-		Render:    in.Render,
+		Character:    in.Character,
+		Persona:      in.Persona,
+		Preset:       in.Preset,
+		Lore:         in.Lore,
+		LorebookName: in.LorebookName,
+		Regex:        in.Regex,
+		Branch:       makeBuildBranch(rawWindow),
+		Memory:       in.Memory,
+		StateView:    stateView,
+		Model:        in.Model,
+		Render:       renderFn,
+		Renderer:     in.Renderer,
+		PT:           ptRT,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
@@ -194,16 +209,19 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					"remaining_messages", len(trimmed),
 				)
 				built, err = buildFn(prompt.Input{
-					Character: in.Character,
-					Persona:   in.Persona,
-					Preset:    in.Preset,
-					Lore:      in.Lore,
-					Regex:     in.Regex,
-					Branch:    makeBuildBranch(trimmed),
-					Memory:    in.Memory,
-					StateView: stateView,
-					Model:     in.Model,
-					Render:    in.Render,
+					Character:    in.Character,
+					Persona:      in.Persona,
+					Preset:       in.Preset,
+					Lore:         in.Lore,
+					LorebookName: in.LorebookName,
+					Regex:        in.Regex,
+					Branch:       makeBuildBranch(trimmed),
+					Memory:       in.Memory,
+					StateView:    stateView,
+					Model:        in.Model,
+					Render:       renderFn,
+					Renderer:     in.Renderer,
+					PT:           ptRT,
 				})
 				if err != nil {
 					emit(Event{Kind: "error", Err: fmt.Errorf("rebuild truncated prompt: %w", err)})
@@ -233,7 +251,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Branch:       in.Branch,
 		State:        in.State,
 		StaticMacros: staticMacros,
-		Render:       in.Render,
+		Render:       renderFn,
 	}
 	mainTools := tb.MainTurnTools()
 

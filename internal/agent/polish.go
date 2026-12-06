@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
@@ -32,6 +33,7 @@ type PolishInput struct {
 	Persona      *model.Persona
 	Preset       []model.PresetEntry
 	Lore         []model.LoreEntry
+	LorebookName string
 	Regex        []model.RegexScript
 	Branch       []model.Message // root -> target assistant message (inclusive)
 	PromptBranch []model.Message // raw window slice for ③ context; defaults to Branch when nil
@@ -44,6 +46,7 @@ type PolishInput struct {
 	Model        string
 	StateView    string
 	Render       func(tpl string) (string, error)
+	Renderer     *ejs.Renderer
 }
 
 type polishEdit struct {
@@ -108,16 +111,18 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	})
 
 	built, err := buildFn(prompt.Input{
-		Character: in.Character,
-		Persona:   in.Persona,
-		Preset:    in.Preset,
-		Lore:      in.Lore,
-		Regex:     in.Regex,
-		Branch:    buildBranch,
-		Memory:    in.Memory,
-		StateView: in.StateView,
-		Model:     in.Model,
-		Render:    in.Render,
+		Character:    in.Character,
+		Persona:      in.Persona,
+		Preset:       in.Preset,
+		Lore:         in.Lore,
+		LorebookName: in.LorebookName,
+		Regex:        in.Regex,
+		Branch:       buildBranch,
+		Memory:       in.Memory,
+		StateView:    in.StateView,
+		Model:        in.Model,
+		Render:       in.Render,
+		Renderer:     in.Renderer,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})

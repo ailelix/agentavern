@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -23,22 +24,34 @@ const StartNewChatPrompt = "[Start a new chat]"
 
 // Input supplies all persisted entities needed to assemble a four-layer LLM request.
 type Input struct {
-	Character *model.Character
-	Persona   *model.Persona
-	Preset    []model.PresetEntry
-	Lore      []model.LoreEntry
-	Regex     []model.RegexScript
-	Branch    []model.Message
-	Memory    *model.MemoryVersion
-	StateView string
-	Model     string
-	Render    func(tpl string) (string, error)
+	Character    *model.Character
+	Persona      *model.Persona
+	Preset       []model.PresetEntry
+	Lore         []model.LoreEntry
+	LorebookName string
+	Regex        []model.RegexScript
+	Branch       []model.Message
+	Memory       *model.MemoryVersion
+	StateView    string
+	Model        string
+	Render       func(tpl string) (string, error)
+	Renderer     *ejs.Renderer
+	PT           *PTRuntime
 }
 
 type dynamicSegment struct {
-	label  string
-	raw    string
-	hasEJS bool
+	label       string
+	raw         string
+	hasEJS      bool
+	preRendered bool
+}
+
+type resolvedLore struct {
+	entry     model.LoreEntry
+	pt        PTMeta
+	preText   string
+	hasPre    bool
+	forceTail bool
 }
 
 // Built holds the assembled LLM request along with rendered Prefix and Tail strings for inspection/testing.
@@ -59,14 +72,26 @@ func Build(in Input) (Built, error) {
 		return Built{}, errors.New("prompt: character is nil")
 	}
 
+	if in.Render == nil && in.Renderer != nil {
+		in.Render = in.Renderer.Render
+	}
+
 	baseMacros := StaticMacrosFrom(in.Character, in.Persona, in.Model)
 	macros := Macros{
 		Char: baseMacros.Char,
 		User: baseMacros.User,
 	}
 
-	prefix, dynamicFromPrefix := buildPrefix(in, baseMacros)
-	tail := buildTail(in, dynamicFromPrefix, baseMacros)
+	rt := in.PT
+	if rt == nil && in.Renderer != nil {
+		rt = NewPTRuntime(in.Renderer, in.LorebookName, in.Lore, baseMacros)
+		rt.RunPreload()
+		_ = rt.RunPreprocessing()
+	}
+
+	loreBuckets := classifyLore(in, rt)
+	prefix, dynamicFromPrefix := buildPrefix(in, loreBuckets, baseMacros)
+	tail := buildTail(in, loreBuckets, dynamicFromPrefix, baseMacros)
 
 	sysParts := make([]llm.Part, 0, 2)
 	if prefix != "" {
@@ -117,11 +142,106 @@ func Build(in Input) (Built, error) {
 	}, nil
 }
 
-func loreSource(le model.LoreEntry) string {
-	if le.ID > 0 {
-		return fmt.Sprintf("lore:%d", le.ID)
+type loreBuckets struct {
+	prefixBefore []resolvedLore
+	prefixAfter  []resolvedLore
+	tail         []resolvedLore
+	genBefore    []resolvedLore
+	genAfter     []resolvedLore
+}
+
+func classifyLore(in Input, rt *PTRuntime) loreBuckets {
+	var b loreBuckets
+	for i, e := range in.Lore {
+		var pt PTMeta
+		if rt != nil {
+			pt = rt.MetaAt(i)
+		} else {
+			pt = ParsePT(e.Title, e.Content)
+		}
+		if pt.Render || pt.Initial || pt.OnlyPreload || pt.DontActivate {
+			continue
+		}
+		if pt.Inject != nil || pt.Generate.Mode == "index" || pt.Generate.Mode == "regex" {
+			continue
+		}
+		if !(e.Enabled || pt.AlwaysEnabled) {
+			continue
+		}
+		constant := e.Constant || pt.Activate
+		isGenEdge := pt.GenerateBefore || pt.GenerateAfter
+		if !constant && !(isGenEdge && rt != nil && rt.IsActivated(e.ID)) {
+			continue
+		}
+		if pt.IfExpr != "" {
+			if rt == nil || !rt.EvalIf(i) {
+				continue
+			}
+		}
+
+		rl := resolvedLore{
+			entry:     e,
+			pt:        pt,
+			forceTail: pt.IfExpr != "" || pt.Preprocess,
+		}
+		if pt.Preprocess && rt != nil {
+			if pre, ok := rt.PreprocessedOutput(e.ID); ok {
+				rl.preText = pre
+				rl.hasPre = true
+			}
+		}
+
+		if pt.GenerateBefore {
+			b.genBefore = append(b.genBefore, rl)
+			continue
+		}
+		if pt.GenerateAfter {
+			b.genAfter = append(b.genAfter, rl)
+			continue
+		}
+
+		zone := e.Zone
+		if pt.Activate && zone == "search" {
+			if e.Position == 0 || e.Position == 1 {
+				zone = "prefix"
+			} else {
+				zone = "tail"
+			}
+		}
+		switch zone {
+		case "prefix":
+			if e.Position == 1 {
+				b.prefixAfter = append(b.prefixAfter, rl)
+			} else {
+				b.prefixBefore = append(b.prefixBefore, rl)
+			}
+		case "tail":
+			b.tail = append(b.tail, rl)
+		}
 	}
-	return "lore:" + le.Title
+
+	sortByOrderID := func(s []resolvedLore) {
+		sort.SliceStable(s, func(i, j int) bool {
+			if s[i].entry.Order != s[j].entry.Order {
+				return s[i].entry.Order < s[j].entry.Order
+			}
+			return s[i].entry.ID < s[j].entry.ID
+		})
+	}
+	sortByOrderID(b.prefixBefore)
+	sortByOrderID(b.prefixAfter)
+	sortByOrderID(b.genBefore)
+	sortByOrderID(b.genAfter)
+	sort.SliceStable(b.tail, func(i, j int) bool {
+		if b.tail[i].entry.Position != b.tail[j].entry.Position {
+			return b.tail[i].entry.Position < b.tail[j].entry.Position
+		}
+		if b.tail[i].entry.Order != b.tail[j].entry.Order {
+			return b.tail[i].entry.Order < b.tail[j].entry.Order
+		}
+		return b.tail[i].entry.ID < b.tail[j].entry.ID
+	})
+	return b
 }
 
 func presetSource(e model.PresetEntry) string {
@@ -134,7 +254,7 @@ func presetSource(e model.PresetEntry) string {
 	return "preset:" + e.Identifier
 }
 
-func buildPrefix(in Input, baseMacros StaticMacros) (string, []dynamicSegment) {
+func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros) (string, []dynamicSegment) {
 	var segs []string
 	var dynamic []dynamicSegment
 
@@ -158,11 +278,33 @@ func buildPrefix(in Input, baseMacros StaticMacros) (string, []dynamicSegment) {
 		}
 	}
 
+	appendLore := func(rl resolvedLore) {
+		label := LoreSource(rl.entry)
+		if rl.hasPre {
+			if strings.TrimSpace(rl.preText) != "" {
+				dynamic = append(dynamic, dynamicSegment{label: label, raw: rl.preText, preRendered: true})
+			}
+			return
+		}
+		expanded, isEJS := PrepareLoreTemplate(rl.entry, rl.pt, baseMacros)
+		if strings.TrimSpace(expanded) == "" && !rl.entry.HasEJS {
+			return
+		}
+		if isEJS || rl.forceTail {
+			if in.Render == nil && isEJS {
+				slog.Debug("skipping EJS content in prefix", "source", label)
+			} else {
+				dynamic = append(dynamic, dynamicSegment{label: label, raw: expanded, hasEJS: isEJS})
+			}
+			return
+		}
+		if strings.TrimSpace(expanded) != "" {
+			segs = append(segs, expanded)
+		}
+	}
+
 	appendSeg(strings.TrimSpace(builtinPrompt), "builtin", false)
 	appendSeg(in.Character.SystemPrompt, "char:system_prompt", false)
-
-	wiBefore := collectPrefixLore(in.Lore, 0)
-	wiAfter := collectPrefixLore(in.Lore, 1)
 
 	if len(in.Preset) > 0 {
 		entries := append([]model.PresetEntry(nil), in.Preset...)
@@ -189,12 +331,12 @@ func buildPrefix(in Input, baseMacros StaticMacros) (string, []dynamicSegment) {
 				case "dialogueExamples":
 					appendSeg(in.Character.MesExample, "char:mes_example", false)
 				case "worldInfoBefore":
-					for _, le := range wiBefore {
-						appendSeg(le.Content, loreSource(le), le.HasEJS)
+					for _, rl := range buckets.prefixBefore {
+						appendLore(rl)
 					}
 				case "worldInfoAfter":
-					for _, le := range wiAfter {
-						appendSeg(le.Content, loreSource(le), le.HasEJS)
+					for _, rl := range buckets.prefixAfter {
+						appendLore(rl)
 					}
 				}
 				continue
@@ -206,11 +348,11 @@ func buildPrefix(in Input, baseMacros StaticMacros) (string, []dynamicSegment) {
 		appendSeg(in.Character.Description, "char:description", false)
 		appendSeg(in.Character.Personality, "char:personality", false)
 		appendSeg(in.Character.Scenario, "char:scenario", false)
-		for _, le := range wiBefore {
-			appendSeg(le.Content, loreSource(le), le.HasEJS)
+		for _, rl := range buckets.prefixBefore {
+			appendLore(rl)
 		}
-		for _, le := range wiAfter {
-			appendSeg(le.Content, loreSource(le), le.HasEJS)
+		for _, rl := range buckets.prefixAfter {
+			appendLore(rl)
 		}
 		appendSeg(in.Character.MesExample, "char:mes_example", false)
 	}
@@ -218,28 +360,8 @@ func buildPrefix(in Input, baseMacros StaticMacros) (string, []dynamicSegment) {
 	return strings.Join(segs, "\n\n"), dynamic
 }
 
-func collectPrefixLore(lore []model.LoreEntry, pos int) []model.LoreEntry {
-	var out []model.LoreEntry
-	for _, e := range lore {
-		if !e.Constant || !e.Enabled || e.Zone != "prefix" || e.Position != pos {
-			continue
-		}
-		out = append(out, e)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Order != out[j].Order {
-			return out[i].Order < out[j].Order
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out
-}
-
-func buildTail(in Input, dynamicFromPrefix []dynamicSegment, baseMacros StaticMacros) string {
+func buildTail(in Input, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, baseMacros StaticMacros) string {
 	var segs []string
-	if strings.TrimSpace(in.StateView) != "" {
-		segs = append(segs, in.StateView)
-	}
 
 	appendExpanded := func(expanded string, label string, flaggedEJS bool) {
 		if strings.TrimSpace(expanded) == "" {
@@ -272,30 +394,41 @@ func buildTail(in Input, dynamicFromPrefix []dynamicSegment, baseMacros StaticMa
 		appendExpanded(ExpandMacros(raw, st), label, flaggedEJS)
 	}
 
-	// Dynamic segments relocated from ① in their original ① order (already macro-expanded).
+	appendLore := func(rl resolvedLore) {
+		label := LoreSource(rl.entry)
+		if rl.hasPre {
+			if strings.TrimSpace(rl.preText) != "" {
+				segs = append(segs, rl.preText)
+			}
+			return
+		}
+		expanded, isEJS := PrepareLoreTemplate(rl.entry, rl.pt, baseMacros)
+		appendExpanded(expanded, label, isEJS)
+	}
+
+	// 0. @@generate_before / [GENERATE:BEFORE] entries at the very beginning of ④.
+	for _, rl := range buckets.genBefore {
+		appendLore(rl)
+	}
+
+	if strings.TrimSpace(in.StateView) != "" {
+		segs = append(segs, in.StateView)
+	}
+
+	// Dynamic segments relocated from ① in their original ① order.
 	for _, d := range dynamicFromPrefix {
+		if d.preRendered {
+			if strings.TrimSpace(d.raw) != "" {
+				segs = append(segs, d.raw)
+			}
+			continue
+		}
 		appendExpanded(d.raw, d.label, d.hasEJS)
 	}
 
 	// 1. Constant, enabled, Zone=tail lore entries ordered by Position then Order.
-	var tailLore []model.LoreEntry
-	for _, e := range in.Lore {
-		if !e.Constant || !e.Enabled || e.Zone != "tail" {
-			continue
-		}
-		tailLore = append(tailLore, e)
-	}
-	sort.SliceStable(tailLore, func(i, j int) bool {
-		if tailLore[i].Position != tailLore[j].Position {
-			return tailLore[i].Position < tailLore[j].Position
-		}
-		if tailLore[i].Order != tailLore[j].Order {
-			return tailLore[i].Order < tailLore[j].Order
-		}
-		return tailLore[i].ID < tailLore[j].ID
-	})
-	for _, e := range tailLore {
-		appendSeg(e.Content, loreSource(e), e.HasEJS)
+	for _, rl := range buckets.tail {
+		appendLore(rl)
 	}
 
 	// 2. Enabled non-marker preset entries in after zone.
@@ -314,6 +447,11 @@ func buildTail(in Input, dynamicFromPrefix []dynamicSegment, baseMacros StaticMa
 
 	// 3. Character PostHistoryInstructions.
 	appendSeg(in.Character.PostHistoryInstructions, "char:post_history_instructions", false)
+
+	// 4. @@generate_after / [GENERATE:AFTER] entries at the end of ④.
+	for _, rl := range buckets.genAfter {
+		appendLore(rl)
+	}
 
 	return strings.Join(segs, "\n\n")
 }
