@@ -110,3 +110,11 @@ func (s *Store) UpdateMessageSnapshot(ctx context.Context, messageID uint64, sna
 		Where("id = ?", messageID).
 		Update("state_snapshot_id", snapshotID).Error
 }
+
+// UpdateMessageMemoryVersion updates a message's MemoryVersionID.
+func (s *Store) UpdateMessageMemoryVersion(ctx context.Context, messageID uint64, mvID *uint64) error {
+	return s.db.WithContext(ctx).
+		Model(&model.Message{}).
+		Where("id = ?", messageID).
+		Update("memory_version_id", mvID).Error
+}

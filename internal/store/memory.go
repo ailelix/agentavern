@@ -13,8 +13,18 @@ func (s *Store) SaveMemoryVersion(ctx context.Context, mv *model.MemoryVersion) 
 	return s.db.WithContext(ctx).Create(mv).Error
 }
 
-// LatestMemoryOnBranch walks backwards from leafID along ParentID until it finds a message with MemoryVersionID.
+// LatestMemoryOnBranch walks backwards from leafID along ParentID until it finds a non-Pending MemoryVersion.
 func (s *Store) LatestMemoryOnBranch(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {
+	return s.latestMemoryOnBranch(ctx, leafID, false)
+}
+
+// LatestAnyMemoryOnBranch walks backwards from leafID along ParentID until it finds any MemoryVersion,
+// including Pending incremental versions.
+func (s *Store) LatestAnyMemoryOnBranch(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {
+	return s.latestMemoryOnBranch(ctx, leafID, true)
+}
+
+func (s *Store) latestMemoryOnBranch(ctx context.Context, leafID uint64, includePending bool) (*model.MemoryVersion, error) {
 	db := s.db.WithContext(ctx)
 	seen := make(map[uint64]struct{})
 
@@ -34,7 +44,9 @@ func (s *Store) LatestMemoryOnBranch(ctx context.Context, leafID uint64) (*model
 			if err := db.First(&mv, *m.MemoryVersionID).Error; err != nil {
 				return nil, err
 			}
-			return &mv, nil
+			if includePending || !mv.Pending {
+				return &mv, nil
+			}
 		}
 		if m.ParentID == nil {
 			break

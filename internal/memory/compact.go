@@ -1,0 +1,520 @@
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/state"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+const compactTimeout = 5 * time.Minute
+
+const compactionSystemPrompt = `你是一个剧情长期记忆整理助手。请将上一版结构化记忆与新一段对话原文合并，输出更新后的唯一 JSON 对象（禁止输出任何解释或额外文字）。
+
+编写要求：
+1. 在上一版的基础上【合并更新】，保留仍然有效的旧设定、人物、关系和早期时间线，不要丢失旧信息。
+2. 人物用明确稳定的姓名指代；如果同一人物出现多个称呼、外号或头衔，在对应人物的 traits 中注明。
+3. timeline 按章节组织，每条事件必须带有准确的原消息楼层号 from 和 to（对应消息前的 #楼层 编号，确保 history_read 能读取）。
+4. 若 timeline 中的事件总数超过 60 条，请把最早的几个章节各自合并压缩成一条高层次概括，但必须保留它们完整的起止楼层范围（from 与 to）。
+5. abstract 是「故事至今」的连贯摘要，不超过 1500 字。
+6. 若提示告知「状态中已有道具类字段」，则 items 必须输出为空数组 []。
+
+输出 JSON 固定格式：
+{
+  "abstract": "...",
+  "profiles": [{"name": "", "traits": ""}],
+  "relationships": [{"a": "", "b": "", "relation": ""}],
+  "timeline": [{"chapter": "", "entries": [{"summary": "", "from": 0, "to": 0}]}],
+  "items": [{"name": "", "holder": "", "note": ""}]
+}`
+
+// RunFunc matches llm.Run for dependency injection in tests.
+type RunFunc func(ctx context.Context, conn *model.Connection, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
+
+// Compactor handles background compaction and every-reply incremental memory updates.
+type Compactor struct {
+	store *store.Store
+	log   *slog.Logger
+	run   RunFunc
+}
+
+// NewCompactor creates a Compactor backed by st. If run is nil, llm.Run is used.
+func NewCompactor(st *store.Store, log *slog.Logger, run RunFunc) *Compactor {
+	if log == nil {
+		log = slog.Default()
+	}
+	if run == nil {
+		run = llm.Run
+	}
+	return &Compactor{
+		store: st,
+		log:   log,
+		run:   run,
+	}
+}
+
+// SetRunFunc overrides the LLM runner (primarily for tests).
+func (c *Compactor) SetRunFunc(run RunFunc) {
+	if run == nil {
+		c.run = llm.Run
+		return
+	}
+	c.run = run
+}
+
+// MaybeCompact evaluates the active branch's raw window and compacts chunks whenever
+// raw window tokens exceed raw_window_tokens + compaction_chunk_tokens.
+func MaybeCompact(ctx context.Context, st *store.Store, run RunFunc, chatID uint64) error {
+	return NewCompactor(st, nil, run).MaybeCompact(ctx, chatID)
+}
+
+// ProcessAfterTurn runs after an assistant turn commits:
+// in every_reply mode it saves a Pending memory update on assistantMsgID first,
+// then runs MaybeCompact in both modes.
+func (c *Compactor) ProcessAfterTurn(ctx context.Context, chatID uint64, assistantMsgID uint64) error {
+	mode := c.loadMemoryMode(ctx)
+	if mode == "every_reply" && assistantMsgID > 0 {
+		if err := c.updateEveryReply(ctx, chatID, assistantMsgID); err != nil {
+			return err
+		}
+	}
+	return c.MaybeCompact(ctx, chatID)
+}
+
+// MaybeCompact checks raw window tokens along chatID's current branch and compacts oldest chunks.
+func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
+	ch, err := c.store.GetChat(ctx, chatID)
+	if err != nil {
+		return fmt.Errorf("load chat %d: %w", chatID, err)
+	}
+	if ch.CurrentLeafID == nil {
+		return nil
+	}
+
+	rawLimit := c.loadIntSetting(ctx, store.SettingRawWindowTokens, DefaultRawWindowTokens)
+	chunkTokens := c.loadIntSetting(ctx, store.SettingCompactionChunkTokens, DefaultCompactionChunkTokens)
+	mode := c.loadMemoryMode(ctx)
+
+	branch, err := c.store.Branch(ctx, *ch.CurrentLeafID)
+	if err != nil {
+		return fmt.Errorf("load branch: %w", err)
+	}
+	if len(branch) == 0 {
+		return nil
+	}
+
+	for {
+		committedMem, err := c.latestCommittedMemory(ctx, branch[len(branch)-1].ID)
+		if err != nil {
+			return err
+		}
+
+		raw := RawWindow(branch, committedMem)
+		if EstimateMessagesTokens(raw) <= rawLimit+chunkTokens {
+			return nil
+		}
+
+		end, ok := SelectChunk(raw, chunkTokens)
+		if !ok || end <= 0 {
+			return nil
+		}
+
+		startFloor := len(branch) - len(raw)
+		chunk := raw[:end]
+		anchorMsg := chunk[len(chunk)-1]
+
+		if mode == "every_reply" {
+			promoted, err := c.promotePendingMemory(ctx, chatID, branch[len(branch)-1].ID, anchorMsg.ID)
+			if err != nil {
+				return err
+			}
+			if promoted {
+				continue
+			}
+		}
+
+		if err := c.compactChunkWithLLM(ctx, chatID, committedMem, chunk, startFloor, anchorMsg.ID); err != nil {
+			return err
+		}
+	}
+}
+
+func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assistantMsgID uint64) error {
+	branch, err := c.store.Branch(ctx, assistantMsgID)
+	if err != nil {
+		return fmt.Errorf("load branch for memory_update: %w", err)
+	}
+	if len(branch) == 0 {
+		return nil
+	}
+
+	var prevMem *model.MemoryVersion
+	if len(branch) >= 2 {
+		mv, err := c.store.LatestAnyMemoryOnBranch(ctx, branch[len(branch)-2].ID)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("load previous memory: %w", err)
+		}
+		prevMem = mv
+	}
+
+	// Include the latest turn: preceding user message (if present) + assistantMsg.
+	startIdx := len(branch) - 1
+	if startIdx > 0 && branch[startIdx-1].Role == "user" {
+		startIdx--
+	}
+	turnMsgs := branch[startIdx:]
+
+	doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, assistantMsgID, "memory_update", prevMem, turnMsgs, startIdx)
+	if err != nil {
+		return err
+	}
+
+	mv := &model.MemoryVersion{
+		ChatID:          chatID,
+		AnchorMessageID: assistantMsgID,
+		Pending:         true,
+	}
+	WriteDocument(mv, doc)
+	if err := c.store.SaveMemoryVersion(ctx, mv); err != nil {
+		return fmt.Errorf("save pending memory version: %w", err)
+	}
+	if err := c.store.UpdateMessageMemoryVersion(ctx, assistantMsgID, &mv.ID); err != nil {
+		return fmt.Errorf("link pending memory version: %w", err)
+	}
+	return nil
+}
+
+func (c *Compactor) promotePendingMemory(ctx context.Context, chatID, leafID, anchorMsgID uint64) (bool, error) {
+	latestAny, err := c.store.LatestAnyMemoryOnBranch(ctx, leafID)
+	if errors.Is(err, gorm.ErrRecordNotFound) || latestAny == nil || !latestAny.Pending {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("load latest pending memory: %w", err)
+	}
+
+	promoted := &model.MemoryVersion{
+		ChatID:          chatID,
+		AnchorMessageID: anchorMsgID,
+		Pending:         false,
+		Abstract:        latestAny.Abstract,
+		Profiles:        latestAny.Profiles,
+		Relationships:   latestAny.Relationships,
+		Timeline:        latestAny.Timeline,
+		Items:           latestAny.Items,
+	}
+	if err := c.store.SaveMemoryVersion(ctx, promoted); err != nil {
+		return false, fmt.Errorf("save promoted memory version: %w", err)
+	}
+	if err := c.store.UpdateMessageMemoryVersion(ctx, anchorMsgID, &promoted.ID); err != nil {
+		return false, fmt.Errorf("link promoted memory version: %w", err)
+	}
+	return true, nil
+}
+
+func (c *Compactor) compactChunkWithLLM(ctx context.Context, chatID uint64, prevMem *model.MemoryVersion, chunk []model.Message, startFloor int, anchorMsgID uint64) error {
+	doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, anchorMsgID, "compaction", prevMem, chunk, startFloor)
+	if err != nil {
+		return err
+	}
+
+	mv := &model.MemoryVersion{
+		ChatID:          chatID,
+		AnchorMessageID: anchorMsgID,
+		Pending:         false,
+	}
+	WriteDocument(mv, doc)
+	if err := c.store.SaveMemoryVersion(ctx, mv); err != nil {
+		return fmt.Errorf("save memory version: %w", err)
+	}
+	if err := c.store.UpdateMessageMemoryVersion(ctx, anchorMsgID, &mv.ID); err != nil {
+		return fmt.Errorf("link memory version: %w", err)
+	}
+	return nil
+}
+
+func (c *Compactor) runStructuredMemoryLLM(
+	ctx context.Context,
+	chatID uint64,
+	anchorMsgID uint64,
+	runKind string,
+	prevMem *model.MemoryVersion,
+	chunk []model.Message,
+	startFloor int,
+) (Document, model.TokenUsage, error) {
+	conn, err := c.loadConnection(ctx)
+	if err != nil {
+		return Document{}, model.TokenUsage{}, err
+	}
+
+	skipItems := c.hasInventoryState(ctx, chatID)
+
+	run := &model.AgentRun{
+		ChatID:    chatID,
+		MessageID: &anchorMsgID,
+		Kind:      runKind,
+		Status:    "running",
+	}
+	if err := c.store.CreateAgentRun(ctx, run); err != nil {
+		return Document{}, model.TokenUsage{}, fmt.Errorf("create %s run: %w", runKind, err)
+	}
+
+	userPrompt := buildMemoryUserPrompt(prevMem, chunk, startFloor, skipItems)
+	req := llm.Request{
+		Messages: []llm.Message{
+			{Role: "system", Parts: []llm.Part{{Text: compactionSystemPrompt}}},
+			{Role: "user", Parts: []llm.Part{{Text: userPrompt}}},
+		},
+	}
+
+	var totalUsage model.TokenUsage
+	attempts := 0
+	for attempt := 0; attempt < 2; attempt++ {
+		attempts++
+		reply, usage, callErr := c.invokeOnce(ctx, conn, req)
+		totalUsage = addTokenUsage(totalUsage, usage)
+		if callErr != nil {
+			c.finishFailedRun(run.ID, conn.APIKey, attempts, callErr)
+			return Document{}, totalUsage, sanitizeError(callErr, conn.APIKey)
+		}
+
+		doc, parseErr := parseMemoryDocument(reply)
+		if parseErr == nil {
+			if skipItems {
+				doc.Items = []Item{}
+			}
+			stepsJSON, _ := json.Marshal(struct {
+				Attempts int `json:"attempts"`
+			}{Attempts: attempts})
+			if err := c.store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsJSON), totalUsage); err != nil {
+				c.log.Warn("finish memory agent run failed", "run_id", run.ID, "err", err)
+			}
+			return doc, totalUsage, nil
+		}
+
+		if attempt == 0 {
+			req.Messages = append(req.Messages,
+				llm.Message{Role: "assistant", Parts: []llm.Part{{Text: reply}}},
+				llm.Message{Role: "user", Parts: []llm.Part{{Text: fmt.Sprintf("上一次输出不是合法 JSON（错误：%v）。请严格只输出一个符合格式要求的 JSON 对象，不要附加任何说明或 Markdown。", parseErr)}}},
+			)
+			continue
+		}
+
+		c.finishFailedRun(run.ID, conn.APIKey, attempts, parseErr)
+		return Document{}, totalUsage, parseErr
+	}
+
+	return Document{}, totalUsage, errors.New("unreachable")
+}
+
+func (c *Compactor) invokeOnce(ctx context.Context, conn *model.Connection, req llm.Request) (string, model.TokenUsage, error) {
+	callCtx, cancel := context.WithTimeout(ctx, compactTimeout)
+	defer cancel()
+
+	ch, err := c.run(callCtx, conn, req, nil, 1, "none")
+	if err != nil {
+		return "", model.TokenUsage{}, err
+	}
+
+	var text strings.Builder
+	var usage model.TokenUsage
+	gotDone := false
+	for ev := range ch {
+		switch ev.Kind {
+		case llm.EventText:
+			text.WriteString(ev.Text)
+		case llm.EventDone:
+			usage = ev.Usage
+			gotDone = true
+		case llm.EventError:
+			return text.String(), usage, ev.Err
+		}
+	}
+	if !gotDone {
+		return text.String(), usage, errors.New("memory llm stream ended without done event")
+	}
+	return text.String(), usage, nil
+}
+
+func (c *Compactor) finishFailedRun(runID uint64, apiKey string, attempts int, err error) {
+	stepsJSON, _ := json.Marshal(struct {
+		Attempts int `json:"attempts"`
+	}{Attempts: attempts})
+	msg := sanitizeError(err, apiKey).Error()
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if dbErr := c.store.FinishAgentRun(dbCtx, runID, "error", fmt.Sprintf("%T: %s", err, msg), model.LongText(stepsJSON), model.TokenUsage{}); dbErr != nil {
+		c.log.Warn("finish failed memory run error", "run_id", runID, "err", dbErr)
+	}
+}
+
+func (c *Compactor) latestCommittedMemory(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {
+	mv, err := c.store.LatestMemoryOnBranch(ctx, leafID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load active memory: %w", err)
+	}
+	return mv, nil
+}
+
+func (c *Compactor) loadMemoryMode(ctx context.Context) string {
+	val, err := c.store.GetSetting(ctx, store.SettingMemoryUpdateMode)
+	if err != nil {
+		return DefaultMemoryUpdateMode
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "every_reply" {
+		return "every_reply"
+	}
+	return DefaultMemoryUpdateMode
+}
+
+func (c *Compactor) loadIntSetting(ctx context.Context, key string, def int) int {
+	val, err := c.store.GetSetting(ctx, key)
+	if err != nil || strings.TrimSpace(val) == "" {
+		return def
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil || parsed <= 0 {
+		return def
+	}
+	return parsed
+}
+
+func (c *Compactor) loadConnection(ctx context.Context) (*model.Connection, error) {
+	if bgStr, err := c.store.GetSetting(ctx, store.SettingBackgroundConnection); err == nil && strings.TrimSpace(bgStr) != "" {
+		if id, parseErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); parseErr == nil && id > 0 {
+			if conn, err := c.store.ConnectionWithKey(ctx, id); err == nil {
+				return conn, nil
+			}
+		}
+	}
+	mainStr, err := c.store.GetSetting(ctx, store.SettingMainConnection)
+	if err != nil || strings.TrimSpace(mainStr) == "" {
+		return nil, errors.New("memory: no main or background connection configured")
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(mainStr), 10, 64)
+	if err != nil || id == 0 {
+		return nil, errors.New("memory: invalid main connection id")
+	}
+	conn, err := c.store.ConnectionWithKey(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("memory: load connection: %w", err)
+	}
+	return conn, nil
+}
+
+func (c *Compactor) hasInventoryState(ctx context.Context, chatID uint64) bool {
+	ss, err := c.store.GetStateSchema(ctx, chatID)
+	if err != nil || ss == nil || ss.Schema.Root == nil {
+		return false
+	}
+	return schemaHasInventoryKey(ss.Schema.Root)
+}
+
+func schemaHasInventoryKey(n *state.Node) bool {
+	if n == nil {
+		return false
+	}
+	for k, child := range n.Properties {
+		lower := strings.ToLower(k)
+		for _, kw := range []string{"背包", "物品", "道具", "装备", "inventory", "items"} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+		if schemaHasInventoryKey(child) {
+			return true
+		}
+	}
+	return schemaHasInventoryKey(n.Items)
+}
+
+func buildMemoryUserPrompt(prev *model.MemoryVersion, msgs []model.Message, startFloor int, skipItems bool) string {
+	var b strings.Builder
+	b.WriteString("【上一版记忆（JSON）】\n")
+	if prev != nil {
+		doc := ParseDocument(prev)
+		raw, _ := json.Marshal(doc)
+		b.Write(raw)
+	} else {
+		b.WriteString(`{"abstract":"","profiles":[],"relationships":[],"timeline":[],"items":[]}`)
+	}
+
+	if skipItems {
+		b.WriteString("\n\n【状态道具提示】\n状态中已有道具/背包类字段，输出 JSON 的 items 字段请保持为空数组 []。")
+	}
+
+	b.WriteString("\n\n【本段对话原文】\n")
+	for i, m := range msgs {
+		if i > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(fmt.Sprintf("#%d %s：%s", startFloor+i, m.Role, string(m.Content)))
+	}
+	return b.String()
+}
+
+func parseMemoryDocument(raw string) (Document, error) {
+	cleaned := stripJSONCodeFence(strings.TrimSpace(raw))
+	if cleaned == "" || !strings.HasPrefix(cleaned, "{") {
+		return Document{}, errors.New("output is not a JSON object")
+	}
+	var doc Document
+	if err := json.Unmarshal([]byte(cleaned), &doc); err != nil {
+		return Document{}, err
+	}
+	return doc, nil
+}
+
+func stripJSONCodeFence(s string) string {
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	nl := strings.IndexByte(s, '\n')
+	if nl < 0 {
+		return s
+	}
+	body := s[nl+1:]
+	if end := strings.LastIndex(body, "```"); end >= 0 {
+		body = body[:end]
+	}
+	return strings.TrimSpace(body)
+}
+
+func addTokenUsage(a, b model.TokenUsage) model.TokenUsage {
+	return model.TokenUsage{
+		Input:      a.Input + b.Input,
+		Output:     a.Output + b.Output,
+		CacheRead:  a.CacheRead + b.CacheRead,
+		CacheWrite: a.CacheWrite + b.CacheWrite,
+		Reasoning:  a.Reasoning + b.Reasoning,
+	}
+}
+
+func sanitizeError(err error, apiKey string) error {
+	if err == nil || apiKey == "" {
+		return err
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, apiKey) {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
+}
