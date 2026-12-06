@@ -1,0 +1,367 @@
+package prompt
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/store"
+)
+
+func importCleanSamplesForTest(t *testing.T) (*model.Character, []model.PresetEntry, []model.LoreEntry, []model.RegexScript) {
+	t.Helper()
+	ctx := context.Background()
+
+	dsn := filepath.Join(t.TempDir(), "prompt.db")
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	st := store.New(db)
+	as, err := assets.New(filepath.Join(t.TempDir(), "assets"))
+	if err != nil {
+		t.Fatalf("assets.New: %v", err)
+	}
+	im := importer.New(st, as, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	cardBytes, err := os.ReadFile(filepath.Join("..", "importer", "testdata", "mvu_card.json"))
+	if err != nil {
+		t.Fatalf("read mvu_card.json: %v", err)
+	}
+	cardRes, err := im.ImportFile(ctx, "mvu_card.json", cardBytes)
+	if err != nil {
+		t.Fatalf("import mvu_card.json: %v", err)
+	}
+
+	presetBytes, err := os.ReadFile(filepath.Join("..", "importer", "testdata", "preset.json"))
+	if err != nil {
+		t.Fatalf("read preset.json: %v", err)
+	}
+	presetRes, err := im.ImportFile(ctx, "preset.json", presetBytes)
+	if err != nil {
+		t.Fatalf("import preset.json: %v", err)
+	}
+
+	ch, err := st.GetCharacter(ctx, cardRes.ID)
+	if err != nil {
+		t.Fatalf("GetCharacter: %v", err)
+	}
+	presetEntries, err := st.ListPresetEntries(ctx, presetRes.ID)
+	if err != nil {
+		t.Fatalf("ListPresetEntries: %v", err)
+	}
+	var loreEntries []model.LoreEntry
+	if ch.LorebookID != nil {
+		loreEntries, err = st.ListLoreEntries(ctx, *ch.LorebookID)
+		if err != nil {
+			t.Fatalf("ListLoreEntries: %v", err)
+		}
+	}
+	globalRx, _ := st.ListRegexScripts(ctx, "global", 0)
+	presetRx, _ := st.ListRegexScripts(ctx, "preset", presetRes.ID)
+	charRx, _ := st.ListRegexScripts(ctx, "character", ch.ID)
+	var allRx []model.RegexScript
+	allRx = append(allRx, globalRx...)
+	allRx = append(allRx, presetRx...)
+	allRx = append(allRx, charRx...)
+
+	return ch, presetEntries, loreEntries, allRx
+}
+
+func TestBuildOrderingInvariant(t *testing.T) {
+	ch, presetEntries, loreEntries, allRx := importCleanSamplesForTest(t)
+
+	branch1 := []model.Message{
+		{Role: "assistant", Content: model.LongText(ch.FirstMes)},
+		{Role: "user", Content: "Turn 1 user"},
+		{Role: "assistant", Content: "Turn 1 assistant"},
+		{Role: "user", Content: "Turn 2 user"},
+	}
+	built1, err := Build(Input{
+		Character: ch,
+		Persona:   &model.Persona{Name: "Tester", Description: "A curious reader."},
+		Preset:    presetEntries,
+		Lore:      loreEntries,
+		Regex:     allRx,
+		Branch:    branch1,
+	})
+	if err != nil {
+		t.Fatalf("Build 1: %v", err)
+	}
+
+	branch2 := append(append([]model.Message(nil), branch1...),
+		model.Message{Role: "assistant", Content: "Turn 2 assistant"},
+		model.Message{Role: "user", Content: "Turn 3 user"},
+	)
+	built2, err := Build(Input{
+		Character: ch,
+		Persona:   &model.Persona{Name: "Tester", Description: "A curious reader."},
+		Preset:    presetEntries,
+		Lore:      loreEntries,
+		Regex:     allRx,
+		Branch:    branch2,
+	})
+	if err != nil {
+		t.Fatalf("Build 2: %v", err)
+	}
+
+	if built1.Prefix == "" || built1.Prefix != built2.Prefix {
+		t.Fatalf("Prefix changed between turns:\n1: %q\n2: %q", built1.Prefix, built2.Prefix)
+	}
+	if built1.Tail == "" {
+		t.Fatalf("expected non-empty Tail")
+	}
+
+	// Every message in built1 except the last must appear verbatim in the same order in built2.
+	if len(built2.Request.Messages) <= len(built1.Request.Messages) {
+		t.Fatalf("expected built2 to have more messages than built1")
+	}
+	for i := 0; i < len(built1.Request.Messages)-1; i++ {
+		if !reflect.DeepEqual(built1.Request.Messages[i], built2.Request.Messages[i]) {
+			t.Fatalf("message[%d] drifted between turns:\n1: %+v\n2: %+v",
+				i, built1.Request.Messages[i], built2.Request.Messages[i])
+		}
+	}
+
+	// ④ must appear only on the final user message.
+	for i, m := range built2.Request.Messages {
+		if i < len(built2.Request.Messages)-1 {
+			if len(m.Parts) > 1 && m.Role != "system" {
+				t.Fatalf("unexpected extra part on non-last message %d", i)
+			}
+			for _, p := range m.Parts {
+				if strings.Contains(p.Text, built2.Tail) {
+					t.Fatalf("tail leaked into message %d", i)
+				}
+			}
+		} else {
+			if len(m.Parts) != 2 || !m.Parts[0].CacheBreak || m.Parts[1].CacheBreak || m.Parts[1].Text != built2.Tail {
+				t.Fatalf("unexpected final user parts: %+v", m.Parts)
+			}
+		}
+	}
+}
+
+func TestBuildMarkerPlacement(t *testing.T) {
+	ch := &model.Character{
+		Name:        "Alice",
+		Description: "CHAR_DESC",
+	}
+	preset := []model.PresetEntry{
+		{Identifier: "a", Name: "A", Content: "ENTRY_A", Enabled: true, Order: 0, Zone: "before"},
+		{Identifier: "charDescription", Enabled: true, Marker: true, Order: 1, Zone: "before"},
+		{Identifier: "b", Name: "B", Content: "ENTRY_B", Enabled: true, Order: 2, Zone: "before"},
+		{Identifier: "chatHistory", Enabled: true, Marker: true, Order: 3, Zone: "before"},
+		{Identifier: "c", Name: "C", Content: "ENTRY_C", Enabled: true, Order: 4, Zone: "after"},
+	}
+
+	built, err := Build(Input{
+		Character: ch,
+		Preset:    preset,
+		Branch:    []model.Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	idxA := strings.Index(built.Prefix, "ENTRY_A")
+	idxDesc := strings.Index(built.Prefix, "CHAR_DESC")
+	idxB := strings.Index(built.Prefix, "ENTRY_B")
+	if idxA < 0 || idxDesc < 0 || idxB < 0 || !(idxA < idxDesc && idxDesc < idxB) {
+		t.Fatalf("unexpected ① order in Prefix:\n%s", built.Prefix)
+	}
+	if strings.Contains(built.Prefix, "ENTRY_C") {
+		t.Fatalf("ENTRY_C leaked into Prefix")
+	}
+	if built.Tail != "ENTRY_C" {
+		t.Fatalf("Tail = %q, want ENTRY_C", built.Tail)
+	}
+}
+
+func TestBuildSkipsEJSInPrefix(t *testing.T) {
+	ch := &model.Character{
+		Name:        "Alice",
+		Description: "Has EJS <% if (true) { %>secret<% } %>",
+		Personality: "Gentle",
+	}
+	lore := []model.LoreEntry{
+		{Title: "ejs-lore", Content: "EJS_LORE_HIDDEN", Constant: true, Enabled: true, Zone: "prefix", Position: 0, HasEJS: true},
+		{Title: "plain-lore", Content: "PLAIN_LORE_VISIBLE", Constant: true, Enabled: true, Zone: "prefix", Position: 0},
+	}
+	preset := []model.PresetEntry{
+		{Identifier: "ejs-p", Name: "EJS", Content: "EJS_PRESET_HIDDEN", Enabled: true, Order: 0, Zone: "before", HasEJS: true},
+		{Identifier: "charDescription", Enabled: true, Marker: true, Order: 1, Zone: "before"},
+		{Identifier: "charPersonality", Enabled: true, Marker: true, Order: 2, Zone: "before"},
+		{Identifier: "worldInfoBefore", Enabled: true, Marker: true, Order: 3, Zone: "before"},
+		{Identifier: "chatHistory", Enabled: true, Marker: true, Order: 4, Zone: "before"},
+	}
+
+	built, err := Build(Input{
+		Character: ch,
+		Preset:    preset,
+		Lore:      lore,
+		Branch:    []model.Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	for _, forbidden := range []string{"Has EJS", "EJS_LORE_HIDDEN", "EJS_PRESET_HIDDEN"} {
+		if strings.Contains(built.Prefix, forbidden) {
+			t.Fatalf("forbidden EJS content %q appeared in Prefix:\n%s", forbidden, built.Prefix)
+		}
+	}
+	if !strings.Contains(built.Prefix, "Gentle") || !strings.Contains(built.Prefix, "PLAIN_LORE_VISIBLE") {
+		t.Fatalf("expected non-EJS content in Prefix:\n%s", built.Prefix)
+	}
+}
+
+func TestBuildStartNewChatWhenGreetingFirst(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	built, err := Build(Input{
+		Character: ch,
+		Branch: []model.Message{
+			{Role: "assistant", Content: "Hello {{user}}!"},
+			{Role: "user", Content: "Hi {{char}}!"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	// Request.Messages: system, [Start a new chat], assistant, user.
+	if len(built.Request.Messages) != 4 {
+		t.Fatalf("expected 4 messages, got %d: %+v", len(built.Request.Messages), built.Request.Messages)
+	}
+	if built.Request.Messages[1].Role != "user" || built.Request.Messages[1].Parts[0].Text != StartNewChatPrompt {
+		t.Fatalf("expected StartNewChatPrompt at index 1, got %+v", built.Request.Messages[1])
+	}
+	if built.Request.Messages[2].Parts[0].Text != "Hello User!" {
+		t.Fatalf("expected macro-substituted greeting, got %q", built.Request.Messages[2].Parts[0].Text)
+	}
+}
+
+func TestBuildMemorySummaryPart(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	built, err := Build(Input{
+		Character: ch,
+		Memory: &model.MemoryVersion{
+			Abstract: "Summary so far.",
+			Profiles: "Alice: hero",
+		},
+		Branch: []model.Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	sys := built.Request.Messages[0]
+	if sys.Role != "system" || len(sys.Parts) != 2 {
+		t.Fatalf("expected 2 system parts (prefix + memory), got %+v", sys)
+	}
+	if !sys.Parts[0].CacheBreak || !sys.Parts[1].CacheBreak {
+		t.Fatalf("expected both system parts to have CacheBreak=true: %+v", sys.Parts)
+	}
+	if !strings.Contains(sys.Parts[1].Text, "Summary so far.") || !strings.Contains(sys.Parts[1].Text, "Alice: hero") {
+		t.Fatalf("unexpected memory part text: %q", sys.Parts[1].Text)
+	}
+}
+
+func TestBuildAnthropicBreakpointsReplay(t *testing.T) {
+	ch, presetEntries, loreEntries, allRx := importCleanSamplesForTest(t)
+
+	built, err := Build(Input{
+		Character: ch,
+		Persona:   &model.Persona{Name: "Tester"},
+		Preset:    presetEntries,
+		Lore:      loreEntries,
+		Regex:     allRx,
+		Branch: []model.Message{
+			{Role: "assistant", Content: "Greeting"},
+			{Role: "user", Content: "Next turn"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4","usage":{"input_tokens":10,"cache_read_input_tokens":5}}}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"type":"content_block_stop","index":0}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"type":"message_stop"}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	conn := &model.Connection{
+		Provider: "anthropic",
+		BaseURL:  srv.URL,
+		APIKey:   "sk-test",
+		Model:    "claude-sonnet-4",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	chEv, err := llm.Stream(ctx, conn, built.Request)
+	if err != nil {
+		t.Fatalf("llm.Stream: %v", err)
+	}
+	for ev := range chEv {
+		if ev.Kind == llm.EventError {
+			t.Fatalf("stream error: %v", ev.Err)
+		}
+	}
+
+	sysBlocks, _ := gotBody["system"].([]any)
+	if len(sysBlocks) != 1 {
+		t.Fatalf("expected 1 system block, got %d", len(sysBlocks))
+	}
+	if sysBlocks[0].(map[string]any)["cache_control"] == nil {
+		t.Fatalf("expected cache_control on system block")
+	}
+
+	msgs, _ := gotBody["messages"].([]any)
+	lastMsg := msgs[len(msgs)-1].(map[string]any)
+	parts := lastMsg["content"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 parts on final user message, got %d", len(parts))
+	}
+	if parts[0].(map[string]any)["cache_control"] == nil {
+		t.Fatalf("expected cache_control on history part (③ end)")
+	}
+	if parts[1].(map[string]any)["cache_control"] != nil {
+		t.Fatalf("expected NO cache_control on volatile tail (④)")
+	}
+}
