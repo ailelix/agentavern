@@ -38,3 +38,12 @@ func (s *Store) UpdatePersona(ctx context.Context, p *model.Persona) error {
 func (s *Store) DeletePersona(ctx context.Context, id uint64) error {
 	return s.db.WithContext(ctx).Delete(&model.Persona{}, id).Error
 }
+
+// DefaultPersona returns the persona marked IsDefault, or gorm.ErrRecordNotFound if none.
+func (s *Store) DefaultPersona(ctx context.Context) (*model.Persona, error) {
+	var p model.Persona
+	if err := s.db.WithContext(ctx).Where("is_default = ?", true).Order("id asc").First(&p).Error; err != nil {
+		return nil, err
+	}
+	return &p, nil
+}

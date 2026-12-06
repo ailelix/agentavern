@@ -146,6 +146,11 @@ func TestConnectionKeyURLBinding(t *testing.T) {
 	if strings.Contains(string(raw), secret) || strings.Contains(string(raw), newKey) {
 		t.Fatalf("serialized connections leaked API key: %s", raw)
 	}
+
+	fullConn, err := s.ConnectionWithKey(ctx, conn.ID)
+	if err != nil || fullConn.APIKey != newKey {
+		t.Fatalf("ConnectionWithKey: got key=%q err=%v, want %q", fullConn.APIKey, err, newKey)
+	}
 }
 
 func TestDeleteCharacterCascade(t *testing.T) {

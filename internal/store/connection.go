@@ -65,6 +65,16 @@ func (s *Store) GetConnection(ctx context.Context, id uint64) (*ConnectionView, 
 	return &v, nil
 }
 
+// ConnectionWithKey returns the Connection including its APIKey.
+// 只供后端 LLM 层使用，任何返回给前端的数据都不能经过它。
+func (s *Store) ConnectionWithKey(ctx context.Context, id uint64) (*model.Connection, error) {
+	var c model.Connection
+	if err := s.db.WithContext(ctx).First(&c, id).Error; err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
 // ListConnections returns all connections as ConnectionView entries without API keys.
 func (s *Store) ListConnections(ctx context.Context) ([]ConnectionView, error) {
 	var conns []model.Connection

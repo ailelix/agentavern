@@ -14,6 +14,24 @@ func (s *Store) CreateChat(ctx context.Context, chat *model.Chat) error {
 	return s.db.WithContext(ctx).Create(chat).Error
 }
 
+// GetChat loads a chat by ID.
+func (s *Store) GetChat(ctx context.Context, id uint64) (*model.Chat, error) {
+	var chat model.Chat
+	if err := s.db.WithContext(ctx).First(&chat, id).Error; err != nil {
+		return nil, err
+	}
+	return &chat, nil
+}
+
+// GetMessage loads a message by ID.
+func (s *Store) GetMessage(ctx context.Context, id uint64) (*model.Message, error) {
+	var m model.Message
+	if err := s.db.WithContext(ctx).First(&m, id).Error; err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
 // AppendMessage inserts a message and updates its chat's CurrentLeafID to the new message.
 func (s *Store) AppendMessage(ctx context.Context, m *model.Message) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

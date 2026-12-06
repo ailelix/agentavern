@@ -8,6 +8,11 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
+const (
+	SettingMainConnection = "main_connection_id"
+	SettingActivePreset   = "active_preset_id"
+)
+
 // CreateAgentRun creates a new AgentRun record.
 func (s *Store) CreateAgentRun(ctx context.Context, run *model.AgentRun) error {
 	return s.db.WithContext(ctx).Create(run).Error
