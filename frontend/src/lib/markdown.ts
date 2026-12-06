@@ -78,3 +78,25 @@ export function renderMarkdown(raw: string): string {
 
 	return out.join('');
 }
+
+/**
+ * Same HTML-escaped Markdown renderer, additionally highlighting the first occurrence
+ * of `highlight` (e.g. from `draft_edit`) with `<mark class="diff-flash">`.
+ * Escaping still runs first on both `raw` and `highlight`.
+ */
+export function renderMarkdownWithHighlight(raw: string, highlight?: string): string {
+	const html = renderMarkdown(raw);
+	if (!highlight) return html;
+	const escapedNeedle = formatInlineEscaped(escapeHtml(highlight.replace(/\r\n/g, '\n'))).replace(
+		/\n/g,
+		'<br>'
+	);
+	if (!escapedNeedle) return html;
+	const idx = html.indexOf(escapedNeedle);
+	if (idx === -1) return html;
+	return (
+		html.slice(0, idx) +
+		`<mark class="diff-flash">${escapedNeedle}</mark>` +
+		html.slice(idx + escapedNeedle.length)
+	);
+}
