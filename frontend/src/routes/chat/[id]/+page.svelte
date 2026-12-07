@@ -731,9 +731,9 @@
 							</div>
 						</div>
 
-						{#if msg.role === 'assistant' && summaryLine}
+						{#if msg.role === 'assistant' && (summaryLine || msg.id > 0)}
 							<details class="tool-fold">
-								<summary>{summaryLine}</summary>
+								<summary>{summaryLine || '运行详情'}</summary>
 								<div class="tool-fold-body">
 									{#if msg.scratch.trim()}
 										<div class="scratch-block">
@@ -776,6 +776,8 @@
 																<RunDetails {run} />
 															{/if}
 														</div>
+													{:else}
+														<span class="muted">这条消息没有运行记录</span>
 													{/each}
 												</div>
 											{/if}
