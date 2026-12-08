@@ -152,9 +152,16 @@ func (s *Server) createProfile(c *gin.Context) {
 	if req.PresetID != nil {
 		if *req.PresetID == 0 {
 			req.PresetID = nil
-		} else if _, err := s.store.GetPreset(ctx, *req.PresetID); err != nil {
-			s.mapAndWriteErr(c, err)
-			return
+		} else {
+			pr, err := s.store.GetPreset(ctx, *req.PresetID)
+			if err != nil {
+				s.mapAndWriteErr(c, err)
+				return
+			}
+			if pr.Kind == "background" {
+				writeErr(c, http.StatusBadRequest, CodeBadRequest, "写作方案不能使用后台预设")
+				return
+			}
 		}
 	}
 
@@ -248,8 +255,23 @@ func (s *Server) patchProfile(c *gin.Context) {
 		}
 	}
 	if req.PresetID != nil && *req.PresetID != 0 {
-		if _, err := s.store.GetPreset(ctx, *req.PresetID); err != nil {
+		pr, err := s.store.GetPreset(ctx, *req.PresetID)
+		if err != nil {
 			s.mapAndWriteErr(c, err)
+			return
+		}
+		isBG := false
+		if bgStr, gErr := s.store.GetSetting(ctx, store.SettingBackgroundProfile); gErr == nil {
+			if bgID, pErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); pErr == nil && bgID == id {
+				isBG = true
+			}
+		}
+		if isBG && pr.Kind != "background" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "后台方案只能使用后台预设")
+			return
+		}
+		if !isBG && pr.Kind == "background" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "写作方案不能使用后台预设")
 			return
 		}
 	}
@@ -318,12 +340,6 @@ func (s *Server) deleteProfile(c *gin.Context) {
 	if err := s.store.DeleteProfile(ctx, id); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
-	}
-	idStr := strconv.FormatUint(id, 10)
-	for _, k := range []string{store.SettingMainConnection, store.SettingBackgroundConnection} {
-		if cur, err := s.store.GetSetting(ctx, k); err == nil && strings.TrimSpace(cur) == idStr {
-			_ = s.store.PutSetting(ctx, k, "")
-		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

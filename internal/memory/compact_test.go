@@ -49,7 +49,7 @@ func setupMemoryTest(t *testing.T) (*store.Store, *gorm.DB, *model.Chat) {
 	if err := st.CreateProfile(ctx, prof); err != nil {
 		t.Fatalf("CreateProfile: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
+	if err := st.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting main: %v", err)
 	}
 

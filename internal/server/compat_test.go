@@ -61,11 +61,11 @@ func seedCompatCharacterAndChat(t *testing.T, env *testEnv) (uint64, uint64, []u
 	if err := env.store.CreateProfile(ctx, prof); err != nil {
 		t.Fatalf("CreateProfile: %v", err)
 	}
-	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
+	if err := env.store.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 
-	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, 0)
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}

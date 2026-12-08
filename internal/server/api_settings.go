@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -13,46 +15,45 @@ import (
 )
 
 var allowedSettingsKeys = []string{
-	store.SettingMainConnection,
-	store.SettingBackgroundConnection,
-	store.SettingActivePreset,
-	store.SettingAgentMaxSteps,
-	store.SettingReviewEnabled,
-	store.SettingStateExtractorEnabled,
+	store.SettingDefaultProfile,
+	store.SettingBackgroundProfile,
 	store.SettingRawWindowTokens,
 	store.SettingCompactionChunkTokens,
 	store.SettingMemoryUpdateMode,
 	store.SettingMaxContextTokens,
 	store.SettingRenderDepth,
+	store.SettingAppearance,
 }
 
 type settingsDTO struct {
-	MainConnectionID       *uint64 `json:"main_connection_id"`
-	BackgroundConnectionID *uint64 `json:"background_connection_id"`
-	ActivePresetID         *uint64 `json:"active_preset_id"`
-	AgentMaxSteps          int     `json:"agent_max_steps"`
-	ReviewEnabled          bool    `json:"review_enabled"`
-	StateExtractorEnabled  bool    `json:"state_extractor_enabled"`
-	RawWindowTokens        int     `json:"raw_window_tokens"`
-	CompactionChunkTokens  int     `json:"compaction_chunk_tokens"`
-	MemoryUpdateMode       string  `json:"memory_update_mode"`
-	MaxContextTokens       int     `json:"max_context_tokens"`
-	RenderDepth            int     `json:"render_depth"`
+	DefaultProfileID      *uint64         `json:"default_profile_id"`
+	BackgroundProfileID   *uint64         `json:"background_profile_id"`
+	RawWindowTokens       int             `json:"raw_window_tokens"`
+	CompactionChunkTokens int             `json:"compaction_chunk_tokens"`
+	MemoryUpdateMode      string          `json:"memory_update_mode"`
+	MaxContextTokens      *int            `json:"max_context_tokens"`
+	RenderDepth           int             `json:"render_depth"`
+	Appearance            json.RawMessage `json:"appearance"`
 }
 
 func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
+	var maxCtx *int
+	if v := parsePositiveIntOr(m[store.SettingMaxContextTokens], 0); v > 0 {
+		maxCtx = &v
+	}
+	appearance := json.RawMessage(`{}`)
+	if raw := strings.TrimSpace(m[store.SettingAppearance]); raw != "" && json.Valid([]byte(raw)) {
+		appearance = json.RawMessage(raw)
+	}
 	dto := settingsDTO{
-		MainConnectionID:       parseOptionalUint(m[store.SettingMainConnection]),
-		BackgroundConnectionID: parseOptionalUint(m[store.SettingBackgroundConnection]),
-		ActivePresetID:         parseOptionalUint(m[store.SettingActivePreset]),
-		AgentMaxSteps:          parsePositiveIntOr(m[store.SettingAgentMaxSteps], 6),
-		ReviewEnabled:          parseBoolStr(m[store.SettingReviewEnabled]),
-		StateExtractorEnabled:  parseBoolStr(m[store.SettingStateExtractorEnabled]),
-		RawWindowTokens:        parsePositiveIntOr(m[store.SettingRawWindowTokens], memory.DefaultRawWindowTokens),
-		CompactionChunkTokens:  parsePositiveIntOr(m[store.SettingCompactionChunkTokens], memory.DefaultCompactionChunkTokens),
-		MemoryUpdateMode:       memory.DefaultMemoryUpdateMode,
-		MaxContextTokens:       parsePositiveIntOr(m[store.SettingMaxContextTokens], memory.DefaultMaxContextTokens),
-		RenderDepth:            parsePositiveIntOr(m[store.SettingRenderDepth], 5),
+		DefaultProfileID:      parseOptionalUint(m[store.SettingDefaultProfile]),
+		BackgroundProfileID:   parseOptionalUint(m[store.SettingBackgroundProfile]),
+		RawWindowTokens:       parsePositiveIntOr(m[store.SettingRawWindowTokens], memory.DefaultRawWindowTokens),
+		CompactionChunkTokens: parsePositiveIntOr(m[store.SettingCompactionChunkTokens], memory.DefaultCompactionChunkTokens),
+		MemoryUpdateMode:      memory.DefaultMemoryUpdateMode,
+		MaxContextTokens:      maxCtx,
+		RenderDepth:           parsePositiveIntOr(m[store.SettingRenderDepth], 5),
+		Appearance:            appearance,
 	}
 	if strings.TrimSpace(m[store.SettingMemoryUpdateMode]) == "every_reply" {
 		dto.MemoryUpdateMode = "every_reply"
@@ -76,9 +77,10 @@ func (s *Server) putSettings(c *gin.Context) {
 		return
 	}
 
+	ctx := c.Request.Context()
 	updates := make(map[string]string, len(raw))
 	for k, v := range raw {
-		encoded, err := validateSettingValue(k, v)
+		encoded, err := s.validateSettingValue(ctx, k, v)
 		if err != nil {
 			writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
 			return
@@ -86,7 +88,6 @@ func (s *Server) putSettings(c *gin.Context) {
 		updates[k] = encoded
 	}
 
-	ctx := c.Request.Context()
 	for k, v := range updates {
 		if err := s.store.PutSetting(ctx, k, v); err != nil {
 			s.mapAndWriteErr(c, err)
@@ -102,18 +103,19 @@ func (s *Server) putSettings(c *gin.Context) {
 	c.JSON(http.StatusOK, s.buildSettingsDTO(m))
 }
 
-func validateSettingValue(key string, val any) (string, error) {
+func (s *Server) validateSettingValue(ctx context.Context, key string, val any) (string, error) {
 	switch key {
-	case store.SettingMainConnection, store.SettingBackgroundConnection, store.SettingActivePreset:
+	case store.SettingDefaultProfile, store.SettingBackgroundProfile:
 		if val == nil || val == "" {
 			return "", nil
 		}
+		var id uint64
 		switch x := val.(type) {
 		case float64:
 			if x <= 0 || x != float64(uint64(x)) {
 				return "", fmt.Errorf("%s 必须为正整数或空", key)
 			}
-			return strconv.FormatUint(uint64(x), 10), nil
+			id = uint64(x)
 		case string:
 			trimmed := strings.TrimSpace(x)
 			if trimmed == "" {
@@ -123,42 +125,65 @@ func validateSettingValue(key string, val any) (string, error) {
 			if err != nil || n == 0 {
 				return "", fmt.Errorf("%s 必须为正整数或空", key)
 			}
-			return strconv.FormatUint(n, 10), nil
+			id = n
 		default:
 			return "", fmt.Errorf("%s 类型无效", key)
 		}
 
-	case store.SettingAgentMaxSteps:
-		return validateIntSetting(key, val, 1, 50)
+		prof, err := s.store.GetProfile(ctx, id)
+		if err != nil {
+			return "", fmt.Errorf("%s 指定的模型方案不存在", key)
+		}
+		if prof.PresetID != nil && *prof.PresetID > 0 {
+			pr, err := s.store.GetPreset(ctx, *prof.PresetID)
+			if err != nil {
+				return "", fmt.Errorf("方案关联的预设不存在")
+			}
+			if key == store.SettingBackgroundProfile && pr.Kind != "background" {
+				return "", fmt.Errorf("后台方案只能使用后台预设")
+			}
+			if key == store.SettingDefaultProfile && pr.Kind == "background" {
+				return "", fmt.Errorf("默认写作方案不能使用后台预设")
+			}
+		}
+		return strconv.FormatUint(id, 10), nil
+
 	case store.SettingRawWindowTokens:
 		return validateIntSetting(key, val, 1000, 500000)
 	case store.SettingCompactionChunkTokens:
 		return validateIntSetting(key, val, 500, 200000)
 	case store.SettingMaxContextTokens:
+		if val == nil || val == "" {
+			return "", nil
+		}
 		return validateIntSetting(key, val, 2000, 2000000)
 	case store.SettingRenderDepth:
 		return validateIntSetting(key, val, 1, 9999)
 
-	case store.SettingReviewEnabled, store.SettingStateExtractorEnabled:
-		b, ok := parseSettingBool(val)
-		if !ok {
-			return "", fmt.Errorf("%s 必须为布尔值", key)
-		}
-		if b {
-			return "true", nil
-		}
-		return "false", nil
-
 	case store.SettingMemoryUpdateMode:
-		s, ok := val.(string)
+		str, ok := val.(string)
 		if !ok {
 			return "", fmt.Errorf("%s 必须为字符串", key)
 		}
-		s = strings.TrimSpace(s)
-		if s != "compaction" && s != "every_reply" {
+		str = strings.TrimSpace(str)
+		if str != "compaction" && str != "every_reply" {
 			return "", fmt.Errorf("%s 只能为 compaction 或 every_reply", key)
 		}
-		return s, nil
+		return str, nil
+
+	case store.SettingAppearance:
+		if val == nil {
+			return "{}", nil
+		}
+		obj, ok := val.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("%s 必须为 JSON 对象", key)
+		}
+		encoded, err := json.Marshal(obj)
+		if err != nil {
+			return "", fmt.Errorf("%s 序列化失败", key)
+		}
+		return string(encoded), nil
 
 	default:
 		return "", fmt.Errorf("不允许修改设置项 %q", key)
@@ -190,24 +215,6 @@ func validateIntSetting(key string, val any, minVal, maxVal int) (string, error)
 	return strconv.Itoa(n), nil
 }
 
-func parseSettingBool(val any) (bool, bool) {
-	switch x := val.(type) {
-	case bool:
-		return x, true
-	case string:
-		lower := strings.ToLower(strings.TrimSpace(x))
-		if lower == "true" || lower == "1" {
-			return true, true
-		}
-		if lower == "false" || lower == "0" {
-			return false, true
-		}
-		return false, false
-	default:
-		return false, false
-	}
-}
-
 func parseOptionalUint(raw string) *uint64 {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -226,9 +233,4 @@ func parsePositiveIntOr(raw string, def int) int {
 		return def
 	}
 	return v
-}
-
-func parseBoolStr(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	return lower == "true" || lower == "1"
 }

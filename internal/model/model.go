@@ -207,6 +207,7 @@ type Chat struct {
 	UpdatedAt     time.Time
 	CharacterID   uint64  `gorm:"index"`
 	PersonaID     *uint64 `gorm:"index"`
+	ProfileID     *uint64 `gorm:"index"`
 	Title         string  `gorm:"size:255"`
 	CurrentLeafID *uint64
 }

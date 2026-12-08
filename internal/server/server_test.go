@@ -348,6 +348,114 @@ func TestProviderAPIKeyRules(t *testing.T) {
 	}
 }
 
+func TestFirstProfileBecomesDefault(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	bgPreset, err := env.store.EnsureBackgroundPreset(ctx)
+	if err != nil {
+		t.Fatalf("EnsureBackgroundPreset: %v", err)
+	}
+	writingPreset := &model.Preset{Name: "WritingPreset", Kind: "writing"}
+	if err := env.store.CreatePreset(ctx, writingPreset, nil, nil); err != nil {
+		t.Fatalf("CreatePreset writing: %v", err)
+	}
+
+	prov := &model.Provider{Name: "P", Type: "openai_chat", APIKey: "sk-1"}
+	if err := env.store.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
+	}
+
+	// Cannot create a writing profile using a background preset.
+	code, badRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
+		"name":        "BadWriting",
+		"provider_id": prov.ID,
+		"model_id":    "gpt-4o",
+		"preset_id":   bgPreset.ID,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("create profile with bg preset status = %d, want 400: %s", code, badRaw)
+	}
+
+	// Create first valid profile -> default_profile_id automatically points to it.
+	code, p1Raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
+		"name":        "FirstProfile",
+		"provider_id": prov.ID,
+		"model_id":    "gpt-4o",
+		"preset_id":   writingPreset.ID,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create first profile status = %d: %s", code, p1Raw)
+	}
+	var p1 struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(p1Raw, &p1)
+
+	code, setRaw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/settings", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/settings status = %d: %s", code, setRaw)
+	}
+	var settings struct {
+		DefaultProfileID    *uint64 `json:"default_profile_id"`
+		BackgroundProfileID *uint64 `json:"background_profile_id"`
+	}
+	_ = json.Unmarshal(setRaw, &settings)
+	if settings.DefaultProfileID == nil || *settings.DefaultProfileID != p1.ID {
+		t.Fatalf("expected default_profile_id = %d, got %v", p1.ID, settings.DefaultProfileID)
+	}
+
+	// Setting background_profile_id to a profile with a writing preset must return 400.
+	code, putBad := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
+		"background_profile_id": p1.ID,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("set background_profile_id with writing preset status = %d, want 400: %s", code, putBad)
+	}
+
+	// Create a valid background profile (preset=bgPreset) and assign it as background_profile_id.
+	// Wait: initially it's not background yet, OR creating a profile with bgPreset only works if preset is writing unless we allow assigning bgPreset when setting background_profile_id!
+	// Let's verify: create profile without preset, set background_profile_id, then assign bgPreset -> works; assigning writingPreset to background_profile_id -> 400!
+	code, p2Raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
+		"name":        "BGProfile",
+		"provider_id": prov.ID,
+		"model_id":    "gpt-4o-mini",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create p2 status = %d: %s", code, p2Raw)
+	}
+	var p2 struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(p2Raw, &p2)
+
+	if code, body := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
+		"background_profile_id": p2.ID,
+	}); code != http.StatusOK {
+		t.Fatalf("set background_profile_id status = %d: %s", code, body)
+	}
+	if code, body := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, p2.ID), map[string]any{
+		"preset_id": writingPreset.ID,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("assign writing preset to background profile status = %d, want 400: %s", code, body)
+	}
+	if code, body := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, p2.ID), map[string]any{
+		"preset_id": bgPreset.ID,
+	}); code != http.StatusOK {
+		t.Fatalf("assign bg preset to background profile status = %d: %s", code, body)
+	}
+
+	// Deleting default profile clears default_profile_id.
+	if code, body := doJSON(t, env.client, http.MethodDelete, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, p1.ID), nil); code != http.StatusOK {
+		t.Fatalf("delete p1 status = %d: %s", code, body)
+	}
+	_, setAfterRaw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/settings", nil)
+	_ = json.Unmarshal(setAfterRaw, &settings)
+	if settings.DefaultProfileID != nil {
+		t.Fatalf("expected default_profile_id cleared after deletion, got %v", *settings.DefaultProfileID)
+	}
+}
+
 func TestPasswordAuthFlow(t *testing.T) {
 	env := setupTestServer(t, "tavern-pass-42")
 
@@ -391,7 +499,7 @@ func TestSendSSEReplayAndConcurrentBusy(t *testing.T) {
 	if err := env.store.CreateProfile(ctx, prof); err != nil {
 		t.Fatalf("CreateProfile: %v", err)
 	}
-	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
+	if err := env.store.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 	ch := &model.Character{Name: "Iris", FirstMes: "Hello there."}
@@ -505,14 +613,14 @@ func TestSwipeSelectAndEditMemoryInvalidation(t *testing.T) {
 	if err := env.store.CreateProfile(ctx, prof); err != nil {
 		t.Fatalf("CreateProfile: %v", err)
 	}
-	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
+	if err := env.store.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 	ch := &model.Character{Name: "Lyra", FirstMes: "Welcome."}
 	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
-	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, 0)
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -659,7 +767,7 @@ func TestJobsEventsSSETransitions(t *testing.T) {
 	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
-	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, 0)
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}

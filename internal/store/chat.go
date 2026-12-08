@@ -139,6 +139,41 @@ func (s *Store) UpdateChatTitle(ctx context.Context, chatID uint64, title string
 		Update("title", title).Error
 }
 
+// ChatPatch specifies partial updates to a Chat's metadata.
+type ChatPatch struct {
+	Title          *string
+	PersonaID      *uint64
+	ClearPersonaID bool
+	ProfileID      *uint64
+	ClearProfileID bool
+}
+
+// UpdateChat updates a chat's title, persona_id, and/or profile_id.
+func (s *Store) UpdateChat(ctx context.Context, chatID uint64, patch ChatPatch) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ch model.Chat
+		if err := tx.First(&ch, chatID).Error; err != nil {
+			return err
+		}
+		if patch.Title != nil {
+			ch.Title = *patch.Title
+		}
+		if patch.ClearPersonaID {
+			ch.PersonaID = nil
+		} else if patch.PersonaID != nil {
+			v := *patch.PersonaID
+			ch.PersonaID = &v
+		}
+		if patch.ClearProfileID {
+			ch.ProfileID = nil
+		} else if patch.ProfileID != nil {
+			v := *patch.ProfileID
+			ch.ProfileID = &v
+		}
+		return tx.Save(&ch).Error
+	})
+}
+
 // DeleteChat removes a chat and all of its messages, state, memory, agent runs, and variables.
 func (s *Store) DeleteChat(ctx context.Context, chatID uint64) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

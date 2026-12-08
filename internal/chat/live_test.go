@@ -100,19 +100,17 @@ func TestLiveCacheHit(t *testing.T) {
 		Name:       "LiveProfile",
 		ProviderID: prov.ID,
 		ModelID:    modelName,
+		PresetID:   &presetRes.ID,
 	}
 	if err := st.CreateProfile(ctx, prof); err != nil {
 		t.Fatalf("CreateProfile: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
-		t.Fatalf("PutSetting main profile: %v", err)
-	}
-	if err := st.PutSetting(ctx, store.SettingActivePreset, strconv.FormatUint(presetRes.ID, 10)); err != nil {
-		t.Fatalf("PutSetting active preset: %v", err)
+	if err := st.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
+		t.Fatalf("PutSetting default profile: %v", err)
 	}
 
 	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	chat, err := svc.CreateChat(ctx, cardRes.ID, nil, 0)
+	chat, err := svc.CreateChat(ctx, cardRes.ID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}

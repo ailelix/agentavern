@@ -69,6 +69,8 @@ type chatDetailDTO struct {
 	CharacterAvatar string         `json:"character_avatar"`
 	PersonaID       *uint64        `json:"persona_id"`
 	PersonaName     string         `json:"persona_name"`
+	ProfileID       *uint64        `json:"profile_id"`
+	ProfileName     string         `json:"profile_name"`
 	Title           string         `json:"title"`
 	CurrentLeafID   *uint64        `json:"current_leaf_id"`
 	HasState        bool           `json:"has_state"`
@@ -119,6 +121,7 @@ func (s *Server) createCharacterChat(c *gin.Context) {
 	}
 	var req struct {
 		PersonaID *uint64 `json:"persona_id"`
+		ProfileID *uint64 `json:"profile_id"`
 		Greeting  int     `json:"greeting"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -127,7 +130,7 @@ func (s *Server) createCharacterChat(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	ch, err := s.chat.CreateChat(ctx, charID, req.PersonaID, req.Greeting)
+	ch, err := s.chat.CreateChat(ctx, charID, req.PersonaID, req.ProfileID, req.Greeting)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			s.mapAndWriteErr(c, err)
@@ -173,32 +176,74 @@ func (s *Server) patchChat(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req struct {
-		Title string `json:"title"`
+	rawBytes, err := c.GetRawData()
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
+		return
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(rawBytes, &rawKeys); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
 		return
 	}
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "聊天标题不能为空")
+	var req struct {
+		Title     *string `json:"title"`
+		PersonaID *uint64 `json:"persona_id"`
+		ProfileID *uint64 `json:"profile_id"`
+	}
+	if err := json.Unmarshal(rawBytes, &req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
 		return
 	}
+
 	ctx := c.Request.Context()
+	if _, err := s.store.GetChat(ctx, chatID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	var patch store.ChatPatch
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if title == "" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "聊天标题不能为空")
+			return
+		}
+		patch.Title = &title
+	}
+	if isExplicitJSONNull(rawKeys, "persona_id") || (req.PersonaID != nil && *req.PersonaID == 0) {
+		patch.ClearPersonaID = true
+	} else if req.PersonaID != nil {
+		if _, err := s.store.GetPersona(ctx, *req.PersonaID); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+		patch.PersonaID = req.PersonaID
+	}
+	if isExplicitJSONNull(rawKeys, "profile_id") || (req.ProfileID != nil && *req.ProfileID == 0) {
+		patch.ClearProfileID = true
+	} else if req.ProfileID != nil {
+		if _, err := s.store.GetProfile(ctx, *req.ProfileID); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+		patch.ProfileID = req.ProfileID
+	}
+
+	if err := s.store.UpdateChat(ctx, chatID, patch); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
 	ch, err := s.store.GetChat(ctx, chatID)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	if err := s.store.UpdateChatTitle(ctx, chatID, title); err != nil {
-		s.mapAndWriteErr(c, err)
-		return
-	}
-	ch.Title = title
 	c.JSON(http.StatusOK, gin.H{
 		"id":         ch.ID,
 		"title":      ch.Title,
+		"persona_id": ch.PersonaID,
+		"profile_id": ch.ProfileID,
 		"updated_at": ch.UpdatedAt,
 	})
 }
@@ -777,7 +822,26 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 		msgs[i] = dto
 	}
 
-	display, err := s.buildChatDisplay(ctx, char, personaName)
+	var profileName string
+	var activeProfileID *uint64
+	if ch.ProfileID != nil && *ch.ProfileID > 0 {
+		if prof, pErr := s.store.GetProfile(ctx, *ch.ProfileID); pErr == nil {
+			profileName = prof.Name
+			activeProfileID = &prof.ID
+		}
+	}
+	if activeProfileID == nil {
+		if defStr, gErr := s.store.GetSetting(ctx, store.SettingDefaultProfile); gErr == nil {
+			if defID, pErr := strconv.ParseUint(strings.TrimSpace(defStr), 10, 64); pErr == nil && defID > 0 {
+				if prof, pErr := s.store.GetProfile(ctx, defID); pErr == nil {
+					profileName = prof.Name
+					activeProfileID = &prof.ID
+				}
+			}
+		}
+	}
+
+	display, err := s.buildChatDisplay(ctx, char, ch, personaName)
 	if err != nil {
 		return nil, err
 	}
@@ -789,6 +853,8 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 		CharacterAvatar: assetURL(char.AvatarPath),
 		PersonaID:       ch.PersonaID,
 		PersonaName:     personaName,
+		ProfileID:       ch.ProfileID,
+		ProfileName:     profileName,
 		Title:           ch.Title,
 		CurrentLeafID:   ch.CurrentLeafID,
 		HasState:        hasState,
@@ -799,7 +865,7 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 	}, nil
 }
 
-func (s *Server) buildChatDisplay(ctx context.Context, char *model.Character, userName string) (chatDisplayDTO, error) {
+func (s *Server) buildChatDisplay(ctx context.Context, char *model.Character, ch *model.Chat, userName string) (chatDisplayDTO, error) {
 	globalRx, err := s.store.ListRegexScripts(ctx, "global", 0)
 	if err != nil {
 		return chatDisplayDTO{}, err
@@ -808,13 +874,26 @@ func (s *Server) buildChatDisplay(ctx context.Context, char *model.Character, us
 	if err != nil {
 		return chatDisplayDTO{}, err
 	}
-	var presetRx []model.RegexScript
-	if presetIDStr, err := s.store.GetSetting(ctx, store.SettingActivePreset); err == nil && strings.TrimSpace(presetIDStr) != "" {
-		if presetID, pErr := strconv.ParseUint(strings.TrimSpace(presetIDStr), 10, 64); pErr == nil && presetID > 0 {
-			presetRx, err = s.store.ListRegexScripts(ctx, "preset", presetID)
-			if err != nil {
-				return chatDisplayDTO{}, err
+	var presetID *uint64
+	if ch != nil && ch.ProfileID != nil && *ch.ProfileID > 0 {
+		if prof, pErr := s.store.GetProfile(ctx, *ch.ProfileID); pErr == nil {
+			presetID = prof.PresetID
+		}
+	}
+	if presetID == nil {
+		if defStr, gErr := s.store.GetSetting(ctx, store.SettingDefaultProfile); gErr == nil {
+			if defID, pErr := strconv.ParseUint(strings.TrimSpace(defStr), 10, 64); pErr == nil && defID > 0 {
+				if prof, pErr := s.store.GetProfile(ctx, defID); pErr == nil {
+					presetID = prof.PresetID
+				}
 			}
+		}
+	}
+	var presetRx []model.RegexScript
+	if presetID != nil && *presetID > 0 {
+		presetRx, err = s.store.ListRegexScripts(ctx, "preset", *presetID)
+		if err != nil {
+			return chatDisplayDTO{}, err
 		}
 	}
 

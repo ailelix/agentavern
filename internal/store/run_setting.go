@@ -9,12 +9,9 @@ import (
 )
 
 const (
-	SettingMainConnection        = "main_connection_id"
-	SettingBackgroundConnection  = "background_connection_id"
-	SettingActivePreset          = "active_preset_id"
-	SettingAgentMaxSteps         = "agent_max_steps"
-	SettingReviewEnabled         = "review_enabled"
-	SettingStateExtractorEnabled = "state_extractor_enabled"
+	SettingDefaultProfile        = "default_profile_id"
+	SettingBackgroundProfile     = "background_profile_id"
+	SettingAppearance            = "appearance"
 	SettingRawWindowTokens       = "raw_window_tokens"
 	SettingCompactionChunkTokens = "compaction_chunk_tokens"
 	SettingMemoryUpdateMode      = "memory_update_mode"

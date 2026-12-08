@@ -29,8 +29,8 @@ import (
 const backgroundWaitTimeout = 90 * time.Second
 
 var (
-	// ErrNoConnection is returned when SettingMainConnection is missing or invalid.
-	ErrNoConnection = errors.New("chat: no main connection configured")
+	// ErrNoProfile is returned when neither the chat nor the default profile is configured.
+	ErrNoProfile = errors.New("chat: no model profile configured")
 	// ErrBusy is returned when a generation is already running for the same chat.
 	ErrBusy = errors.New("chat: generation already in progress")
 	// ErrCannotRegenerate is returned when the current leaf cannot be regenerated.
@@ -107,6 +107,17 @@ func (s *Service) ScheduleCompaction(chatID uint64) {
 	runFn := s.resolveRunFunc()
 	s.jobs.Submit(chatID, "memory_compaction", func(jobCtx context.Context) error {
 		compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
+		if ch, err := s.store.GetChat(jobCtx, chatID); err == nil {
+			if _, bg, err := s.resolveProfiles(jobCtx, ch); err == nil && bg != nil {
+				compactor.Target = bg.Target
+				var bgPresetID *uint64
+				if bg.Profile != nil {
+					bgPresetID = bg.Profile.PresetID
+				}
+				compPrompt, _ := s.store.BackgroundPrompts(jobCtx, bgPresetID)
+				compactor.SystemPrompt = compPrompt
+			}
+		}
 		return compactor.MaybeCompact(jobCtx, chatID)
 	})
 }
@@ -132,7 +143,7 @@ func (s *Service) waitPendingJobs(ctx context.Context, chatID uint64) {
 
 // CreateChat creates a new chat and appends the chosen greeting (0 = first_mes, 1.. = alt greetings)
 // as the initial committed assistant message with macros preserved verbatim.
-func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID *uint64, greeting int) (*model.Chat, error) {
+func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID *uint64, profileID *uint64, greeting int) (*model.Chat, error) {
 	ch, err := s.store.GetCharacter(ctx, characterID)
 	if err != nil {
 		return nil, fmt.Errorf("load character: %w", err)
@@ -162,9 +173,25 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 		}
 	}
 
+	resolvedProfileID := profileID
+	if resolvedProfileID == nil {
+		if defStr, err := s.store.GetSetting(ctx, store.SettingDefaultProfile); err == nil && strings.TrimSpace(defStr) != "" {
+			if defID, pErr := strconv.ParseUint(strings.TrimSpace(defStr), 10, 64); pErr == nil && defID > 0 {
+				if _, gErr := s.store.GetProfile(ctx, defID); gErr == nil {
+					resolvedProfileID = &defID
+				}
+			}
+		}
+	} else {
+		if _, err := s.store.GetProfile(ctx, *resolvedProfileID); err != nil {
+			return nil, fmt.Errorf("load profile: %w", err)
+		}
+	}
+
 	chat := &model.Chat{
 		CharacterID: ch.ID,
 		PersonaID:   resolvedPersonaID,
+		ProfileID:   resolvedProfileID,
 		Title:       ch.Name,
 	}
 	if err := s.store.CreateChat(ctx, chat); err != nil {
@@ -552,8 +579,11 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		}
 		llmReq = built.Request
 	} else {
-		var err error
-		target, err = s.loadMainTarget(genCtx)
+		mainRes, _, err := s.resolveProfiles(genCtx, nil)
+		if err != nil {
+			return "", err
+		}
+		target = mainRes.Target
 		if err != nil {
 			return "", err
 		}
@@ -613,6 +643,14 @@ func sanitizeTargetError(err error, apiKey string) error {
 	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
 }
 
+type resolvedProfile struct {
+	Profile *model.ModelProfile
+	Target  *llm.Target
+	Preset  []model.PresetEntry
+	Regex   []model.RegexScript
+	Catalog *model.CatalogModel
+}
+
 type turnContext struct {
 	chat             *model.Chat
 	char             *model.Character
@@ -623,6 +661,7 @@ type turnContext struct {
 	regexes          []model.RegexScript
 	target           *llm.Target
 	bgTarget         *llm.Target
+	bgPresetID       *uint64
 	macros           prompt.Macros
 	maxSteps         int
 	maxContextTokens int
@@ -632,14 +671,13 @@ type turnContext struct {
 }
 
 func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnContext, error) {
-	target, err := s.loadMainTarget(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	chat, err := s.store.GetChat(ctx, chatID)
 	if err != nil {
 		return nil, fmt.Errorf("load chat: %w", err)
+	}
+	mainProf, bgProf, err := s.resolveProfiles(ctx, chat)
+	if err != nil {
+		return nil, err
 	}
 	char, err := s.store.GetCharacter(ctx, chat.CharacterID)
 	if err != nil {
@@ -680,43 +718,29 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		return nil, fmt.Errorf("load character regex: %w", err)
 	}
 
-	var presetEntries []model.PresetEntry
-	var presetRx []model.RegexScript
-	if presetIDStr, err := s.store.GetSetting(ctx, store.SettingActivePreset); err == nil && presetIDStr != "" {
-		if presetID, parseErr := strconv.ParseUint(presetIDStr, 10, 64); parseErr == nil && presetID > 0 {
-			presetEntries, err = s.store.ListPresetEntries(ctx, presetID)
-			if err != nil {
-				return nil, fmt.Errorf("load preset entries: %w", err)
-			}
-			presetRx, err = s.store.ListRegexScripts(ctx, "preset", presetID)
-			if err != nil {
-				return nil, fmt.Errorf("load preset regex: %w", err)
-			}
-		}
-	}
-
 	var allRegex []model.RegexScript
 	allRegex = append(allRegex, globalRx...)
-	allRegex = append(allRegex, presetRx...)
+	allRegex = append(allRegex, mainProf.Regex...)
 	allRegex = append(allRegex, charRx...)
 
-	maxSteps := 6
-	if msStr, err := s.store.GetSetting(ctx, store.SettingAgentMaxSteps); err == nil && msStr != "" {
-		if v, convErr := strconv.Atoi(msStr); convErr == nil && v > 0 {
-			maxSteps = v
-		}
+	maxSteps := mainProf.Profile.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 6
 	}
 
 	maxContextTokens := memory.DefaultMaxContextTokens
-	if mcStr, err := s.store.GetSetting(ctx, store.SettingMaxContextTokens); err == nil && mcStr != "" {
+	if mcStr, err := s.store.GetSetting(ctx, store.SettingMaxContextTokens); err == nil && strings.TrimSpace(mcStr) != "" {
 		if v, convErr := strconv.Atoi(strings.TrimSpace(mcStr)); convErr == nil && v > 0 {
 			maxContextTokens = v
 		}
+	} else if mainProf.Catalog != nil && mainProf.Catalog.Context > 0 {
+		maxContextTokens = mainProf.Catalog.Context
 	}
 
-	reviewEnabled := s.boolSetting(ctx, store.SettingReviewEnabled)
-	extractorEnabled := s.boolSetting(ctx, store.SettingStateExtractorEnabled)
-	bgTarget := s.loadBackgroundTarget(ctx, target)
+	var bgPresetID *uint64
+	if bgProf.Profile != nil {
+		bgPresetID = bgProf.Profile.PresetID
+	}
 
 	var stateSchema *state.Schema
 	if ss, err := s.store.GetStateSchema(ctx, chat.ID); err == nil {
@@ -730,31 +754,23 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		chat:             chat,
 		char:             char,
 		persona:          persona,
-		preset:           presetEntries,
+		preset:           mainProf.Preset,
 		lore:             lore,
 		lorebookName:     lorebookName,
 		regexes:          allRegex,
-		target:           target,
-		bgTarget:         bgTarget,
+		target:           mainProf.Target,
+		bgTarget:         bgProf.Target,
+		bgPresetID:       bgPresetID,
 		macros:           prompt.Macros{Char: char.Name, User: userName},
 		maxSteps:         maxSteps,
 		maxContextTokens: maxContextTokens,
-		reviewEnabled:    reviewEnabled,
-		extractorEnabled: extractorEnabled,
+		reviewEnabled:    mainProf.Profile.ReviewEnabled,
+		extractorEnabled: mainProf.Profile.StateExtractorEnabled,
 		stateSchema:      stateSchema,
 	}, nil
 }
 
-func (s *Service) boolSetting(ctx context.Context, key string) bool {
-	val, err := s.store.GetSetting(ctx, key)
-	if err != nil {
-		return false
-	}
-	lower := strings.ToLower(strings.TrimSpace(val))
-	return lower == "true" || lower == "1"
-}
-
-func (s *Service) resolveProfileTarget(ctx context.Context, profileID uint64) (*llm.Target, error) {
+func (s *Service) resolveOneProfile(ctx context.Context, profileID uint64) (*resolvedProfile, error) {
 	prof, err := s.store.GetProfile(ctx, profileID)
 	if err != nil {
 		return nil, err
@@ -769,43 +785,89 @@ func (s *Service) resolveProfileTarget(ctx context.Context, profileID uint64) (*
 			cm = found
 		}
 	}
-	return llm.Resolve(prov, prof, cm), nil
+	res := &resolvedProfile{
+		Profile: prof,
+		Target:  llm.Resolve(prov, prof, cm),
+		Catalog: cm,
+	}
+	if prof.PresetID != nil && *prof.PresetID > 0 {
+		entries, err := s.store.ListPresetEntries(ctx, *prof.PresetID)
+		if err != nil {
+			return nil, fmt.Errorf("load preset entries: %w", err)
+		}
+		rx, err := s.store.ListRegexScripts(ctx, "preset", *prof.PresetID)
+		if err != nil {
+			return nil, fmt.Errorf("load preset regex: %w", err)
+		}
+		res.Preset = entries
+		res.Regex = rx
+	}
+	return res, nil
 }
 
-func (s *Service) loadBackgroundTarget(ctx context.Context, fallback *llm.Target) *llm.Target {
-	idStr, err := s.store.GetSetting(ctx, store.SettingBackgroundConnection)
-	if err != nil || strings.TrimSpace(idStr) == "" {
-		return fallback
+func (s *Service) resolveProfiles(ctx context.Context, ch *model.Chat) (main *resolvedProfile, bg *resolvedProfile, err error) {
+	if ch != nil && ch.ProfileID != nil && *ch.ProfileID > 0 {
+		r, rErr := s.resolveOneProfile(ctx, *ch.ProfileID)
+		if rErr == nil {
+			main = r
+		} else if !errors.Is(rErr, gorm.ErrRecordNotFound) {
+			return nil, nil, fmt.Errorf("load chat profile: %w", rErr)
+		}
 	}
-	id, err := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
-	if err != nil || id == 0 {
-		return fallback
+	if main == nil {
+		idStr, gErr := s.store.GetSetting(ctx, store.SettingDefaultProfile)
+		if gErr != nil || strings.TrimSpace(idStr) == "" {
+			return nil, nil, ErrNoProfile
+		}
+		id, pErr := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
+		if pErr != nil || id == 0 {
+			return nil, nil, ErrNoProfile
+		}
+		r, rErr := s.resolveOneProfile(ctx, id)
+		if errors.Is(rErr, gorm.ErrRecordNotFound) {
+			return nil, nil, ErrNoProfile
+		}
+		if rErr != nil {
+			return nil, nil, fmt.Errorf("load default profile: %w", rErr)
+		}
+		main = r
 	}
-	target, err := s.resolveProfileTarget(ctx, id)
-	if err != nil {
-		s.log.Warn("load background profile failed, falling back to main", "profile_id", id, "err", err)
-		return fallback
-	}
-	return target
-}
 
-func (s *Service) loadMainTarget(ctx context.Context) (*llm.Target, error) {
-	idStr, err := s.store.GetSetting(ctx, store.SettingMainConnection)
-	if err != nil || idStr == "" {
-		return nil, ErrNoConnection
+	if bgStr, gErr := s.store.GetSetting(ctx, store.SettingBackgroundProfile); gErr == nil && strings.TrimSpace(bgStr) != "" {
+		if bgID, pErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); pErr == nil && bgID > 0 {
+			r, rErr := s.resolveOneProfile(ctx, bgID)
+			if rErr == nil {
+				if r.Profile.PresetID == nil {
+					if bp, bErr := s.store.EnsureBackgroundPreset(ctx); bErr == nil {
+						if entries, eErr := s.store.ListPresetEntries(ctx, bp.ID); eErr == nil {
+							r.Preset = entries
+						}
+					}
+				}
+				return main, r, nil
+			}
+			if !errors.Is(rErr, gorm.ErrRecordNotFound) {
+				s.log.Warn("load background profile failed, falling back to main", "profile_id", bgID, "err", rErr)
+			}
+		}
 	}
-	id, err := strconv.ParseUint(idStr, 10, 64)
-	if err != nil || id == 0 {
-		return nil, ErrNoConnection
+
+	profCopy := *main.Profile
+	profCopy.PresetID = nil
+	var bgEntries []model.PresetEntry
+	if bp, bErr := s.store.EnsureBackgroundPreset(ctx); bErr == nil {
+		profCopy.PresetID = &bp.ID
+		if entries, eErr := s.store.ListPresetEntries(ctx, bp.ID); eErr == nil {
+			bgEntries = entries
+		}
 	}
-	target, err := s.resolveProfileTarget(ctx, id)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, ErrNoConnection
+	bg = &resolvedProfile{
+		Profile: &profCopy,
+		Target:  main.Target,
+		Preset:  bgEntries,
+		Catalog: main.Catalog,
 	}
-	if err != nil {
-		return nil, fmt.Errorf("load main profile: %w", err)
-	}
-	return target, nil
+	return main, bg, nil
 }
 
 func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (<-chan Event, error) {
@@ -869,6 +931,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			OnCommitted: func(c agent.TurnCommit) {
 				s.persistStickyInjects(ctx, tc.chat.ID, c.StickyInjects)
 				runFn := s.resolveRunFunc()
+				compPrompt, extPrompt := s.store.BackgroundPrompts(ctx, tc.bgPresetID)
 				if tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
 					bgTarget := tc.bgTarget
 					if bgTarget == nil {
@@ -883,6 +946,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 							AssistantMsgID:   c.AssistantMsg.ID,
 							ParentSnapshotID: c.BaseSnapshotID,
 							Target:           bgTarget,
+							SystemPrompt:     extPrompt,
 							InitialStateView: c.InitialStateView,
 							MainPatches:      c.MainPatches,
 							UserText:         c.UserText,
@@ -896,8 +960,14 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 					if mode, err := s.store.GetSetting(ctx, store.SettingMemoryUpdateMode); err == nil && strings.TrimSpace(mode) == "every_reply" {
 						jobName = "memory_update"
 					}
+					bgTarget := tc.bgTarget
+					if bgTarget == nil {
+						bgTarget = tc.target
+					}
 					s.jobs.Submit(tc.chat.ID, jobName, func(jobCtx context.Context) error {
 						compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
+						compactor.Target = bgTarget
+						compactor.SystemPrompt = compPrompt
 						return compactor.ProcessAfterTurn(jobCtx, tc.chat.ID, msgID)
 					})
 				}

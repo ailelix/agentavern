@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"strconv"
+	"strings"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/ailelix/AgenTavern/internal/model"
 )
@@ -28,8 +31,30 @@ type ProfilePatch struct {
 }
 
 // CreateProfile persists a new ModelProfile.
+// If default_profile_id is unset, the newly created profile automatically becomes the default.
 func (s *Store) CreateProfile(ctx context.Context, p *model.ModelProfile) error {
-	return s.db.WithContext(ctx).Create(p).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(p).Error; err != nil {
+			return err
+		}
+		var defSetting model.Setting
+		err := tx.Where("key = ?", SettingDefaultProfile).First(&defSetting).Error
+		if err == gorm.ErrRecordNotFound || (err == nil && strings.TrimSpace(defSetting.Value) == "") {
+			st := model.Setting{
+				Key:   SettingDefaultProfile,
+				Value: strconv.FormatUint(p.ID, 10),
+			}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "key"}},
+				DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+			}).Create(&st).Error; err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // GetProfile returns a ModelProfile by ID.
@@ -104,9 +129,27 @@ func (s *Store) UpdateProfile(ctx context.Context, id uint64, patch ProfilePatch
 	})
 }
 
-// DeleteProfile deletes a ModelProfile by ID.
+// DeleteProfile deletes a ModelProfile by ID, clears chat profile references,
+// and clears default_profile_id / background_profile_id if they pointed to it.
 func (s *Store) DeleteProfile(ctx context.Context, id uint64) error {
-	return s.db.WithContext(ctx).Delete(&model.ModelProfile{}, id).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Chat{}).Where("profile_id = ?", id).Update("profile_id", nil).Error; err != nil {
+			return err
+		}
+		if err := tx.Delete(&model.ModelProfile{}, id).Error; err != nil {
+			return err
+		}
+		idStr := strconv.FormatUint(id, 10)
+		for _, k := range []string{SettingDefaultProfile, SettingBackgroundProfile} {
+			var st model.Setting
+			if err := tx.Where("key = ?", k).First(&st).Error; err == nil && strings.TrimSpace(st.Value) == idStr {
+				if err := tx.Model(&model.Setting{}).Where("key = ?", k).Update("value", "").Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // CountProfilesByPreset returns a map of presetID -> number of profiles referencing it.

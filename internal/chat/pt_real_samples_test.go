@@ -92,7 +92,7 @@ func setupRealSampleService(t *testing.T) (*Service, *store.Store, *warnRecorder
 	if err := st.CreateProfile(ctx, prof); err != nil {
 		t.Fatalf("CreateProfile: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
+	if err := st.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 
@@ -132,7 +132,7 @@ func TestPTRealSampleLord(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	chatObj, err := svc.CreateChat(ctx, res.ID, nil, 0)
+	chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestPTRealSampleTauriCards(t *testing.T) {
 			}
 
 			ctx := context.Background()
-			chatObj, err := svc.CreateChat(ctx, res.ID, nil, 0)
+			chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil, 0)
 			if err != nil {
 				t.Fatalf("CreateChat(%s): %v", fn, err)
 			}

@@ -18,7 +18,7 @@ const (
 	CodeBadRequest   = "bad_request"
 	CodeConflict     = "conflict"
 	CodeBusy         = "busy"
-	CodeNoConnection = "no_connection"
+	CodeNoProfile    = "no_profile"
 	CodeUnauthorized = "unauthorized"
 	CodeInternal     = "internal"
 )
@@ -42,8 +42,8 @@ func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 		writeErr(c, http.StatusNotFound, CodeNotFound, "请求的资源不存在")
 	case errors.Is(err, chat.ErrBusy):
 		writeErr(c, http.StatusConflict, CodeBusy, "当前聊天正在生成回复，请稍候")
-	case errors.Is(err, chat.ErrNoConnection):
-		writeErr(c, http.StatusBadRequest, CodeNoConnection, "尚未配置主连接，请先在设置中添加并设为主连接")
+	case errors.Is(err, chat.ErrNoProfile):
+		writeErr(c, http.StatusConflict, CodeNoProfile, "尚未配置模型方案，请先添加并设为默认方案")
 	case errors.Is(err, store.ErrKeyRequiredForURLChange):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "修改 Base URL 时必须重新填写 API Key")
 	case errors.Is(err, store.ErrProviderInUse):

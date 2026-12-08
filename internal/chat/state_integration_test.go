@@ -57,7 +57,7 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 	if err := st.CreateProfile(ctx, bgProf); err != nil {
 		t.Fatalf("CreateProfile bg: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(mainProf.ID, 10)); err != nil {
+	if err := st.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(mainProf.ID, 10)); err != nil {
 		t.Fatalf("PutSetting main: %v", err)
 	}
 
@@ -73,7 +73,7 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	// 1. Create chat with alt greeting (greeting=1): overrides applied and <UpdateVariable> stripped.
-	chatObj, err := svc.CreateChat(ctx, res.ID, nil, 1)
+	chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil, 1)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -188,10 +188,11 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 	}
 
 	// 4a. Enable background state_extract with reused snapshot -> creates new snapshot via bg profile.
-	if err := st.PutSetting(ctx, store.SettingStateExtractorEnabled, "true"); err != nil {
+	enableExt := true
+	if err := st.UpdateProfile(ctx, mainProf.ID, store.ProfilePatch{StateExtractorEnabled: &enableExt}); err != nil {
 		t.Fatalf("enable extractor: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingBackgroundConnection, strconv.FormatUint(bgProf.ID, 10)); err != nil {
+	if err := st.PutSetting(ctx, store.SettingBackgroundProfile, strconv.FormatUint(bgProf.ID, 10)); err != nil {
 		t.Fatalf("set bg prof: %v", err)
 	}
 
@@ -377,7 +378,7 @@ func TestCreateChatGreetingEJSRendered(t *testing.T) {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
 
-	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, 1)
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil, 1)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -397,7 +398,7 @@ func TestCreateChatGreetingEJSRendered(t *testing.T) {
 	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: chDyn}); err != nil {
 		t.Fatalf("CreateCharacterGraph dyn: %v", err)
 	}
-	chatDyn, err := svc.CreateChat(ctx, chDyn.ID, nil, 0)
+	chatDyn, err := svc.CreateChat(ctx, chDyn.ID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat dyn: %v", err)
 	}
@@ -415,7 +416,7 @@ func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _, charID := setupChatTest(t)
 
-	chatObj, err := svc.CreateChat(ctx, charID, nil, 0)
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}

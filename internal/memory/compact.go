@@ -28,6 +28,7 @@ type Compactor struct {
 	store        *store.Store
 	log          *slog.Logger
 	run          RunFunc
+	Target       *llm.Target
 	SystemPrompt string
 }
 
@@ -235,9 +236,13 @@ func (c *Compactor) runStructuredMemoryLLM(
 	chunk []model.Message,
 	startFloor int,
 ) (Document, model.TokenUsage, error) {
-	target, err := c.loadTarget(ctx)
-	if err != nil {
-		return Document{}, model.TokenUsage{}, err
+	target := c.Target
+	if target == nil {
+		var err error
+		target, err = c.loadTarget(ctx)
+		if err != nil {
+			return Document{}, model.TokenUsage{}, err
+		}
 	}
 
 	skipItems := c.hasInventoryState(ctx, chatID)
@@ -384,20 +389,20 @@ func (c *Compactor) loadIntSetting(ctx context.Context, key string, def int) int
 }
 
 func (c *Compactor) loadTarget(ctx context.Context) (*llm.Target, error) {
-	if bgStr, err := c.store.GetSetting(ctx, store.SettingBackgroundConnection); err == nil && strings.TrimSpace(bgStr) != "" {
+	if bgStr, err := c.store.GetSetting(ctx, store.SettingBackgroundProfile); err == nil && strings.TrimSpace(bgStr) != "" {
 		if id, parseErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); parseErr == nil && id > 0 {
 			if target, err := c.loadProfileTarget(ctx, id); err == nil {
 				return target, nil
 			}
 		}
 	}
-	mainStr, err := c.store.GetSetting(ctx, store.SettingMainConnection)
+	mainStr, err := c.store.GetSetting(ctx, store.SettingDefaultProfile)
 	if err != nil || strings.TrimSpace(mainStr) == "" {
-		return nil, errors.New("memory: no main or background profile configured")
+		return nil, errors.New("memory: no default or background profile configured")
 	}
 	id, err := strconv.ParseUint(strings.TrimSpace(mainStr), 10, 64)
 	if err != nil || id == 0 {
-		return nil, errors.New("memory: invalid main profile id")
+		return nil, errors.New("memory: invalid default profile id")
 	}
 	return c.loadProfileTarget(ctx, id)
 }

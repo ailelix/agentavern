@@ -10,7 +10,6 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/model"
-	"github.com/ailelix/AgenTavern/internal/store"
 )
 
 type loreEntryDTO struct {
@@ -292,9 +291,6 @@ func (s *Server) deletePreset(c *gin.Context) {
 	if err := s.store.DeletePreset(ctx, id); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
-	}
-	if cur, err := s.store.GetSetting(ctx, store.SettingActivePreset); err == nil && strings.TrimSpace(cur) == strconv.FormatUint(id, 10) {
-		_ = s.store.PutSetting(ctx, store.SettingActivePreset, "")
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

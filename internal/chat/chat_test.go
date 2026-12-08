@@ -48,7 +48,7 @@ func setupChatTest(t *testing.T) (*Service, *store.Store, *gorm.DB, uint64) {
 	if err := st.CreateProfile(ctx, prof); err != nil {
 		t.Fatalf("CreateProfile: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
+	if err := st.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 
@@ -91,7 +91,7 @@ func TestChatCreateSendAndAgentRun(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(ctx, charID, nil, 0)
+	chat, err := svc.CreateChat(ctx, charID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestChatRegenerateSwipe(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(ctx, charID, nil, 0)
+	chat, err := svc.CreateChat(ctx, charID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestChatCancelDuringStream(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(baseCtx, charID, nil, 0)
+	chat, err := svc.CreateChat(baseCtx, charID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -289,7 +289,7 @@ func TestChatConcurrentSendBusy(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(ctx, charID, nil, 0)
+	chat, err := svc.CreateChat(ctx, charID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestPTInjectPromptStickyAcrossTurns(t *testing.T) {
 		return chEv, nil
 	}
 
-	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, 0)
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil, 0)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
