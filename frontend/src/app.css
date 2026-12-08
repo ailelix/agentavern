@@ -1,5 +1,6 @@
 :root {
 	color-scheme: dark;
+	accent-color: var(--accent);
 	--bg: #12141C;
 	--surface: #171A23;
 	--surface-2: #1D2130;
