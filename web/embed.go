@@ -1,4 +1,4 @@
-// Package web embeds the built SvelteKit SPA (frontend/ → web/dist).
+// Package web embeds the built Vite SPA (frontend/ → web/dist).
 package web
 
 import (

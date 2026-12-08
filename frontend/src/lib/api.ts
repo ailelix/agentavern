@@ -1,4 +1,4 @@
-import { goto } from '$app/navigation';
+import { navigate } from '../router.svelte.ts';
 import type {
 	AgentRun,
 	AppSettings,
@@ -47,7 +47,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
 		// ignore non-JSON error body
 	}
 	if (res.status === 401 && typeof window !== 'undefined' && window.location.pathname !== '/login') {
-		void goto('/login');
+		void navigate('/login');
 	}
 	return new ApiError(res.status, code, msg);
 }

@@ -6,7 +6,7 @@ import { rolldown } from 'rolldown';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const nodeModules = path.join(rootDir, 'node_modules');
-const outDir = path.join(rootDir, 'static', 'compat', 'vendor');
+const outDir = path.join(rootDir, 'public', 'compat', 'vendor');
 
 fs.mkdirSync(outDir, { recursive: true });
 

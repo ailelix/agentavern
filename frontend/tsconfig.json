@@ -1,8 +1,15 @@
 {
-	"extends": "$app/tsconfig",
 	"compilerOptions": {
-		"strict": true
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"allowImportingTsExtensions": true,
+		"noEmit": true,
+		"strict": true,
+		"isolatedModules": true,
+		"skipLibCheck": true,
+		"types": ["vite/client"]
 	},
-	"include": ["src", "vite.config.ts", "prettier.config.js"],
+	"include": ["src", "vite.config.ts", "svelte.config.js", "prettier.config.js"],
 	"exclude": ["src/**/*.test.ts"]
 }

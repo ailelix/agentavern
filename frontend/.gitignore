@@ -6,8 +6,7 @@ node_modules
 .netlify
 .wrangler
 .cloudflare
-/.svelte-kit
-/static/compat/vendor
+/public/compat/vendor
 /build
 
 # OS

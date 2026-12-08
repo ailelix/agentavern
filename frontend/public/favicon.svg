@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="A logo">
+  <title>AgenTavern</title>
+  <rect width="512" height="512" fill="#12141C"/>
+  <g transform="translate(256 256) scale(1.06) translate(-256.5 -256)"
+     fill="none" stroke="#FFFFFF" stroke-width="23" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M168.0 322.0 C169.9 304.2 160.4 283.7 144.2 276.2 C128.0 268.6 106.4 275.6 94.9 294.9 C83.5 314.3 83.9 344.7 98.2 365.0 C112.5 385.3 139.9 393.2 162.1 380.4 C212.3 351.4 288.2 186.7 356.0 100.0 L340 412"/>
+    <path d="M425.0 244.0 C400.0 262.0 336.8 312.0 273.0 312.0 C233.2 312.0 201.0 289.6 201.0 262.0 C201.0 234.4 233.2 212.0 273.0 212.0 C312.8 212.0 345.0 234.4 345.0 262.0 C345.0 280.0 338.0 295.0 320.1 303.9"/>
+  </g>
+</svg>

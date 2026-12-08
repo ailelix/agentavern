@@ -198,7 +198,7 @@ func (s *Server) health(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": status, "version": version.Version})
 }
 
-// spaHandler serves built assets and falls back to 200.html so client-side
+// spaHandler serves built assets and falls back to index.html so client-side
 // routes survive a page reload. Unknown /api/* paths stay 404 (or 401 when auth is enabled).
 func (s *Server) spaHandler() gin.HandlerFunc {
 	var files http.Handler
@@ -221,14 +221,14 @@ func (s *Server) spaHandler() gin.HandlerFunc {
 		name := strings.TrimPrefix(path.Clean(c.Request.URL.Path), "/")
 		if name != "" {
 			if st, err := fs.Stat(s.spa, name); err == nil && !st.IsDir() {
-				if strings.HasPrefix(name, "_app/immutable/") {
+				if strings.HasPrefix(name, "assets/") {
 					c.Header("Cache-Control", "public, max-age=31536000, immutable")
 				}
 				files.ServeHTTP(c.Writer, c.Request)
 				return
 			}
 		}
-		page, err := fs.ReadFile(s.spa, "200.html")
+		page, err := fs.ReadFile(s.spa, "index.html")
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				c.String(http.StatusNotFound, "frontend not built: run `make frontend`")
