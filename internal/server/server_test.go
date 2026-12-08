@@ -506,6 +506,114 @@ func TestCopyAndReplace(t *testing.T) {
 	}
 }
 
+func TestBranchFromGreetingAndForeignID(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	ch := &model.Character{Name: "BranchChar", FirstMes: "Hello traveler!"}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	code, raw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/messages/%d/branch", env.ts.URL, *chatObj.CurrentLeafID), nil)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("branch greeting status = %d: %s", code, raw)
+	}
+	var detail struct {
+		ID       uint64 `json:"id"`
+		Title    string `json:"title"`
+		Messages []struct {
+			ID      uint64 `json:"id"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		t.Fatalf("decode branched chat: %v", err)
+	}
+	if detail.ID == chatObj.ID || len(detail.Messages) != 1 || detail.Messages[0].Content != "Hello traveler!" {
+		t.Fatalf("unexpected branched greeting detail: %+v", detail)
+	}
+
+	// Non-existent message ID returns 404.
+	if code, body := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/messages/999999/branch", nil); code != http.StatusNotFound {
+		t.Fatalf("branch foreign id status = %d, want 404: %s", code, body)
+	}
+}
+
+func TestSwipeOnlyLast(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	prov := &model.Provider{Name: "FakeProv", Type: "openai_chat", APIKey: "sk-fake"}
+	_ = env.store.CreateProvider(ctx, prov)
+	prof := &model.ModelProfile{Name: "Fake", ProviderID: prov.ID, ModelID: "gpt-fake"}
+	_ = env.store.CreateProfile(ctx, prof)
+
+	ch := &model.Character{Name: "SwipeChar", FirstMes: "Greet"}
+	_ = env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch})
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, &prof.ID, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	// Turn 1 with two swipes: u1 -> a1s1, a1s2.
+	u1 := &model.Message{ChatID: chatObj.ID, ParentID: chatObj.CurrentLeafID, Role: "user", Content: "u1", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, u1)
+	a1s1 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: "a1s1", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, a1s1)
+	a1s2 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: "a1s2", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, a1s2)
+
+	// Turn 2 with two swipes: u2 -> a2s1, a2s2 (leaf = a2s2).
+	u2 := &model.Message{ChatID: chatObj.ID, ParentID: &a1s2.ID, Role: "user", Content: "u2", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, u2)
+	a2s1 := &model.Message{ChatID: chatObj.ID, ParentID: &u2.ID, Role: "assistant", Content: "a2s1", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, a2s1)
+	a2s2 := &model.Message{ChatID: chatObj.ID, ParentID: &u2.ID, Role: "assistant", Content: "a2s2", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, a2s2)
+
+	// 1. Selecting earlier sibling a1s1 must return 400 swipe_not_last and keep leaf at a2s2.
+	code, errRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/messages/%d/select", env.ts.URL, a1s1.ID), nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("select earlier swipe status = %d, want 400: %s", code, errRaw)
+	}
+	var errResp server.ErrorResponse
+	_ = json.Unmarshal(errRaw, &errResp)
+	if errResp.Code != "swipe_not_last" {
+		t.Fatalf("select earlier swipe code = %q, want swipe_not_last", errResp.Code)
+	}
+	reloaded, _ := env.store.GetChat(ctx, chatObj.ID)
+	if reloaded.CurrentLeafID == nil || *reloaded.CurrentLeafID != a2s2.ID {
+		t.Fatalf("leaf changed after rejected select: %v", reloaded.CurrentLeafID)
+	}
+
+	// 2. Selecting last reply's sibling a2s1 succeeds.
+	code, okRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/messages/%d/select", env.ts.URL, a2s1.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("select last swipe status = %d: %s", code, okRaw)
+	}
+	reloaded, _ = env.store.GetChat(ctx, chatObj.ID)
+	if reloaded.CurrentLeafID == nil || *reloaded.CurrentLeafID != a2s1.ID {
+		t.Fatalf("expected leaf = %d, got %v", a2s1.ID, reloaded.CurrentLeafID)
+	}
+
+	// 3. Appending user message u3 and calling regenerate returns 400 regenerate_needs_assistant.
+	u3 := &model.Message{ChatID: chatObj.ID, ParentID: &a2s1.ID, Role: "user", Content: "u3", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, u3)
+	code, regRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/chats/%d/regenerate", env.ts.URL, chatObj.ID), nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("regenerate on user leaf status = %d, want 400: %s", code, regRaw)
+	}
+	_ = json.Unmarshal(regRaw, &errResp)
+	if errResp.Code != "regenerate_needs_assistant" {
+		t.Fatalf("regenerate code = %q, want regenerate_needs_assistant", errResp.Code)
+	}
+}
+
 func TestPasswordAuthFlow(t *testing.T) {
 	env := setupTestServer(t, "tavern-pass-42")
 

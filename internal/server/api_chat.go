@@ -276,6 +276,25 @@ func (s *Server) selectMessage(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
+	ch, err := s.store.GetChat(ctx, msg.ChatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if msg.Role != "assistant" || ch.CurrentLeafID == nil {
+		writeErr(c, http.StatusBadRequest, CodeSwipeNotLast, "只能切换最后一条 AI 回复的 Swipe")
+		return
+	}
+	leaf, err := s.store.GetMessage(ctx, *ch.CurrentLeafID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if leaf.Role != "assistant" || !equalUint64Ptr(msg.ParentID, leaf.ParentID) {
+		writeErr(c, http.StatusBadRequest, CodeSwipeNotLast, "只能切换最后一条 AI 回复的 Swipe")
+		return
+	}
+
 	leafID, err := s.store.DescendToLatestLeaf(ctx, msg.ChatID, msg.ID)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
@@ -285,7 +304,7 @@ func (s *Server) selectMessage(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	ch, err := s.store.GetChat(ctx, msg.ChatID)
+	ch, err = s.store.GetChat(ctx, msg.ChatID)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
@@ -296,6 +315,35 @@ func (s *Server) selectMessage(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, detail)
+}
+
+func (s *Server) branchMessage(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	newChat, err := s.store.BranchChat(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	detail, err := s.buildChatDetail(ctx, newChat)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, detail)
+}
+
+func equalUint64Ptr(a, b *uint64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 func (s *Server) patchMessage(c *gin.Context) {

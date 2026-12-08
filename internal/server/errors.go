@@ -14,13 +14,15 @@ import (
 )
 
 const (
-	CodeNotFound     = "not_found"
-	CodeBadRequest   = "bad_request"
-	CodeConflict     = "conflict"
-	CodeBusy         = "busy"
-	CodeNoProfile    = "no_profile"
-	CodeUnauthorized = "unauthorized"
-	CodeInternal     = "internal"
+	CodeNotFound                 = "not_found"
+	CodeBadRequest               = "bad_request"
+	CodeConflict                 = "conflict"
+	CodeBusy                     = "busy"
+	CodeNoProfile                = "no_profile"
+	CodeSwipeNotLast             = "swipe_not_last"
+	CodeRegenerateNeedsAssistant = "regenerate_needs_assistant"
+	CodeUnauthorized             = "unauthorized"
+	CodeInternal                 = "internal"
 )
 
 // ErrorResponse is the unified JSON error envelope returned by all API endpoints.
@@ -53,7 +55,7 @@ func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 	case errors.Is(err, store.ErrNotBackgroundPreset):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "只能重置后台预设")
 	case errors.Is(err, chat.ErrCannotRegenerate):
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "当前消息无法重新生成")
+		writeErr(c, http.StatusBadRequest, CodeRegenerateNeedsAssistant, "当前最后一条消息不是 AI 回复，无法重新生成")
 	case errors.Is(err, chat.ErrCannotPolish):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "只能润色或修改 AI 回复消息")
 	case errors.Is(err, importer.ErrUnknownFormat):

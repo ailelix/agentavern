@@ -171,6 +171,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/chats/:id/jobs/events", s.streamChatJobEvents)
 
 	api.POST("/messages/:id/select", s.selectMessage)
+	api.POST("/messages/:id/branch", s.branchMessage)
 	api.PATCH("/messages/:id", s.patchMessage)
 	api.DELETE("/messages/:id", s.deleteMessage)
 	api.POST("/messages/:id/polish", s.polishMessage)
