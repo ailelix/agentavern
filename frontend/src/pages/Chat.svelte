@@ -1,0 +1,920 @@
+<script lang="ts">
+	import { onDestroy, tick } from 'svelte';
+	import Icon from '../components/Icon.svelte';
+	import Modal from '../components/Modal.svelte';
+	import NotFound from './NotFound.svelte';
+	import Composer from './chat/Composer.svelte';
+	import MessageItem from './chat/MessageItem.svelte';
+	import { consumeChatSSE, formatToolEventLine, type StreamMode } from './chat/stream.ts';
+	import { t } from '../i18n/index.ts';
+	import { api, ApiError } from '../lib/api.ts';
+	import { compatReport } from '../lib/compatReport.ts';
+	import {
+		emitIfCompatLoaded,
+		ensureCompatLoaded,
+		getLoadedCompat,
+		refreshCompatIfLoaded,
+		setCompatHooks
+	} from '../lib/display/compatLoader.ts';
+	import type {
+		AgentRun,
+		CardScriptFull,
+		ChatDetail,
+		ChatMessage,
+		ModelProfile
+	} from '../lib/types.ts';
+	import { navigate } from '../router.svelte.ts';
+	import { appearance, settingsStore } from '../stores/settings.svelte.ts';
+	import { toast } from '../stores/toast.svelte.ts';
+
+	interface Props {
+		id: number;
+	}
+
+	let { id }: Props = $props();
+
+	let chat = $state<ChatDetail | null>(null);
+	let profiles = $state<ModelProfile[]>([]);
+	let loading = $state(true);
+	let notFound = $state(false);
+	let noProfileError = $state(false);
+
+	// Compat hidden scripts
+	let activeScripts = $state<CardScriptFull[]>([]);
+	let compatReady = $state(false);
+	let scriptButtons = $state<Array<{ ownerId: string; name: string }>>([]);
+
+	// Editing / prompts / runs / delete confirmation
+	let editingMsgId = $state<number | null>(null);
+	let savingEdit = $state(false);
+	let promptMsgId = $state<number | null>(null);
+	let promptMode = $state<'polish' | 'fix'>('polish');
+	let runsByMsg = $state<Record<number, AgentRun[] | 'loading'>>({});
+	let deleteTarget = $state<ChatMessage | null>(null);
+
+	// Composer & streaming
+	let inputText = $state('');
+	let generating = $state(false);
+	let abortCtrl: AbortController | null = null;
+	let streamMode = $state<StreamMode | null>(null);
+	let polishTargetId = $state<number | null>(null);
+	let lastRetryAction = $state<(() => void) | null>(null);
+
+	let stepTexts = $state<Record<number, string>>({});
+	let stepOrder = $state<number[]>([]);
+	let streamScratches = $state<string[]>([]);
+	let streamTools = $state<string[]>([]);
+	let completedToolSteps = $state(0);
+	let streamError = $state('');
+	let polishDraftText = $state('');
+
+	// 1.5s highlight for draft_edit
+	let flashText = $state('');
+	let flashMsgId = $state<number | null>(null);
+	let flashTimer: ReturnType<typeof setTimeout> | null = null;
+
+	let messagesEl: HTMLElement | undefined = $state();
+
+	let activeProfile = $derived.by(() => {
+		if (!chat) return null;
+		const targetId = chat.profile_id ?? settingsStore.data.default_profile_id;
+		if (!targetId) return null;
+		return profiles.find((p) => p.id === targetId) ?? null;
+	});
+
+	let maxSteps = $derived(activeProfile?.max_steps ?? 6);
+	let noProfile = $derived(profiles.length === 0 || noProfileError);
+	let lastMessage = $derived(
+		chat && chat.messages.length > 0 ? chat.messages[chat.messages.length - 1] : null
+	);
+	let draftCombinedText = $derived.by(() => {
+		if (streamMode === 'polish') return polishDraftText;
+		return stepOrder.map((s) => stepTexts[s] ?? '').join('');
+	});
+
+	function syncScriptButtons() {
+		const groups = getLoadedCompat()?.getAllScriptButtons?.() ?? [];
+		const flat: Array<{ ownerId: string; name: string }> = [];
+		for (const g of groups) {
+			for (const b of g.buttons ?? []) {
+				if (b.visible !== false && b.name) {
+					flat.push({ ownerId: g.scriptId, name: b.name });
+				}
+			}
+		}
+		scriptButtons = flat;
+	}
+
+	function configureCompatHooks() {
+		setCompatHooks({
+			onToast: (level: string, msg: string) => {
+				const mapped =
+					level === 'error'
+						? 'error'
+						: level === 'warning' || level === 'warn'
+							? 'warn'
+							: level === 'success'
+								? 'ok'
+								: 'info';
+				toast(mapped, msg);
+			},
+			onRefreshChat: async () => {
+				if (!chat) return;
+				chat = await api.getChat(chat.id);
+			},
+			onTriggerTurn: async () => {
+				handleRegenerate();
+			},
+			onScriptButtonsChange: () => {
+				syncScriptButtons();
+			}
+		});
+	}
+
+	function buildHiddenScriptSrcdoc(sc: CardScriptFull): string {
+		const endScript = '</scr' + 'ipt>';
+		const iframeId = `script-${sc.id}`;
+		const safeContent = (sc.content ?? '').replace(/<\/script/gi, '<\\/scr' + 'ipt');
+		const safeIframeId = JSON.stringify(iframeId).replace(/</g, '\\u003c');
+		const safeScriptId = JSON.stringify(String(sc.id)).replace(/</g, '\\u003c');
+		const safeScriptName = JSON.stringify(sc.name || `script-${sc.id}`).replace(/</g, '\\u003c');
+		const safeButtons = JSON.stringify(sc.buttons ?? []).replace(/</g, '\\u003c');
+		return [
+			'<!doctype html><html><head><meta charset="utf-8">',
+			'<script>',
+			`window.__AT_IFRAME_ID__=${safeIframeId};`,
+			`window.__AT_SCRIPT_ID__=${safeScriptId};`,
+			`window.__AT_SCRIPT_NAME__=${safeScriptName};`,
+			`window.__AT_SCRIPT_BUTTONS__=${safeButtons};`,
+			'window.addEventListener("error",function(e){try{window.parent&&window.parent.AgenTavernCompat&&window.parent.AgenTavernCompat.reportIframeError({iframeId:window.__AT_IFRAME_ID__,message:e.message||"Script error",stack:e.error&&e.error.stack});}catch(_){}});',
+			'window.addEventListener("unhandledrejection",function(e){try{var r=e.reason;window.parent&&window.parent.AgenTavernCompat&&window.parent.AgenTavernCompat.reportIframeError({iframeId:window.__AT_IFRAME_ID__,message:(r&&r.message)||String(r||"Unhandled rejection"),stack:r&&r.stack});}catch(_){}});',
+			endScript,
+			`<script src="/compat/vendor/jquery.min.js">${endScript}`,
+			`<script src="/compat/vendor/lodash.min.js">${endScript}`,
+			`<script src="/compat/vendor/toastr.min.js">${endScript}`,
+			`<script src="/compat/vendor/yaml.min.js">${endScript}`,
+			`<script src="/compat/vendor/zod.min.js">${endScript}`,
+			`<script src="/compat/predefine.js">${endScript}`,
+			'</head><body>',
+			`<script type="module">${safeContent}${endScript}`,
+			'</body></html>'
+		].join('');
+	}
+
+	async function scrollToBottom() {
+		await tick();
+		if (messagesEl) {
+			messagesEl.scrollTop = messagesEl.scrollHeight;
+		}
+	}
+
+	function triggerFlash(text: string, msgId: number | null) {
+		if (!text) return;
+		flashText = text;
+		flashMsgId = msgId;
+		if (flashTimer) clearTimeout(flashTimer);
+		flashTimer = setTimeout(() => {
+			flashText = '';
+			flashMsgId = null;
+			flashTimer = null;
+		}, 1500);
+	}
+
+	function cleanupScripts() {
+		const compat = getLoadedCompat();
+		if (compat?.unregisterIframe) {
+			for (const sc of activeScripts) {
+				compat.unregisterIframe(`script-${sc.id}`);
+			}
+		}
+	}
+
+	async function loadChat(targetChatId: number) {
+		cleanupScripts();
+		loading = true;
+		notFound = false;
+		noProfileError = false;
+		compatReady = false;
+		activeScripts = [];
+		scriptButtons = [];
+		editingMsgId = null;
+		promptMsgId = null;
+		runsByMsg = {};
+		streamError = '';
+		compatReport.reset();
+		configureCompatHooks();
+
+		try {
+			const [detail, profList] = await Promise.all([
+				api.getChat(targetChatId),
+				api.listProfiles()
+			]);
+			chat = detail;
+			profiles = profList;
+			try {
+				const scripts = await api.listCharacterScripts(detail.character_id);
+				const runnable = scripts.filter(
+					(s) => s.enabled && !s.is_mvu_bundle && !s.is_mvu_zod && s.content.trim() !== ''
+				);
+				activeScripts = runnable;
+				if (runnable.length > 0 || getLoadedCompat()) {
+					await ensureCompatLoaded(detail.id);
+					compatReady = true;
+					syncScriptButtons();
+					await emitIfCompatLoaded('chat_id_changed', String(detail.id));
+				}
+			} catch {
+				activeScripts = [];
+			}
+			await scrollToBottom();
+		} catch (err) {
+			if (err instanceof ApiError && err.status === 404) {
+				notFound = true;
+			} else {
+				toast('error', err instanceof ApiError ? err.message : t('common.loadFailed'));
+			}
+		} finally {
+			loading = false;
+		}
+	}
+
+	$effect(() => {
+		const target = id;
+		void loadChat(target);
+	});
+
+	onDestroy(() => {
+		if (abortCtrl) abortCtrl.abort();
+		if (flashTimer) clearTimeout(flashTimer);
+		cleanupScripts();
+	});
+
+	async function changeProfile(rawVal: string) {
+		if (!chat) return;
+		const profileId = rawVal ? Number(rawVal) : null;
+		try {
+			await api.patchChat(chat.id, { profile_id: profileId });
+			chat = await api.getChat(chat.id);
+			noProfileError = false;
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		}
+	}
+
+	function resetStreamState() {
+		stepTexts = {};
+		stepOrder = [];
+		streamScratches = [];
+		streamTools = [];
+		completedToolSteps = 0;
+		streamError = '';
+		polishDraftText = '';
+	}
+
+	function applyDraftEdit(oldText: string, newText: string) {
+		if (streamMode === 'polish') {
+			if (oldText && polishDraftText.includes(oldText)) {
+				polishDraftText = polishDraftText.replace(oldText, newText);
+			}
+		} else {
+			for (let i = stepOrder.length - 1; i >= 0; i--) {
+				const st = stepOrder[i];
+				if ((stepTexts[st] ?? '').includes(oldText)) {
+					stepTexts = { ...stepTexts, [st]: stepTexts[st].replace(oldText, newText) };
+					break;
+				}
+			}
+		}
+		triggerFlash(newText, polishTargetId);
+	}
+
+	async function runSSEStream(
+		mode: StreamMode,
+		endpoint: string,
+		body: unknown,
+		optimisticUserText?: string,
+		targetMsgForPolish?: ChatMessage
+	) {
+		if (!chat || generating) return;
+		const chatId = chat.id;
+
+		generating = true;
+		streamMode = mode;
+		polishTargetId = targetMsgForPolish ? targetMsgForPolish.id : null;
+		resetStreamState();
+		if (targetMsgForPolish) {
+			polishDraftText = targetMsgForPolish.content;
+		}
+
+		const prevMessages = chat.messages;
+		if (optimisticUserText !== undefined) {
+			const tempUser: ChatMessage = {
+				id: -Date.now(),
+				role: 'user',
+				content: optimisticUserText,
+				status: 'committed',
+				floor: prevMessages.length,
+				created_at: new Date().toISOString(),
+				scratch: '',
+				tool_steps: [],
+				swipe: { index: 1, total: 1, siblings: [] },
+				metrics: null
+			};
+			chat = { ...chat, messages: [...prevMessages, tempUser] };
+		}
+
+		abortCtrl = new AbortController();
+		await scrollToBottom();
+		void emitIfCompatLoaded('generation_started', mode);
+		if (optimisticUserText !== undefined) {
+			void emitIfCompatLoaded('message_sent');
+		}
+
+		try {
+			await consumeChatSSE(endpoint, body, abortCtrl.signal, {
+				onDelta: (step, txt) => {
+					if (!stepOrder.includes(step)) {
+						stepOrder = [...stepOrder, step];
+					}
+					stepTexts = { ...stepTexts, [step]: (stepTexts[step] ?? '') + txt };
+					void scrollToBottom();
+				},
+				onScratch: (step, txt) => {
+					const moved = txt || stepTexts[step] || '';
+					if (moved.trim()) {
+						streamScratches = [...streamScratches, moved];
+					}
+					if (step in stepTexts) {
+						const next = { ...stepTexts };
+						delete next[step];
+						stepTexts = next;
+						stepOrder = stepOrder.filter((s) => s !== step);
+					}
+				},
+				onToolCall: (_step, name, summary) => {
+					streamTools = [...streamTools, formatToolEventLine(name, summary)];
+				},
+				onToolResult: () => {
+					completedToolSteps += 1;
+				},
+				onDraftEdit: (oldStr, newStr) => {
+					applyDraftEdit(oldStr, newStr);
+				},
+				onDone: async (saved) => {
+					if (saved && flashText) {
+						flashMsgId = saved.id;
+					}
+					const fresh = await api.getChat(chatId);
+					chat = fresh;
+					await refreshCompatIfLoaded(fresh.id);
+					await emitIfCompatLoaded('generation_ended', saved?.content ?? '');
+					await emitIfCompatLoaded(
+						'message_received',
+						saved?.floor ?? Math.max(0, fresh.messages.length - 1)
+					);
+					resetStreamState();
+					await scrollToBottom();
+				},
+				onError: async (msg, receivedAnyEvent, status, code) => {
+					if (status === 409 && code === 'no_profile') {
+						noProfileError = true;
+					}
+					if (!receivedAnyEvent && optimisticUserText !== undefined && chat) {
+						chat = { ...chat, messages: prevMessages };
+						inputText = optimisticUserText;
+					} else if (receivedAnyEvent) {
+						try {
+							chat = await api.getChat(chatId);
+						} catch {
+							// keep existing messages if refresh fails
+						}
+					}
+					streamError = msg;
+				},
+				onAbort: async (receivedAnyEvent) => {
+					if (!receivedAnyEvent && optimisticUserText !== undefined && chat) {
+						chat = { ...chat, messages: prevMessages };
+					}
+					try {
+						chat = await api.getChat(chatId);
+					} catch {
+						// ignore
+					}
+					resetStreamState();
+				}
+			});
+		} finally {
+			generating = false;
+			abortCtrl = null;
+			streamMode = null;
+			polishTargetId = null;
+		}
+	}
+
+	function handleSend() {
+		if (!chat || generating || noProfile) return;
+		const text = inputText.trim();
+		if (!text) return;
+		inputText = '';
+		lastRetryAction = () => {
+			if (!chat) return;
+			void runSSEStream('send', `/api/chats/${chat.id}/send`, { text }, text);
+		};
+		void runSSEStream('send', `/api/chats/${chat.id}/send`, { text }, text);
+	}
+
+	function handleRegenerate() {
+		if (!chat || generating || noProfile) return;
+		lastRetryAction = () => {
+			if (!chat) return;
+			void runSSEStream('regenerate', `/api/chats/${chat.id}/regenerate`, undefined);
+		};
+		void runSSEStream('regenerate', `/api/chats/${chat.id}/regenerate`, undefined);
+	}
+
+	function handlePolish(m: ChatMessage, mode: 'polish' | 'fix', instruction: string) {
+		if (!chat || generating || noProfile) return;
+		if (mode === 'fix' && !instruction.trim()) return;
+		promptMsgId = null;
+		const body = { mode, instruction: instruction.trim() };
+		lastRetryAction = () => {
+			void runSSEStream('polish', `/api/messages/${m.id}/polish`, body, undefined, m);
+		};
+		void runSSEStream('polish', `/api/messages/${m.id}/polish`, body, undefined, m);
+	}
+
+	async function switchSwipe(targetId: number) {
+		if (generating) return;
+		try {
+			const updated = await api.selectMessage(targetId);
+			chat = updated;
+			await refreshCompatIfLoaded(updated.id);
+			await emitIfCompatLoaded('message_swiped', Math.max(0, updated.messages.length - 1));
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		}
+	}
+
+	function swipePrev() {
+		if (!lastMessage || lastMessage.role !== 'assistant' || lastMessage.swipe.index <= 1) return;
+		const target = lastMessage.swipe.siblings[lastMessage.swipe.index - 2];
+		if (target) void switchSwipe(target);
+	}
+
+	function swipeNext() {
+		if (
+			!lastMessage ||
+			lastMessage.role !== 'assistant' ||
+			lastMessage.swipe.index >= lastMessage.swipe.total
+		) {
+			return;
+		}
+		const target = lastMessage.swipe.siblings[lastMessage.swipe.index];
+		if (target) void switchSwipe(target);
+	}
+
+	async function saveEdit(msgId: number, content: string) {
+		if (!chat) return;
+		savingEdit = true;
+		try {
+			const updated = await api.patchMessage(msgId, content);
+			chat = {
+				...chat,
+				messages: chat.messages.map((m) => (m.id === msgId ? updated : m))
+			};
+			editingMsgId = null;
+			await refreshCompatIfLoaded(chat.id);
+			await emitIfCompatLoaded('message_edited', updated.floor);
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		} finally {
+			savingEdit = false;
+		}
+	}
+
+	async function confirmDeleteMessage() {
+		if (!chat || !deleteTarget) return;
+		const m = deleteTarget;
+		deleteTarget = null;
+		try {
+			await api.deleteMessage(m.id);
+			const fresh = await api.getChat(chat.id);
+			chat = fresh;
+			await refreshCompatIfLoaded(fresh.id);
+			await emitIfCompatLoaded('message_deleted', m.floor);
+			toast('ok', t('common.deleted'));
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		}
+	}
+
+	async function branchMessage(m: ChatMessage) {
+		try {
+			const branched = await api.branchFromMessage(m.id);
+			toast('ok', t('chat.branchCreated'));
+			navigate(`/chats/${branched.id}`);
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		}
+	}
+
+	async function toggleRuns(msgId: number) {
+		if (runsByMsg[msgId]) {
+			const next = { ...runsByMsg };
+			delete next[msgId];
+			runsByMsg = next;
+			return;
+		}
+		runsByMsg = { ...runsByMsg, [msgId]: 'loading' };
+		try {
+			const runs = await api.getMessageRuns(msgId);
+			runsByMsg = { ...runsByMsg, [msgId]: runs };
+		} catch {
+			const next = { ...runsByMsg };
+			delete next[msgId];
+			runsByMsg = next;
+		}
+	}
+
+	async function copyText(text: string) {
+		try {
+			await navigator.clipboard.writeText(text);
+			toast('ok', t('common.copied'));
+		} catch {
+			toast('error', t('common.saveFailed'));
+		}
+	}
+
+	function handleWindowKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && editingMsgId !== null) {
+			editingMsgId = null;
+		}
+	}
+</script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
+
+{#if notFound}
+	<div class="not-found-pad">
+		<NotFound />
+	</div>
+{:else if loading}
+	<div class="pad muted">{t('common.loading')}</div>
+{:else if chat}
+	<div class="chat-shell">
+		<header class="chat-head">
+			<a href={`/characters/${chat.character_id}`} class="back-btn" aria-label={t('common.back')}>
+				<Icon name="back" size={17} />
+			</a>
+			<div class="head-title">
+				<span class="char-name muted">{chat.character_name}</span>
+				<span class="sep muted">·</span>
+				<strong class="chat-title">{chat.title}</strong>
+			</div>
+
+			<div class="profile-select-wrap">
+				<select
+					class="profile-select"
+					aria-label={t('chat.noProfileSelected')}
+					value={chat.profile_id ? String(chat.profile_id) : ''}
+					onchange={(e) => changeProfile((e.currentTarget as HTMLSelectElement).value)}
+				>
+					{#if !chat.profile_id}
+						<option value="">
+							{chat.profile_name || t('chat.noProfileSelected')}
+						</option>
+					{/if}
+					{#each profiles as p (p.id)}
+						<option value={String(p.id)}>{p.name}</option>
+					{/each}
+				</select>
+			</div>
+		</header>
+
+		<div class="chat-body">
+			<div class="messages" bind:this={messagesEl}>
+				{#each chat.messages as msg, idx (msg.id)}
+					{@const depth = chat.messages.length - 1 - idx}
+					{@const isLastMessage = lastMessage?.id === msg.id}
+					{@const isPolishing = generating && streamMode === 'polish' && polishTargetId === msg.id}
+					<MessageItem
+						{msg}
+						{chat}
+						{depth}
+						{isLastMessage}
+						{generating}
+						{isPolishing}
+						{polishDraftText}
+						flashing={flashMsgId === msg.id && Boolean(flashText)}
+						editing={editingMsgId === msg.id}
+						{savingEdit}
+						runsState={runsByMsg[msg.id]}
+						promptMode={promptMsgId === msg.id ? promptMode : null}
+						oncopy={() => copyText(msg.content)}
+						onstartEdit={() => (editingMsgId = msg.id)}
+						onsaveEdit={(content) => saveEdit(msg.id, content)}
+						oncancelEdit={() => (editingMsgId = null)}
+						ondelete={() => (deleteTarget = msg)}
+						onbranch={() => branchMessage(msg)}
+						onregenerate={handleRegenerate}
+						onopenPrompt={(mode) => {
+							if (promptMsgId === msg.id && promptMode === mode) {
+								promptMsgId = null;
+							} else {
+								promptMsgId = msg.id;
+								promptMode = mode;
+							}
+						}}
+						onsubmitPrompt={(mode, instruction) => handlePolish(msg, mode, instruction)}
+						oncancelPrompt={() => (promptMsgId = null)}
+						ontoggleRuns={() => toggleRuns(msg.id)}
+						onswitchSwipe={switchSwipe}
+					/>
+				{/each}
+
+				{#if (generating && streamMode !== 'polish') || streamError}
+					<article class="msg draft-msg">
+						<div class="draft-head">
+							<strong>{chat.character_name}</strong>
+						</div>
+
+						{#if generating}
+							{#if appearance.processDisplay === 'compact'}
+								<div class="live-compact muted">
+									<span class="dot"></span>
+									<span>{t('chat.generatingCompact', { k: completedToolSteps, max: maxSteps })}</span>
+								</div>
+							{:else}
+								<div class="live-detailed">
+									<div class="live-compact muted">
+										<span class="dot"></span>
+										<span>{t('chat.generatingWaiting')}</span>
+									</div>
+									{#each streamScratches as sc, i (i)}
+										<div class="live-line muted">{sc}</div>
+									{/each}
+									{#each streamTools as line, i (i)}
+										<div class="live-line muted">{line}</div>
+									{/each}
+								</div>
+							{/if}
+						{/if}
+
+						{#if draftCombinedText}
+							<pre class="streaming-pre">{draftCombinedText}</pre>
+						{/if}
+
+						{#if streamError}
+							<div class="stream-error">
+								<span>{streamError}</span>
+								{#if lastRetryAction}
+									<button
+										type="button"
+										onclick={() => {
+											streamError = '';
+											lastRetryAction?.();
+										}}
+									>
+										{t('chat.retry')}
+									</button>
+								{/if}
+							</div>
+						{/if}
+					</article>
+				{/if}
+			</div>
+
+			{#if compatReady && activeScripts.length > 0}
+				<div class="hidden-scripts" aria-hidden="true">
+					{#each activeScripts as sc (sc.id)}
+						<iframe
+							title={sc.name || `Card script ${sc.id}`}
+							style="display:none;width:0;height:0;border:0;"
+							srcdoc={buildHiddenScriptSrcdoc(sc)}
+						></iframe>
+					{/each}
+				</div>
+			{/if}
+
+			{#if scriptButtons.length > 0}
+				<div class="script-buttons">
+					{#each scriptButtons as btn (`${btn.ownerId}:${btn.name}`)}
+						<button
+							type="button"
+							class="script-btn"
+							onclick={() => void getLoadedCompat()?.triggerScriptButton?.(btn.ownerId, btn.name)}
+						>
+							{btn.name}
+						</button>
+					{/each}
+				</div>
+			{/if}
+
+			<Composer
+				bind:value={inputText}
+				{generating}
+				{noProfile}
+				onsend={handleSend}
+				onstop={() => abortCtrl?.abort()}
+				onswipePrev={swipePrev}
+				onswipeNext={swipeNext}
+			/>
+		</div>
+	</div>
+
+	<Modal
+		open={deleteTarget !== null}
+		title={t('chat.deleteMsgTitle')}
+		onclose={() => (deleteTarget = null)}
+	>
+		{#if deleteTarget}
+			<p>{t('chat.deleteMsgConfirm', { floor: deleteTarget.floor })}</p>
+		{/if}
+		{#snippet footer()}
+			<button type="button" onclick={() => (deleteTarget = null)}>{t('common.cancel')}</button>
+			<button type="button" class="danger" onclick={confirmDeleteMessage}>
+				{t('common.confirmDelete')}
+			</button>
+		{/snippet}
+	</Modal>
+{/if}
+
+<style>
+	.not-found-pad,
+	.pad {
+		padding: 20px;
+	}
+
+	.chat-shell {
+		display: flex;
+		flex-direction: column;
+		height: 100%;
+		min-height: 0;
+		width: 100%;
+	}
+
+	.chat-head {
+		height: 44px;
+		flex-shrink: 0;
+		border-bottom: 1px solid var(--line);
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		padding: 0 12px;
+		min-width: 0;
+	}
+
+	.back-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 28px;
+		height: 28px;
+		border-radius: var(--radius);
+		color: var(--muted);
+		flex-shrink: 0;
+	}
+
+	.back-btn:hover {
+		color: var(--text);
+		background: var(--surface);
+	}
+
+	.head-title {
+		flex: 1;
+		min-width: 0;
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		overflow: hidden;
+	}
+
+	.char-name {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		max-width: 40%;
+	}
+
+	.sep {
+		flex-shrink: 0;
+	}
+
+	.chat-title {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		min-width: 0;
+	}
+
+	.profile-select-wrap {
+		flex-shrink: 0;
+		max-width: 180px;
+	}
+
+	.profile-select {
+		padding: 3px 8px;
+		font-size: 12.5px;
+		border-color: var(--line);
+		background: var(--surface);
+		text-overflow: ellipsis;
+	}
+
+	.chat-body {
+		flex: 1;
+		min-height: 0;
+		display: flex;
+		flex-direction: column;
+	}
+
+	.messages {
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+	}
+
+	.draft-msg {
+		padding: 12px 16px;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.draft-head {
+		margin-bottom: 6px;
+	}
+
+	.live-compact {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 12.5px;
+		margin-bottom: 6px;
+	}
+
+	.dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: var(--accent);
+		flex-shrink: 0;
+	}
+
+	.live-detailed {
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+		margin-bottom: 8px;
+		border-left: 2px solid var(--accent);
+		padding-left: 10px;
+	}
+
+	.live-line {
+		font-size: 12.5px;
+		white-space: pre-wrap;
+	}
+
+	.streaming-pre {
+		margin: 0;
+		white-space: pre-wrap;
+		word-break: break-word;
+		font-family: inherit;
+	}
+
+	.stream-error {
+		margin-top: 8px;
+		padding: 8px 10px;
+		border: 1px solid var(--danger);
+		border-radius: var(--radius);
+		color: var(--danger);
+		background: rgba(226, 93, 112, 0.08);
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		font-size: 13px;
+	}
+
+	.script-buttons {
+		display: flex;
+		gap: 6px;
+		flex-wrap: wrap;
+		padding: 6px 14px;
+		border-top: 1px solid var(--line);
+		background: var(--surface);
+	}
+
+	.script-btn {
+		padding: 3px 10px;
+		font-size: 12px;
+	}
+
+	@media (max-width: 767px) {
+		.char-name,
+		.sep {
+			display: none;
+		}
+
+		.profile-select-wrap {
+			max-width: 140px;
+		}
+	}
+</style>

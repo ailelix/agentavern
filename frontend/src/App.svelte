@@ -6,6 +6,7 @@
 	import { t } from './i18n/index.ts';
 	import { api } from './lib/api.ts';
 	import Character from './pages/Character.svelte';
+	import Chat from './pages/Chat.svelte';
 	import Home from './pages/Home.svelte';
 	import Login from './pages/Login.svelte';
 	import Lorebook from './pages/Lorebook.svelte';
@@ -61,6 +62,8 @@
 				<Lorebook id={Number(currentRoute.params.id)} />
 			{:else if currentRoute.name === 'character'}
 				<Character id={Number(currentRoute.params.id)} />
+			{:else if currentRoute.name === 'chat'}
+				<Chat id={Number(currentRoute.params.id)} />
 			{:else if currentRoute.name === 'models'}
 				<Models />
 			{:else if currentRoute.name === 'presets'}
