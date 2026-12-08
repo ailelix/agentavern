@@ -251,7 +251,7 @@ func TestImportMVUCharacterListAndDetail(t *testing.T) {
 	}
 }
 
-func TestConnectionKeyRedactionAndURLBinding(t *testing.T) {
+func TestProviderAPIKeyRules(t *testing.T) {
 	env := setupTestServer(t, "")
 	secretKey := "sk-super-secret-do-not-leak-123"
 
@@ -263,15 +263,15 @@ func TestConnectionKeyRedactionAndURLBinding(t *testing.T) {
 	}))
 	defer fakeLLM.Close()
 
-	code, createRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/connections", map[string]any{
-		"name":     "TestConn",
-		"provider": "openai_chat",
+	code, createRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":     "TestProvider",
+		"type":     "openai_chat",
 		"base_url": fakeLLM.URL,
 		"api_key":  secretKey,
-		"model":    "gpt-test",
+		"source":   "openai",
 	})
 	if code != http.StatusCreated {
-		t.Fatalf("create connection status = %d: %s", code, createRaw)
+		t.Fatalf("create provider status = %d: %s", code, createRaw)
 	}
 	if strings.Contains(string(createRaw), secretKey) || strings.Contains(string(createRaw), "api_key") {
 		t.Fatalf("secret key leaked in create response: %s", createRaw)
@@ -284,8 +284,17 @@ func TestConnectionKeyRedactionAndURLBinding(t *testing.T) {
 		t.Fatalf("expected has_key=true, got %s", createRaw)
 	}
 
+	// List must not contain the raw API key.
+	code, listRaw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/providers", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/providers status = %d: %s", code, listRaw)
+	}
+	if strings.Contains(string(listRaw), secretKey) || strings.Contains(string(listRaw), "api_key") {
+		t.Fatalf("secret key leaked in list response: %s", listRaw)
+	}
+
 	// Changing BaseURL without re-supplying APIKey must fail with 400.
-	code, patchRaw := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/connections/%d", env.ts.URL, created.ID), map[string]any{
+	code, patchRaw := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, created.ID), map[string]any{
 		"base_url": "https://evil.example.com/v1",
 	})
 	if code != http.StatusBadRequest {
@@ -293,12 +302,12 @@ func TestConnectionKeyRedactionAndURLBinding(t *testing.T) {
 	}
 
 	// Test endpoint must redact the API key from upstream 401 error messages.
-	code, testRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/connections/%d/test", env.ts.URL, created.ID), nil)
+	code, testRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/providers/%d/test", env.ts.URL, created.ID), nil)
 	if code != http.StatusOK {
 		t.Fatalf("POST /test status = %d: %s", code, testRaw)
 	}
 	if strings.Contains(string(testRaw), secretKey) {
-		t.Fatalf("API key leaked in connection test error: %s", testRaw)
+		t.Fatalf("API key leaked in provider test error: %s", testRaw)
 	}
 	var testRes struct {
 		OK    bool   `json:"ok"`
@@ -309,6 +318,33 @@ func TestConnectionKeyRedactionAndURLBinding(t *testing.T) {
 	}
 	if testRes.OK || testRes.Error == "" {
 		t.Fatalf("expected ok=false with sanitized error, got %s", testRaw)
+	}
+
+	// Create a ModelProfile referencing this provider -> DELETE provider must return 409.
+	code, profRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
+		"name":        "TestProfile",
+		"provider_id": created.ID,
+		"model_id":    "gpt-test",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create profile status = %d: %s", code, profRaw)
+	}
+	var profResp struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(profRaw, &profResp)
+
+	code, delRaw := doJSON(t, env.client, http.MethodDelete, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, created.ID), nil)
+	if code != http.StatusConflict {
+		t.Fatalf("DELETE in-use provider status = %d, want 409: %s", code, delRaw)
+	}
+
+	// Delete the profile, then deleting the provider succeeds.
+	if code, _ := doJSON(t, env.client, http.MethodDelete, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, profResp.ID), nil); code != http.StatusOK {
+		t.Fatalf("delete profile status = %d", code)
+	}
+	if code, _ := doJSON(t, env.client, http.MethodDelete, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, created.ID), nil); code != http.StatusOK {
+		t.Fatalf("delete unused provider status = %d", code)
 	}
 }
 
@@ -347,11 +383,15 @@ func TestSendSSEReplayAndConcurrentBusy(t *testing.T) {
 	env := setupTestServer(t, "")
 	ctx := context.Background()
 
-	conn := &model.Connection{Name: "Fake", Provider: "openai_chat", APIKey: "sk-fake", Model: "gpt-fake"}
-	if err := env.store.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	prov := &model.Provider{Name: "FakeProv", Type: "openai_chat", APIKey: "sk-fake"}
+	if err := env.store.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+	prof := &model.ModelProfile{Name: "Fake", ProviderID: prov.ID, ModelID: "gpt-fake"}
+	if err := env.store.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 	ch := &model.Character{Name: "Iris", FirstMes: "Hello there."}
@@ -373,7 +413,7 @@ func TestSendSSEReplayAndConcurrentBusy(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	env.chat.SetRunFunc(func(_ context.Context, _ *model.Connection, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		out := make(chan llm.Event, 4)
 		go func() {
 			defer close(out)
@@ -457,11 +497,15 @@ func TestSwipeSelectAndEditMemoryInvalidation(t *testing.T) {
 	env := setupTestServer(t, "")
 	ctx := context.Background()
 
-	conn := &model.Connection{Name: "Fake", Provider: "openai_chat", APIKey: "sk-fake", Model: "gpt-fake"}
-	if err := env.store.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	prov := &model.Provider{Name: "FakeProv", Type: "openai_chat", APIKey: "sk-fake"}
+	if err := env.store.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+	prof := &model.ModelProfile{Name: "Fake", ProviderID: prov.ID, ModelID: "gpt-fake"}
+	if err := env.store.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 	ch := &model.Character{Name: "Lyra", FirstMes: "Welcome."}
@@ -474,7 +518,7 @@ func TestSwipeSelectAndEditMemoryInvalidation(t *testing.T) {
 	}
 
 	replyIdx := 0
-	env.chat.SetRunFunc(func(_ context.Context, _ *model.Connection, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		out := make(chan llm.Event, 2)
 		replyIdx++
 		text := fmt.Sprintf("Reply #%d", replyIdx)

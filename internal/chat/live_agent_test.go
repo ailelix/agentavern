@@ -85,23 +85,28 @@ func TestLiveAgentToolThenProse(t *testing.T) {
 		}
 	}
 
-	params := map[string]any{}
-	if dialect := os.Getenv("AGENTAVERN_LIVE_DIALECT"); dialect != "" {
-		params["dialect"] = dialect
+	prov := &model.Provider{
+		Name:    "LiveAgent",
+		Type:    "openai_chat",
+		BaseURL: baseURL,
+		APIKey:  apiKey,
 	}
-	conn := &model.Connection{
-		Name:     "LiveAgent",
-		Provider: "openai_chat",
-		BaseURL:  baseURL,
-		APIKey:   apiKey,
-		Model:    modelName,
-		Params:   params,
+	if os.Getenv("AGENTAVERN_LIVE_DIALECT") == "deepseek" {
+		prov.Source = "deepseek"
 	}
-	if err := st.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	if err := st.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
-		t.Fatalf("PutSetting main connection: %v", err)
+	prof := &model.ModelProfile{
+		Name:       "LiveAgentProfile",
+		ProviderID: prov.ID,
+		ModelID:    modelName,
+	}
+	if err := st.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
+		t.Fatalf("PutSetting main profile: %v", err)
 	}
 
 	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))

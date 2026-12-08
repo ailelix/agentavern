@@ -36,7 +36,7 @@ type ExtractInput struct {
 	ChatID           uint64
 	AssistantMsgID   uint64
 	ParentSnapshotID *uint64
-	Connection       *model.Connection
+	Target           *llm.Target
 	InitialStateView string
 	MainPatches      []state.PatchOp
 	UserText         string
@@ -46,7 +46,7 @@ type ExtractInput struct {
 // RunStateExtract inspects the committed turn and applies any missed state changes via state_get/state_patch
 // using maxSteps=4, updating or creating the assistant message's StateSnapshot and recording AgentRun(state_extract).
 func RunStateExtract(ctx context.Context, in ExtractInput) error {
-	if in.Store == nil || in.Connection == nil {
+	if in.Store == nil || in.Target == nil {
 		return nil
 	}
 	log := in.Log
@@ -117,27 +117,27 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 	runCtx, cancel := context.WithTimeout(ctx, extractTimeout)
 	defer cancel()
 
-	evCh, err := runFn(runCtx, in.Connection, req, tb.StateTools(), extractMaxSteps, "auto")
+	evCh, err := runFn(runCtx, in.Target, req, tb.StateTools(), extractMaxSteps, "auto")
 	if err != nil {
-		finishExtractFailed(ctx, in.Store, log, run.ID, in.Connection.APIKey, nil, "", err)
-		return sanitizeError(err, in.Connection.APIKey)
+		finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, nil, "", err)
+		return sanitizeError(err, in.Target.APIKey)
 	}
 
 	res, err := consumeLoopEvents(evCh, func(Event) {}, consumeOpts{})
 	if err != nil {
-		finishExtractFailed(ctx, in.Store, log, run.ID, in.Connection.APIKey, res.summaries, res.reasoning, err)
-		return sanitizeError(err, in.Connection.APIKey)
+		finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
+		return sanitizeError(err, in.Target.APIKey)
 	}
 
 	if ws.Dirty {
 		dataBytes, err := ws.MarshalData()
 		if err != nil {
-			finishExtractFailed(ctx, in.Store, log, run.ID, in.Connection.APIKey, res.summaries, res.reasoning, err)
+			finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
 			return err
 		}
 		if isOwnSnapshot && curSnap != nil {
 			if err := in.Store.UpdateSnapshot(ctx, curSnap.ID, model.LongText(dataBytes)); err != nil {
-				finishExtractFailed(ctx, in.Store, log, run.ID, in.Connection.APIKey, res.summaries, res.reasoning, err)
+				finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
 				return err
 			}
 		} else {
@@ -147,11 +147,11 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 				Data:      model.LongText(dataBytes),
 			}
 			if err := in.Store.SaveSnapshot(ctx, newSnap); err != nil {
-				finishExtractFailed(ctx, in.Store, log, run.ID, in.Connection.APIKey, res.summaries, res.reasoning, err)
+				finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
 				return err
 			}
 			if err := in.Store.UpdateMessageSnapshot(ctx, msg.ID, &newSnap.ID); err != nil {
-				finishExtractFailed(ctx, in.Store, log, run.ID, in.Connection.APIKey, res.summaries, res.reasoning, err)
+				finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
 				return err
 			}
 		}
@@ -160,7 +160,7 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 				ChatID: in.ChatID,
 				Schema: ws.Schema,
 			}); err != nil {
-				finishExtractFailed(ctx, in.Store, log, run.ID, in.Connection.APIKey, res.summaries, res.reasoning, err)
+				finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
 				return err
 			}
 		}

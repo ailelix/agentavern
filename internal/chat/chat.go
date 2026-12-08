@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/ailelix/AgenTavern/internal/agent"
+	"github.com/ailelix/AgenTavern/internal/catalog"
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/jobs"
 	"github.com/ailelix/AgenTavern/internal/llm"
@@ -53,20 +54,21 @@ type Event struct {
 }
 
 // StreamFunc matches llm.Stream for dependency injection in tests.
-type StreamFunc func(ctx context.Context, conn *model.Connection, req llm.Request) (<-chan llm.Event, error)
+type StreamFunc func(ctx context.Context, target *llm.Target, req llm.Request) (<-chan llm.Event, error)
 
 // BuildFunc matches prompt.Build for dependency injection in tests.
 type BuildFunc func(in prompt.Input) (prompt.Built, error)
 
 // Service orchestrates chats, Agent turns, polish/fix runs, and per-chat concurrency locks.
 type Service struct {
-	store  *store.Store
-	log    *slog.Logger
-	jobs   *jobs.Queue
-	stream StreamFunc
-	run    agent.RunFunc
-	build  BuildFunc
-	locks  sync.Map // chatID (uint64) -> *sync.Mutex
+	store   *store.Store
+	catalog *catalog.Service
+	log     *slog.Logger
+	jobs    *jobs.Queue
+	stream  StreamFunc
+	run     agent.RunFunc
+	build   BuildFunc
+	locks   sync.Map // chatID (uint64) -> *sync.Mutex
 }
 
 // New constructs a chat Service using llm.Run and prompt.Build.
@@ -80,6 +82,11 @@ func New(st *store.Store, log *slog.Logger) *Service {
 		jobs:  jobs.NewQueue(log),
 		build: prompt.Build,
 	}
+}
+
+// SetCatalog attaches the model catalog service for resolving Target metadata and pricing.
+func (s *Service) SetCatalog(cat *catalog.Service) {
+	s.catalog = cat
 }
 
 // Jobs returns the background job queue used by the service.
@@ -432,12 +439,12 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Branch:       branch,
 			PromptBranch: rawWindow,
 			Memory:       activeMem,
-			Connection:   turnCtx.conn,
+			Target:       turnCtx.target,
 			TargetMsg:    targetMsg,
 			Mode:         mode,
 			Instruction:  instruction,
 			Macros:       turnCtx.macros,
-			Model:        turnCtx.conn.Model,
+			Model:        turnCtx.target.Model,
 			StateView:    agent.FormatStatePrompt(ws),
 			Render:       renderer.Render,
 			Renderer:     renderer,
@@ -473,7 +480,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 	genCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
-	var conn *model.Connection
+	var target *llm.Target
 	var llmReq llm.Request
 
 	if mode == "generate" {
@@ -481,7 +488,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		if err != nil {
 			return "", err
 		}
-		conn = tc.conn
+		target = tc.target
 
 		var branch []model.Message
 		if tc.chat.CurrentLeafID != nil {
@@ -522,7 +529,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		if err != nil {
 			return "", err
 		}
-		genMacros := prompt.StaticMacrosFrom(tc.char, tc.persona, tc.conn.Model)
+		genMacros := prompt.StaticMacrosFrom(tc.char, tc.persona, tc.target.Model)
 		ptRT := prompt.NewPTRuntime(renderer, tc.lorebookName, tc.lore, genMacros)
 		ptRT.LoadStickyFromVars(chatVars)
 		built, err := s.resolveBuildFunc()(prompt.Input{
@@ -535,7 +542,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 			Branch:       rawWindow,
 			Memory:       activeMem,
 			StateView:    agent.FormatStatePrompt(ws),
-			Model:        tc.conn.Model,
+			Model:        tc.target.Model,
 			Render:       renderer.Render,
 			Renderer:     renderer,
 			PT:           ptRT,
@@ -546,7 +553,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		llmReq = built.Request
 	} else {
 		var err error
-		conn, err = s.loadMainConnection(genCtx)
+		target, err = s.loadMainTarget(genCtx)
 		if err != nil {
 			return "", err
 		}
@@ -576,9 +583,9 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		llmReq = llm.Request{Messages: msgs}
 	}
 
-	evCh, err := s.resolveRunFunc()(genCtx, conn, llmReq, nil, 1, "none")
+	evCh, err := s.resolveRunFunc()(genCtx, target, llmReq, nil, 1, "none")
 	if err != nil {
-		return "", sanitizeConnError(err, conn.APIKey)
+		return "", sanitizeTargetError(err, target.APIKey)
 	}
 
 	var out strings.Builder
@@ -587,7 +594,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		case llm.EventText:
 			out.WriteString(ev.Text)
 		case llm.EventError:
-			return "", sanitizeConnError(ev.Err, conn.APIKey)
+			return "", sanitizeTargetError(ev.Err, target.APIKey)
 		case llm.EventDone:
 			return out.String(), nil
 		}
@@ -595,7 +602,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 	return out.String(), nil
 }
 
-func sanitizeConnError(err error, apiKey string) error {
+func sanitizeTargetError(err error, apiKey string) error {
 	if err == nil || apiKey == "" {
 		return err
 	}
@@ -614,8 +621,8 @@ type turnContext struct {
 	lore             []model.LoreEntry
 	lorebookName     string
 	regexes          []model.RegexScript
-	conn             *model.Connection
-	bgConn           *model.Connection
+	target           *llm.Target
+	bgTarget         *llm.Target
 	macros           prompt.Macros
 	maxSteps         int
 	maxContextTokens int
@@ -625,7 +632,7 @@ type turnContext struct {
 }
 
 func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnContext, error) {
-	conn, err := s.loadMainConnection(ctx)
+	target, err := s.loadMainTarget(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -709,7 +716,7 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 
 	reviewEnabled := s.boolSetting(ctx, store.SettingReviewEnabled)
 	extractorEnabled := s.boolSetting(ctx, store.SettingStateExtractorEnabled)
-	bgConn := s.loadBackgroundConnection(ctx, conn)
+	bgTarget := s.loadBackgroundTarget(ctx, target)
 
 	var stateSchema *state.Schema
 	if ss, err := s.store.GetStateSchema(ctx, chat.ID); err == nil {
@@ -727,8 +734,8 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		lore:             lore,
 		lorebookName:     lorebookName,
 		regexes:          allRegex,
-		conn:             conn,
-		bgConn:           bgConn,
+		target:           target,
+		bgTarget:         bgTarget,
 		macros:           prompt.Macros{Char: char.Name, User: userName},
 		maxSteps:         maxSteps,
 		maxContextTokens: maxContextTokens,
@@ -747,7 +754,25 @@ func (s *Service) boolSetting(ctx context.Context, key string) bool {
 	return lower == "true" || lower == "1"
 }
 
-func (s *Service) loadBackgroundConnection(ctx context.Context, fallback *model.Connection) *model.Connection {
+func (s *Service) resolveProfileTarget(ctx context.Context, profileID uint64) (*llm.Target, error) {
+	prof, err := s.store.GetProfile(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	prov, err := s.store.ProviderWithKey(ctx, prof.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	var cm *model.CatalogModel
+	if s.catalog != nil {
+		if found, ok := s.catalog.Lookup(prof.ModelID, prov.Source); ok {
+			cm = found
+		}
+	}
+	return llm.Resolve(prov, prof, cm), nil
+}
+
+func (s *Service) loadBackgroundTarget(ctx context.Context, fallback *llm.Target) *llm.Target {
 	idStr, err := s.store.GetSetting(ctx, store.SettingBackgroundConnection)
 	if err != nil || strings.TrimSpace(idStr) == "" {
 		return fallback
@@ -756,15 +781,15 @@ func (s *Service) loadBackgroundConnection(ctx context.Context, fallback *model.
 	if err != nil || id == 0 {
 		return fallback
 	}
-	conn, err := s.store.ConnectionWithKey(ctx, id)
+	target, err := s.resolveProfileTarget(ctx, id)
 	if err != nil {
-		s.log.Warn("load background connection failed, falling back to main", "conn_id", id, "err", err)
+		s.log.Warn("load background profile failed, falling back to main", "profile_id", id, "err", err)
 		return fallback
 	}
-	return conn
+	return target
 }
 
-func (s *Service) loadMainConnection(ctx context.Context) (*model.Connection, error) {
+func (s *Service) loadMainTarget(ctx context.Context) (*llm.Target, error) {
 	idStr, err := s.store.GetSetting(ctx, store.SettingMainConnection)
 	if err != nil || idStr == "" {
 		return nil, ErrNoConnection
@@ -773,14 +798,14 @@ func (s *Service) loadMainConnection(ctx context.Context) (*model.Connection, er
 	if err != nil || id == 0 {
 		return nil, ErrNoConnection
 	}
-	conn, err := s.store.ConnectionWithKey(ctx, id)
+	target, err := s.resolveProfileTarget(ctx, id)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrNoConnection
 	}
 	if err != nil {
-		return nil, fmt.Errorf("load main connection: %w", err)
+		return nil, fmt.Errorf("load main profile: %w", err)
 	}
-	return conn, nil
+	return target, nil
 }
 
 func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (<-chan Event, error) {
@@ -829,13 +854,13 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Branch:           branch,
 			PromptBranch:     rawWindow,
 			Memory:           activeMem,
-			Connection:       tc.conn,
+			Target:           tc.target,
 			ParentMsgID:      parentMsgID,
 			MaxSteps:         tc.maxSteps,
 			MaxContextTokens: tc.maxContextTokens,
 			ReviewEnabled:    tc.reviewEnabled,
 			Macros:           tc.macros,
-			Model:            tc.conn.Model,
+			Model:            tc.target.Model,
 			State:            ws,
 			StateView:        stateView,
 			Render:           renderer.Render,
@@ -845,9 +870,9 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 				s.persistStickyInjects(ctx, tc.chat.ID, c.StickyInjects)
 				runFn := s.resolveRunFunc()
 				if tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
-					bgConn := tc.bgConn
-					if bgConn == nil {
-						bgConn = tc.conn
+					bgTarget := tc.bgTarget
+					if bgTarget == nil {
+						bgTarget = tc.target
 					}
 					s.jobs.Submit(tc.chat.ID, "state_extract", func(jobCtx context.Context) error {
 						return agent.RunStateExtract(jobCtx, agent.ExtractInput{
@@ -857,7 +882,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 							ChatID:           tc.chat.ID,
 							AssistantMsgID:   c.AssistantMsg.ID,
 							ParentSnapshotID: c.BaseSnapshotID,
-							Connection:       bgConn,
+							Target:           bgTarget,
 							InitialStateView: c.InitialStateView,
 							MainPatches:      c.MainPatches,
 							UserText:         c.UserText,
@@ -1033,8 +1058,8 @@ func (s *Service) resolveRunFunc() agent.RunFunc {
 		return s.run
 	}
 	if s.stream != nil {
-		return func(ctx context.Context, conn *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
-			return s.stream(ctx, conn, req)
+		return func(ctx context.Context, target *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+			return s.stream(ctx, target, req)
 		}
 	}
 	return llm.Run

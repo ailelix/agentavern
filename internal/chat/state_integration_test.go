@@ -41,15 +41,23 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 	}
 
 	st := store.New(db)
-	mainConn := &model.Connection{Name: "Main", Provider: "openai_chat", APIKey: "sk-main", Model: "gpt-main"}
-	bgConn := &model.Connection{Name: "BG", Provider: "openai_chat", APIKey: "sk-bg", Model: "gpt-bg"}
-	if err := st.CreateConnection(ctx, mainConn); err != nil {
-		t.Fatalf("CreateConnection main: %v", err)
+	mainProv := &model.Provider{Name: "MainProv", Type: "openai_chat", APIKey: "sk-main"}
+	bgProv := &model.Provider{Name: "BGProv", Type: "openai_chat", APIKey: "sk-bg"}
+	if err := st.CreateProvider(ctx, mainProv); err != nil {
+		t.Fatalf("CreateProvider main: %v", err)
 	}
-	if err := st.CreateConnection(ctx, bgConn); err != nil {
-		t.Fatalf("CreateConnection bg: %v", err)
+	if err := st.CreateProvider(ctx, bgProv); err != nil {
+		t.Fatalf("CreateProvider bg: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(mainConn.ID, 10)); err != nil {
+	mainProf := &model.ModelProfile{Name: "Main", ProviderID: mainProv.ID, ModelID: "gpt-main"}
+	bgProf := &model.ModelProfile{Name: "BG", ProviderID: bgProv.ID, ModelID: "gpt-bg"}
+	if err := st.CreateProfile(ctx, mainProf); err != nil {
+		t.Fatalf("CreateProfile main: %v", err)
+	}
+	if err := st.CreateProfile(ctx, bgProf); err != nil {
+		t.Fatalf("CreateProfile bg: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(mainProf.ID, 10)); err != nil {
 		t.Fatalf("PutSetting main: %v", err)
 	}
 
@@ -91,7 +99,7 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 
 	// 2. Main turn executes state_patch(好感度 -> 35), creating new snapshot keeping description.
 	var sawTailState bool
-	svc.run = func(ctx context.Context, _ *model.Connection, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	svc.run = func(ctx context.Context, _ *llm.Target, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		tail := lastUserTailText(req)
 		sawTailState = strings.Contains(tail, "【当前状态】") &&
 			strings.Contains(tail, "好感度: 20") &&
@@ -157,7 +165,7 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 
 	// 3. Regenerate rolls back to userMsg1's snapshot (20) and reuses userMsg1.StateSnapshotID when unpatched.
 	var regenSawRolledBack bool
-	svc.run = func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		regenSawRolledBack = strings.Contains(lastUserTailText(req), "好感度: 20")
 		ch := make(chan llm.Event, 2)
 		go func() {
@@ -179,19 +187,19 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 		t.Fatalf("expected unpatched swipe to reuse user snapshot %d, got %v", *userMsg1.StateSnapshotID, assistantSwipe2.StateSnapshotID)
 	}
 
-	// 4a. Enable background state_extract with reused snapshot -> creates new snapshot via bg connection.
+	// 4a. Enable background state_extract with reused snapshot -> creates new snapshot via bg profile.
 	if err := st.PutSetting(ctx, store.SettingStateExtractorEnabled, "true"); err != nil {
 		t.Fatalf("enable extractor: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingBackgroundConnection, strconv.FormatUint(bgConn.ID, 10)); err != nil {
-		t.Fatalf("set bg conn: %v", err)
+	if err := st.PutSetting(ctx, store.SettingBackgroundConnection, strconv.FormatUint(bgProf.ID, 10)); err != nil {
+		t.Fatalf("set bg prof: %v", err)
 	}
 
 	var extractorUsedBGConn bool
-	svc.run = func(ctx context.Context, conn *model.Connection, req llm.Request, tools []llm.Tool, maxSteps int, _ string) (<-chan llm.Event, error) {
+	svc.run = func(ctx context.Context, target *llm.Target, req llm.Request, tools []llm.Tool, maxSteps int, _ string) (<-chan llm.Event, error) {
 		ch := make(chan llm.Event, 2)
 		if len(tools) == 2 && maxSteps == 4 {
-			extractorUsedBGConn = conn.ID == bgConn.ID
+			extractorUsedBGConn = target.Model == bgProf.ModelID
 			var patchTool llm.Tool
 			for _, tl := range tools {
 				if tl.Name == "state_patch" {
@@ -228,7 +236,7 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 		t.Fatalf("WaitJobs: %v", err)
 	}
 	if !extractorUsedBGConn {
-		t.Fatalf("expected extractor to use background connection %d", bgConn.ID)
+		t.Fatalf("expected extractor to use background profile %d", bgProf.ID)
 	}
 
 	updatedMsg2, err := st.GetMessage(ctx, assistantMsg2.ID)
@@ -251,7 +259,7 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 	}
 
 	// 4b. When main turn already owns a snapshot (patched +3 -> 30), extractor (+2 -> 32) overwrites it in place.
-	svc.run = func(ctx context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, maxSteps int, _ string) (<-chan llm.Event, error) {
+	svc.run = func(ctx context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, maxSteps int, _ string) (<-chan llm.Event, error) {
 		var patchTool llm.Tool
 		for _, tl := range tools {
 			if tl.Name == "state_patch" {
@@ -423,7 +431,7 @@ func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {
 	_ = st.PutSetting(ctx, store.SettingMaxContextTokens, "300")
 
 	var capturedMsgs []llm.Message
-	svc.run = func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		if len(capturedMsgs) == 0 {
 			capturedMsgs = req.Messages
 		}

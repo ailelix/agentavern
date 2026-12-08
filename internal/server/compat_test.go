@@ -44,17 +44,24 @@ func seedCompatCharacterAndChat(t *testing.T, env *testEnv) (uint64, uint64, []u
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
 
-	conn := &model.Connection{
-		Name:     "test-conn",
-		Provider: "openai_chat",
-		BaseURL:  "http://localhost/mock",
-		Model:    "gpt-mock",
-		APIKey:   "dummy",
+	prov := &model.Provider{
+		Name:    "test-prov",
+		Type:    "openai_chat",
+		BaseURL: "http://localhost/mock",
+		APIKey:  "dummy",
 	}
-	if err := env.store.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	if err := env.store.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+	prof := &model.ModelProfile{
+		Name:       "test-prof",
+		ProviderID: prov.ID,
+		ModelID:    "gpt-mock",
+	}
+	if err := env.store.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := env.store.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 
@@ -215,7 +222,7 @@ func TestGenerateCompatAPI(t *testing.T) {
 	_, chatID, _ := seedCompatCharacterAndChat(t, env)
 
 	var seenRequests []llm.Request
-	env.chat.SetRunFunc(func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		seenRequests = append(seenRequests, req)
 		ch := make(chan llm.Event, 2)
 		ch <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Generated reply"}

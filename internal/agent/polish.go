@@ -38,7 +38,7 @@ type PolishInput struct {
 	Branch       []model.Message // root -> target assistant message (inclusive)
 	PromptBranch []model.Message // raw window slice for ③ context; defaults to Branch when nil
 	Memory       *model.MemoryVersion
-	Connection   *model.Connection
+	Target       *llm.Target
 	TargetMsg    *model.Message
 	Mode         string // "polish" | "fix" (empty falls back to instruction presence)
 	Instruction  string
@@ -152,9 +152,9 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
 	defer cancel()
 
-	evCh, err := runFn(streamCtx, in.Connection, built.Request, tb.DraftTools(), polishMaxSteps, "auto")
+	evCh, err := runFn(streamCtx, in.Target, built.Request, tb.DraftTools(), polishMaxSteps, "auto")
 	if err != nil {
-		finishFailedPolish(ctx, in.Store, log, run.ID, in.Connection.APIKey, original, edits, "", err, emit)
+		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, "", err, emit)
 		return
 	}
 
@@ -163,11 +163,11 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		forwardTool: true,
 	})
 	if err != nil {
-		finishFailedPolish(ctx, in.Store, log, run.ID, in.Connection.APIKey, original, edits, res.reasoning, err, emit)
+		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, res.reasoning, err, emit)
 		return
 	}
 	if ctx.Err() != nil {
-		finishFailedPolish(ctx, in.Store, log, run.ID, in.Connection.APIKey, original, edits, res.reasoning, ctx.Err(), emit)
+		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, res.reasoning, ctx.Err(), emit)
 		return
 	}
 
@@ -175,7 +175,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	storedContent := prompt.ApplyScripts(aiRules, draft, 0, in.Macros)
 
 	if err := in.Store.UpdateMessageContent(ctx, in.TargetMsg.ID, model.LongText(storedContent)); err != nil {
-		finishFailedPolish(ctx, in.Store, log, run.ID, in.Connection.APIKey, original, edits, res.reasoning, err, emit)
+		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, res.reasoning, err, emit)
 		return
 	}
 

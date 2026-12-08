@@ -16,6 +16,7 @@ import (
 const (
 	CodeNotFound     = "not_found"
 	CodeBadRequest   = "bad_request"
+	CodeConflict     = "conflict"
 	CodeBusy         = "busy"
 	CodeNoConnection = "no_connection"
 	CodeUnauthorized = "unauthorized"
@@ -45,6 +46,8 @@ func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 		writeErr(c, http.StatusBadRequest, CodeNoConnection, "尚未配置主连接，请先在设置中添加并设为主连接")
 	case errors.Is(err, store.ErrKeyRequiredForURLChange):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "修改 Base URL 时必须重新填写 API Key")
+	case errors.Is(err, store.ErrProviderInUse):
+		writeErr(c, http.StatusConflict, CodeConflict, "仍有模型方案在使用该供应商，无法删除")
 	case errors.Is(err, chat.ErrCannotRegenerate):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "当前消息无法重新生成")
 	case errors.Is(err, chat.ErrCannotPolish):

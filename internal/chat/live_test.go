@@ -87,18 +87,25 @@ func TestLiveCacheHit(t *testing.T) {
 		t.Fatalf("import preset: %v", err)
 	}
 
-	conn := &model.Connection{
-		Name:     "Live",
-		Provider: "openai_chat",
-		BaseURL:  baseURL,
-		APIKey:   apiKey,
-		Model:    modelName,
+	prov := &model.Provider{
+		Name:    "Live",
+		Type:    "openai_chat",
+		BaseURL: baseURL,
+		APIKey:  apiKey,
 	}
-	if err := st.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	if err := st.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
-		t.Fatalf("PutSetting main connection: %v", err)
+	prof := &model.ModelProfile{
+		Name:       "LiveProfile",
+		ProviderID: prov.ID,
+		ModelID:    modelName,
+	}
+	if err := st.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
+		t.Fatalf("PutSetting main profile: %v", err)
 	}
 	if err := st.PutSetting(ctx, store.SettingActivePreset, strconv.FormatUint(presetRes.ID, 10)); err != nil {
 		t.Fatalf("PutSetting active preset: %v", err)

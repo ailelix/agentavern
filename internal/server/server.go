@@ -128,11 +128,17 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.PATCH("/personas/:id", s.patchPersona)
 	api.DELETE("/personas/:id", s.deletePersona)
 
-	api.GET("/connections", s.listConnections)
-	api.POST("/connections", s.createConnection)
-	api.PATCH("/connections/:id", s.patchConnection)
-	api.DELETE("/connections/:id", s.deleteConnection)
-	api.POST("/connections/:id/test", s.testConnection)
+	api.GET("/providers", s.listProviders)
+	api.POST("/providers", s.createProvider)
+	api.PATCH("/providers/:id", s.patchProvider)
+	api.DELETE("/providers/:id", s.deleteProvider)
+	api.POST("/providers/:id/test", s.testProvider)
+	api.GET("/providers/:id/models", s.listProviderModels)
+
+	api.GET("/profiles", s.listProfiles)
+	api.POST("/profiles", s.createProfile)
+	api.PATCH("/profiles/:id", s.patchProfile)
+	api.DELETE("/profiles/:id", s.deleteProfile)
 
 	api.GET("/catalog", s.getCatalogStatus)
 	api.POST("/catalog/refresh", s.refreshCatalog)

@@ -46,6 +46,7 @@ func Run(ctx context.Context, cfg conf.Config) error {
 	catalogSvc.Start(ctx)
 	imp := importer.New(stStore, assetStore, log)
 	chatSvc := chat.New(stStore, log)
+	chatSvc.SetCatalog(catalogSvc)
 	jobsQueue := chatSvc.Jobs()
 
 	srvHandler := server.New(server.Deps{

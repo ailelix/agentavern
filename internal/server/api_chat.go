@@ -507,11 +507,9 @@ func (s *Server) sanitizeServerError(err error) string {
 	msg := err.Error()
 	dbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if views, lErr := s.store.ListConnections(dbCtx); lErr == nil {
-		for _, v := range views {
-			if full, fErr := s.store.ConnectionWithKey(dbCtx, v.ID); fErr == nil && full.APIKey != "" {
-				msg = sanitizeSecretText(msg, full.APIKey)
-			}
+	if keys, lErr := s.store.ListProviderKeys(dbCtx); lErr == nil {
+		for _, k := range keys {
+			msg = sanitizeSecretText(msg, k)
 		}
 	}
 	return msg

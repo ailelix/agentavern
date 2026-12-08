@@ -40,16 +40,15 @@ func setupChatTest(t *testing.T) (*Service, *store.Store, *gorm.DB, uint64) {
 	}
 
 	st := store.New(db)
-	conn := &model.Connection{
-		Name:     "Fake",
-		Provider: "openai_chat",
-		APIKey:   "sk-never-leak",
-		Model:    "gpt-test",
+	prov := &model.Provider{Name: "FakeProv", Type: "openai_chat", APIKey: "sk-never-leak"}
+	if err := st.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if err := st.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	prof := &model.ModelProfile{Name: "Fake", ProviderID: prov.ID, ModelID: "gpt-test"}
+	if err := st.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 
@@ -71,7 +70,7 @@ func TestChatCreateSendAndAgentRun(t *testing.T) {
 	ctx := context.Background()
 	svc, st, db, charID := setupChatTest(t)
 
-	svc.stream = func(_ context.Context, _ *model.Connection, _ llm.Request) (<-chan llm.Event, error) {
+	svc.stream = func(_ context.Context, _ *llm.Target, _ llm.Request) (<-chan llm.Event, error) {
 		ch := make(chan llm.Event, 4)
 		go func() {
 			defer close(ch)
@@ -159,7 +158,7 @@ func TestChatRegenerateSwipe(t *testing.T) {
 	svc, st, _, charID := setupChatTest(t)
 
 	replyNum := 0
-	svc.stream = func(_ context.Context, _ *model.Connection, _ llm.Request) (<-chan llm.Event, error) {
+	svc.stream = func(_ context.Context, _ *llm.Target, _ llm.Request) (<-chan llm.Event, error) {
 		replyNum++
 		text := "First swipe"
 		if replyNum == 2 {
@@ -221,7 +220,7 @@ func TestChatCancelDuringStream(t *testing.T) {
 	svc, st, db, charID := setupChatTest(t)
 
 	started := make(chan struct{})
-	svc.stream = func(ctx context.Context, _ *model.Connection, _ llm.Request) (<-chan llm.Event, error) {
+	svc.stream = func(ctx context.Context, _ *llm.Target, _ llm.Request) (<-chan llm.Event, error) {
 		ch := make(chan llm.Event, 2)
 		go func() {
 			defer close(ch)
@@ -278,7 +277,7 @@ func TestChatConcurrentSendBusy(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{})
 	var startOnce sync.Once
-	svc.stream = func(_ context.Context, _ *model.Connection, _ llm.Request) (<-chan llm.Event, error) {
+	svc.stream = func(_ context.Context, _ *llm.Target, _ llm.Request) (<-chan llm.Event, error) {
 		ch := make(chan llm.Event, 2)
 		go func() {
 			defer close(ch)
@@ -358,7 +357,7 @@ func TestPTInjectPromptStickyAcrossTurns(t *testing.T) {
 	}
 
 	var observedTails []string
-	svc.run = func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		observedTails = append(observedTails, lastUserTailText(req))
 		chEv := make(chan llm.Event, 2)
 		chEv <- llm.Event{Kind: llm.EventText, Text: "ok"}

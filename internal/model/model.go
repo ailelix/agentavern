@@ -264,16 +264,32 @@ type MemoryVersion struct {
 	Items           LongText `gorm:"type:text"`
 }
 
-type Connection struct {
+type Provider struct {
 	ID        uint64 `gorm:"primaryKey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
-	Name      string         `gorm:"size:255"`
-	Provider  string         `gorm:"size:32"` // openai_chat | openai_responses | anthropic | gemini
-	BaseURL   string         `gorm:"size:512"`
-	APIKey    string         `gorm:"size:512" json:"-"`
-	Model     string         `gorm:"size:255"`
-	Params    map[string]any `gorm:"serializer:json;type:text"`
+	Name      string `gorm:"size:255"`
+	Type      string `gorm:"size:32"` // openai_chat | openai_responses | anthropic | gemini
+	BaseURL   string `gorm:"size:512"`
+	APIKey    string `gorm:"size:512" json:"-"`
+	Source    string `gorm:"size:128"` // models.dev provider ID, "" means custom
+}
+
+type ModelProfile struct {
+	ID                    uint64 `gorm:"primaryKey"`
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	Name                  string  `gorm:"size:255"`
+	ProviderID            uint64  `gorm:"index"`
+	ModelID               string  `gorm:"size:255"`
+	PresetID              *uint64 `gorm:"index"`
+	Temperature           *float64
+	TopP                  *float64
+	MaxOutputTokens       *int
+	ReasoningEffort       string `gorm:"size:32"`
+	MaxSteps              int
+	ReviewEnabled         bool
+	StateExtractorEnabled bool
 }
 
 type Setting struct {

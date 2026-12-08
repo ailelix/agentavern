@@ -76,16 +76,23 @@ func setupRealSampleService(t *testing.T) (*Service, *store.Store, *warnRecorder
 	}
 
 	st := store.New(db)
-	conn := &model.Connection{
-		Name:     "Fake",
-		Provider: "openai_chat",
-		APIKey:   "sk-sample-test",
-		Model:    "gpt-test",
+	prov := &model.Provider{
+		Name:   "Fake",
+		Type:   "openai_chat",
+		APIKey: "sk-sample-test",
 	}
-	if err := st.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	if err := st.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+	prof := &model.ModelProfile{
+		Name:       "Fake",
+		ProviderID: prov.ID,
+		ModelID:    "gpt-test",
+	}
+	if err := st.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}
 
@@ -131,7 +138,7 @@ func TestPTRealSampleLord(t *testing.T) {
 	}
 
 	var capturedReq llm.Request
-	svc.run = func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		capturedReq = req
 		ch := make(chan llm.Event, 2)
 		ch <- llm.Event{Kind: llm.EventText, Text: "ok"}
@@ -203,7 +210,7 @@ func TestPTRealSampleTauriCards(t *testing.T) {
 			}
 
 			var sawRequest bool
-			svc.run = func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+			svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 				sawRequest = len(req.Messages) > 0
 				ch := make(chan llm.Event, 2)
 				ch <- llm.Event{Kind: llm.EventText, Text: "ok"}

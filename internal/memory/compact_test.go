@@ -41,11 +41,15 @@ func setupMemoryTest(t *testing.T) (*store.Store, *gorm.DB, *model.Chat) {
 	}
 
 	st := store.New(db)
-	conn := &model.Connection{Name: "MemBG", Provider: "openai_chat", APIKey: "sk-secret", Model: "gpt-mem"}
-	if err := st.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	prov := &model.Provider{Name: "MemProv", Type: "openai_chat", APIKey: "sk-secret"}
+	if err := st.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(conn.ID, 10)); err != nil {
+	prof := &model.ModelProfile{Name: "MemBG", ProviderID: prov.ID, ModelID: "gpt-mem"}
+	if err := st.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingMainConnection, strconv.FormatUint(prof.ID, 10)); err != nil {
 		t.Fatalf("PutSetting main: %v", err)
 	}
 
@@ -125,7 +129,7 @@ func TestCompactionHistoryReadAndBranchIsolation(t *testing.T) {
 	_, a2 := appendTurn("第二回合继续探索地下室中的古老密室与书架", "第二回合发现了那把重要的钥匙和笔记")
 	_, a3 := appendTurn("第三回合询问现在的最新线索", "第三回合的回答保持简短清晰")
 
-	comp := memory.NewCompactor(st, nil, func(_ context.Context, _ *model.Connection, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	comp := memory.NewCompactor(st, nil, func(_ context.Context, _ *llm.Target, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		if len(tools) != 0 {
 			t.Fatalf("expected 0 tools during compaction, got %d", len(tools))
 		}
@@ -225,7 +229,7 @@ func TestCompactionJSONRetryAndDoubleFailure(t *testing.T) {
 
 	// Case A: fail twice -> returns error, no MemoryVersion created, AgentRun status=error.
 	var failCalls atomic.Int32
-	failComp := memory.NewCompactor(st, nil, func(_ context.Context, _ *model.Connection, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	failComp := memory.NewCompactor(st, nil, func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		failCalls.Add(1)
 		return streamTextOnce("NOT_JSON_AT_ALL")
 	})
@@ -248,7 +252,7 @@ func TestCompactionJSONRetryAndDoubleFailure(t *testing.T) {
 
 	// Case B: first invalid JSON, second retry valid JSON -> succeeds.
 	var retryCalls atomic.Int32
-	retryComp := memory.NewCompactor(st, nil, func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	retryComp := memory.NewCompactor(st, nil, func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		n := retryCalls.Add(1)
 		if n == 1 {
 			return streamTextOnce("oops invalid")
@@ -277,7 +281,7 @@ func TestEveryReplyModePromotesPendingWithoutExtraLLM(t *testing.T) {
 	_ = st.PutSetting(ctx, store.SettingCompactionChunkTokens, "10")
 
 	var llmCalls atomic.Int32
-	comp := memory.NewCompactor(st, nil, func(_ context.Context, _ *model.Connection, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	comp := memory.NewCompactor(st, nil, func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		n := int(llmCalls.Add(1))
 		return streamTextOnce(fixedMemoryJSON("增量摘要 v"+strconv.Itoa(n), 0, n*2))
 	})

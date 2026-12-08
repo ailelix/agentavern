@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/ailelix/AgenTavern/internal/model"
 )
 
 func collectEvents(t *testing.T, ch <-chan Event) (text string, reasoning string, done *Event) {
@@ -99,18 +97,19 @@ func TestReplayAnthropic(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	conn := &model.Connection{
-		Provider: "anthropic",
-		BaseURL:  srv.URL,
-		APIKey:   "sk-ant-secret",
-		Model:    "claude-sonnet-4",
-		Params:   map[string]any{"temperature": 0.7, "max_output_tokens": 512, "ignored_key": "x"},
+	target := &Target{
+		Type:            "anthropic",
+		BaseURL:         srv.URL,
+		APIKey:          "sk-ant-secret",
+		Model:           "claude-sonnet-4",
+		Temperature:     floatPtr(0.7),
+		MaxOutputTokens: intPtr(512),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ch, err := Stream(ctx, conn, sampleLayeredRequest())
+	ch, err := Stream(ctx, target, sampleLayeredRequest())
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
@@ -177,18 +176,18 @@ func TestReplayOpenAIChat(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	conn := &model.Connection{
-		Provider: "openai_chat",
-		BaseURL:  srv.URL,
-		APIKey:   "sk-openai-secret",
-		Model:    "gpt-4o",
-		Params:   map[string]any{"top_p": 0.9},
+	target := &Target{
+		Type:    "openai_chat",
+		BaseURL: srv.URL,
+		APIKey:  "sk-openai-secret",
+		Model:   "gpt-4o",
+		TopP:    floatPtr(0.9),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ch, err := Stream(ctx, conn, sampleLayeredRequest())
+	ch, err := Stream(ctx, target, sampleLayeredRequest())
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
@@ -236,17 +235,17 @@ func TestReplayOpenAIResponses(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	conn := &model.Connection{
-		Provider: "openai_responses",
-		BaseURL:  srv.URL,
-		APIKey:   "sk-resp-secret",
-		Model:    "o3",
+	target := &Target{
+		Type:    "openai_responses",
+		BaseURL: srv.URL,
+		APIKey:  "sk-resp-secret",
+		Model:   "o3",
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ch, err := Stream(ctx, conn, sampleLayeredRequest())
+	ch, err := Stream(ctx, target, sampleLayeredRequest())
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
@@ -280,17 +279,17 @@ func TestReplayGemini(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	conn := &model.Connection{
-		Provider: "gemini",
-		BaseURL:  srv.URL,
-		APIKey:   "gem-secret",
-		Model:    "gemini-2.5-flash",
+	target := &Target{
+		Type:    "gemini",
+		BaseURL: srv.URL,
+		APIKey:  "gem-secret",
+		Model:   "gemini-2.5-flash",
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ch, err := Stream(ctx, conn, sampleLayeredRequest())
+	ch, err := Stream(ctx, target, sampleLayeredRequest())
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
@@ -341,12 +340,12 @@ func TestRunTwoStepToolLoopReplay(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	conn := &model.Connection{
-		Provider: "openai_chat",
-		BaseURL:  srv.URL,
-		APIKey:   "sk-ds-secret",
-		Model:    "deepseek-reasoner",
-		Params:   map[string]any{"dialect": "deepseek"},
+	target := &Target{
+		Type:    "openai_chat",
+		BaseURL: srv.URL,
+		APIKey:  "sk-ds-secret",
+		Model:   "deepseek-reasoner",
+		Dialect: "deepseek",
 	}
 
 	tools := []Tool{{
@@ -361,7 +360,7 @@ func TestRunTwoStepToolLoopReplay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ch, err := Run(ctx, conn, Request{
+	ch, err := Run(ctx, target, Request{
 		Messages: []Message{
 			{Role: "system", Parts: []Part{{Text: "sys"}}},
 			{Role: "user", Parts: []Part{{Text: "go"}}},
@@ -414,5 +413,40 @@ func TestRunTwoStepToolLoopReplay(t *testing.T) {
 	if !hasToolCallMsg || !hasToolResultMsg || !hasReasoning {
 		t.Fatalf("second request missing expected replay fields: toolCall=%v toolResult=%v reasoning=%v msgs=%+v",
 			hasToolCallMsg, hasToolResultMsg, hasReasoning, msgs2)
+	}
+}
+
+func TestParamsOmittedWhenNil(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1}}`+"\n\n")
+		flushWrite(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	target := &Target{
+		Type:    "openai_chat",
+		BaseURL: srv.URL,
+		APIKey:  "sk-nil-params",
+		Model:   "gpt-4o",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Stream(ctx, target, sampleLayeredRequest())
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	_, _, _ = collectEvents(t, ch)
+
+	for _, forbidden := range []string{"temperature", "top_p", "max_tokens", "max_completion_tokens", "reasoning_effort"} {
+		if _, exists := gotBody[forbidden]; exists {
+			t.Fatalf("expected %q to be omitted when nil/empty, got %v in body %+v", forbidden, gotBody[forbidden], gotBody)
+		}
 	}
 }

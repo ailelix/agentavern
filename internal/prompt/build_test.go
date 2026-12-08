@@ -366,16 +366,16 @@ func TestBuildAnthropicBreakpointsReplay(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	conn := &model.Connection{
-		Provider: "anthropic",
-		BaseURL:  srv.URL,
-		APIKey:   "sk-test",
-		Model:    "claude-sonnet-4",
+	target := &llm.Target{
+		Type:    "anthropic",
+		BaseURL: srv.URL,
+		APIKey:  "sk-test",
+		Model:   "claude-sonnet-4",
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	chEv, err := llm.Stream(ctx, conn, built.Request)
+	chEv, err := llm.Stream(ctx, target, built.Request)
 	if err != nil {
 		t.Fatalf("llm.Stream: %v", err)
 	}

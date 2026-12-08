@@ -19,7 +19,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
-func setupTurnTest(t *testing.T) (*store.Store, *gorm.DB, *model.Character, []model.LoreEntry, *model.Chat, *model.Connection) {
+func setupTurnTest(t *testing.T) (*store.Store, *gorm.DB, *model.Character, []model.LoreEntry, *model.Chat, *llm.Target) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -53,11 +53,8 @@ func setupTurnTest(t *testing.T) (*store.Store, *gorm.DB, *model.Character, []mo
 	if err := st.CreateChat(ctx, chat); err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
-	conn := &model.Connection{Name: "Fake", Provider: "openai_chat", APIKey: "sk-test", Model: "gpt-test"}
-	if err := st.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
-	}
-	return st, db, g.Character, g.LoreEntries, chat, conn
+	target := &llm.Target{Type: "openai_chat", APIKey: "sk-test", Model: "gpt-test"}
+	return st, db, g.Character, g.LoreEntries, chat, target
 }
 
 func TestTurnScratchAndToolEvents(t *testing.T) {
@@ -76,7 +73,7 @@ func TestTurnScratchAndToolEvents(t *testing.T) {
 	}
 	branch, _ := st.Branch(ctx, userMsg2.ID)
 
-	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		out := make(chan llm.Event, 8)
 		go func() {
 			defer close(out)
@@ -108,7 +105,7 @@ func TestTurnScratchAndToolEvents(t *testing.T) {
 		Character:   ch,
 		Lore:        lore,
 		Branch:      branch,
-		Connection:  conn,
+		Target:  conn,
 		ParentMsgID: userMsg2.ID,
 		MaxSteps:    6,
 	}, func(ev Event) { events = append(events, ev) })
@@ -164,7 +161,7 @@ func TestTurnMaxStepsFallback(t *testing.T) {
 
 	calls := 0
 	var gotFallbackToolChoice string
-	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, _ []llm.Tool, _ int, toolChoice string) (<-chan llm.Event, error) {
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, toolChoice string) (<-chan llm.Event, error) {
 		calls++
 		out := make(chan llm.Event, 4)
 		go func(idx int, tc string) {
@@ -193,7 +190,7 @@ func TestTurnMaxStepsFallback(t *testing.T) {
 		Character:   ch,
 		Lore:        lore,
 		Branch:      branch,
-		Connection:  conn,
+		Target:  conn,
 		ParentMsgID: userMsg.ID,
 		MaxSteps:    1,
 	}, func(ev Event) {
@@ -219,7 +216,7 @@ func TestTurnKeywordStepZeroAndNoReloadNextTurn(t *testing.T) {
 	b1, _ := st.Branch(ctx, u1.ID)
 
 	var firstReq llm.Request
-	fakeRun := func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	fakeRun := func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		firstReq = req
 		out := make(chan llm.Event, 4)
 		out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "At the clocktower..."}
@@ -238,7 +235,7 @@ func TestTurnKeywordStepZeroAndNoReloadNextTurn(t *testing.T) {
 		Character:   ch,
 		Lore:        lore,
 		Branch:      b1,
-		Connection:  conn,
+		Target:  conn,
 		ParentMsgID: u1.ID,
 	}, func(ev Event) {
 		if ev.Kind == "done" {
@@ -293,9 +290,9 @@ func TestTurnKeywordStepZeroAndNoReloadNextTurn(t *testing.T) {
 		Character:   ch,
 		Lore:        lore,
 		Branch:      b2,
-		Connection:  conn,
+		Target:  conn,
 		ParentMsgID: u2.ID,
-		RunFn: func(_ context.Context, _ *model.Connection, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		RunFn: func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 			secondReq = req
 			out := make(chan llm.Event, 4)
 			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "It rings loudly."}
@@ -336,7 +333,7 @@ func TestTurnWithReviewEditAndCommit(t *testing.T) {
 	branch, _ := st.Branch(ctx, u.ID)
 
 	phase := 0
-	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		phase++
 		out := make(chan llm.Event, 8)
 		go func(p int) {
@@ -382,7 +379,7 @@ func TestTurnWithReviewEditAndCommit(t *testing.T) {
 		Character:     ch,
 		Lore:          lore,
 		Branch:        branch,
-		Connection:    conn,
+		Target:    conn,
 		ParentMsgID:   u.ID,
 		ReviewEnabled: true,
 	}, func(ev Event) {
@@ -415,7 +412,7 @@ func TestRunPolishInPlaceAndRecordsOriginal(t *testing.T) {
 	_ = st.AppendMessage(ctx, a)
 	branch, _ := st.Branch(ctx, a.ID)
 
-	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		out := make(chan llm.Event, 6)
 		go func() {
 			defer close(out)
@@ -445,7 +442,7 @@ func TestRunPolishInPlaceAndRecordsOriginal(t *testing.T) {
 		Character:  ch,
 		Lore:       lore,
 		Branch:     branch,
-		Connection: conn,
+		Target: conn,
 		TargetMsg:  a,
 	}, func(ev Event) {
 		if ev.Kind == "done" {
@@ -527,7 +524,7 @@ func TestTurnLoreInContextAndOutsideRawWindow(t *testing.T) {
 	promptBranch := fullBranch[2:] // excludes u0, a0
 
 	var readWinOut, readPrefixOut, readOutOfWin1, readOutOfWin2 string
-	fakeRun := func(_ context.Context, _ *model.Connection, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		out := make(chan llm.Event, 4)
 		go func() {
 			defer close(out)
@@ -565,7 +562,7 @@ func TestTurnLoreInContextAndOutsideRawWindow(t *testing.T) {
 		Lore:         lore,
 		Branch:       fullBranch,
 		PromptBranch: promptBranch,
-		Connection:   conn,
+		Target:   conn,
 		ParentMsgID:  u2.ID,
 	}, func(Event) {})
 

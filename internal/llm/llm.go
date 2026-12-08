@@ -1,4 +1,4 @@
-// Package llm adapts AgenTavern connections and layered requests onto GoAI streaming providers.
+// Package llm adapts AgenTavern model targets and layered requests onto GoAI streaming providers.
 package llm
 
 import (
@@ -99,18 +99,18 @@ type Tool struct {
 	Execute     func(ctx context.Context, input json.RawMessage) (string, error)
 }
 
-// Stream constructs a GoAI model from conn and starts a single-step streaming generation call without tools.
+// Stream constructs a GoAI model from target and starts a single-step streaming generation call without tools.
 // The caller controls timeouts and cancellation via ctx (never via goai.WithTimeout).
-func Stream(ctx context.Context, conn *model.Connection, req Request) (<-chan Event, error) {
-	return Run(ctx, conn, req, nil, 1, "")
+func Stream(ctx context.Context, target *Target, req Request) (<-chan Event, error) {
+	return Run(ctx, target, req, nil, 1, "")
 }
 
-// Run constructs a GoAI model from conn and executes a streaming generation (and tool loop when tools are supplied).
+// Run constructs a GoAI model from target and executes a streaming generation (and tool loop when tools are supplied).
 // The caller controls timeouts and cancellation via ctx (never via goai.WithTimeout).
 // The returned channel closes after emitting a terminal EventDone or EventError.
-func Run(ctx context.Context, conn *model.Connection, req Request, tools []Tool, maxSteps int, toolChoice string) (<-chan Event, error) {
-	if conn == nil {
-		return nil, errors.New("llm: connection is nil")
+func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxSteps int, toolChoice string) (<-chan Event, error) {
+	if target == nil {
+		return nil, errors.New("llm: target is nil")
 	}
 	if maxSteps < 1 {
 		maxSteps = 1
@@ -121,7 +121,7 @@ func Run(ctx context.Context, conn *model.Connection, req Request, tools []Tool,
 		return nil, err
 	}
 
-	langModel, providerOpts, err := buildModel(conn, systemParts)
+	langModel, providerOpts, err := buildModel(target, systemParts)
 	if err != nil {
 		return nil, err
 	}
@@ -176,15 +176,15 @@ func Run(ctx context.Context, conn *model.Connection, req Request, tools []Tool,
 			}))
 		}
 	}
-	opts = append(opts, mapParams(conn.Params)...)
+	opts = append(opts, targetParams(target)...)
 
 	ts, err := goai.StreamText(ctx, langModel, opts...)
 	if err != nil {
-		return nil, sanitizeError(err, conn.APIKey)
+		return nil, sanitizeError(err, target.APIKey)
 	}
 
 	out := make(chan Event, 64)
-	go forwardStream(ctx, ts, conn.APIKey, toolLoopActive, toolResultsCh, out)
+	go forwardStream(ctx, ts, target.APIKey, toolLoopActive, toolResultsCh, out)
 	return out, nil
 }
 
@@ -363,33 +363,45 @@ func joinSystemParts(parts []Part) string {
 	return strings.Join(texts, "\n\n")
 }
 
-func buildModel(conn *model.Connection, systemParts []Part) (provider.LanguageModel, map[string]any, error) {
-	switch conn.Provider {
+func buildModel(target *Target, systemParts []Part) (provider.LanguageModel, map[string]any, error) {
+	switch target.Type {
 	case "openai_chat":
-		if dialect, _ := conn.Params["dialect"].(string); dialect == "deepseek" {
-			opts := []deepseek.Option{deepseek.WithAPIKey(conn.APIKey)}
-			if conn.BaseURL != "" {
-				opts = append(opts, deepseek.WithBaseURL(conn.BaseURL))
+		var providerOpts map[string]any
+		if target.Dialect == "deepseek" {
+			opts := []deepseek.Option{deepseek.WithAPIKey(target.APIKey)}
+			if target.BaseURL != "" {
+				opts = append(opts, deepseek.WithBaseURL(target.BaseURL))
 			}
-			return deepseek.Chat(conn.Model, opts...), nil, nil
+			if target.ReasoningEffort != "" {
+				providerOpts = map[string]any{"reasoning_effort": target.ReasoningEffort}
+			}
+			return deepseek.Chat(target.Model, opts...), providerOpts, nil
 		}
-		opts := []openai.Option{openai.WithAPIKey(conn.APIKey)}
-		if conn.BaseURL != "" {
-			opts = append(opts, openai.WithBaseURL(conn.BaseURL))
+		opts := []openai.Option{openai.WithAPIKey(target.APIKey)}
+		if target.BaseURL != "" {
+			opts = append(opts, openai.WithBaseURL(target.BaseURL))
 		}
-		return openai.Chat(conn.Model, opts...), map[string]any{"useResponsesAPI": false}, nil
+		providerOpts = map[string]any{"useResponsesAPI": false}
+		if target.ReasoningEffort != "" {
+			providerOpts["reasoning_effort"] = target.ReasoningEffort
+		}
+		return openai.Chat(target.Model, opts...), providerOpts, nil
 
 	case "openai_responses":
-		opts := []openai.Option{openai.WithAPIKey(conn.APIKey)}
-		if conn.BaseURL != "" {
-			opts = append(opts, openai.WithBaseURL(conn.BaseURL))
+		opts := []openai.Option{openai.WithAPIKey(target.APIKey)}
+		if target.BaseURL != "" {
+			opts = append(opts, openai.WithBaseURL(target.BaseURL))
 		}
-		return openai.Chat(conn.Model, opts...), map[string]any{"useResponsesAPI": true}, nil
+		providerOpts := map[string]any{"useResponsesAPI": true}
+		if target.ReasoningEffort != "" {
+			providerOpts["reasoning_effort"] = target.ReasoningEffort
+		}
+		return openai.Chat(target.Model, opts...), providerOpts, nil
 
 	case "anthropic":
-		opts := []anthropic.Option{anthropic.WithAPIKey(conn.APIKey)}
-		if conn.BaseURL != "" {
-			opts = append(opts, anthropic.WithBaseURL(conn.BaseURL))
+		opts := []anthropic.Option{anthropic.WithAPIKey(target.APIKey)}
+		if target.BaseURL != "" {
+			opts = append(opts, anthropic.WithBaseURL(target.BaseURL))
 		}
 		if len(systemParts) > 0 {
 			sysBlocks := buildAnthropicSystemBlocks(systemParts)
@@ -398,17 +410,42 @@ func buildModel(conn *model.Connection, systemParts []Part) (provider.LanguageMo
 				return body
 			}))
 		}
-		return anthropic.Chat(conn.Model, opts...), nil, nil
+		var providerOpts map[string]any
+		if target.ReasoningEffort != "" {
+			providerOpts = map[string]any{
+				"thinking": map[string]any{
+					"type":         "enabled",
+					"budgetTokens": anthropicThinkingBudget(target.ReasoningEffort),
+				},
+			}
+		}
+		return anthropic.Chat(target.Model, opts...), providerOpts, nil
 
 	case "gemini":
-		opts := []google.Option{google.WithAPIKey(conn.APIKey)}
-		if conn.BaseURL != "" {
-			opts = append(opts, google.WithBaseURL(conn.BaseURL))
+		opts := []google.Option{google.WithAPIKey(target.APIKey)}
+		if target.BaseURL != "" {
+			opts = append(opts, google.WithBaseURL(target.BaseURL))
 		}
-		return google.Chat(conn.Model, opts...), nil, nil
+		if target.ReasoningEffort != "" {
+			slog.Debug("gemini reasoning_effort is not supported yet; ignoring", "effort", target.ReasoningEffort)
+		}
+		return google.Chat(target.Model, opts...), nil, nil
 
 	default:
-		return nil, nil, fmt.Errorf("llm: unsupported provider %q", conn.Provider)
+		return nil, nil, fmt.Errorf("llm: unsupported provider %q", target.Type)
+	}
+}
+
+func anthropicThinkingBudget(effort string) int {
+	switch effort {
+	case "low":
+		return 2048
+	case "medium":
+		return 8192
+	case "high":
+		return 16384
+	default:
+		return 16384
 	}
 }
 
@@ -427,66 +464,21 @@ func buildAnthropicSystemBlocks(parts []Part) []map[string]any {
 	return blocks
 }
 
-func mapParams(params map[string]any) []goai.Option {
-	if len(params) == 0 {
+func targetParams(target *Target) []goai.Option {
+	if target == nil {
 		return nil
 	}
 	var opts []goai.Option
-	for k, v := range params {
-		switch k {
-		case "temperature":
-			if f, ok := asFloat(v); ok {
-				opts = append(opts, goai.WithTemperature(f))
-			}
-		case "top_p":
-			if f, ok := asFloat(v); ok {
-				opts = append(opts, goai.WithTopP(f))
-			}
-		case "max_output_tokens":
-			if n, ok := asInt(v); ok && n > 0 {
-				opts = append(opts, goai.WithMaxOutputTokens(n))
-			}
-		case "dialect":
-			// Handled in buildModel.
-		default:
-			slog.Debug("ignoring unsupported connection param", "key", k)
-		}
+	if target.Temperature != nil {
+		opts = append(opts, goai.WithTemperature(*target.Temperature))
+	}
+	if target.TopP != nil {
+		opts = append(opts, goai.WithTopP(*target.TopP))
+	}
+	if target.MaxOutputTokens != nil && *target.MaxOutputTokens > 0 {
+		opts = append(opts, goai.WithMaxOutputTokens(*target.MaxOutputTokens))
 	}
 	return opts
-}
-
-func asFloat(v any) (float64, bool) {
-	switch x := v.(type) {
-	case float64:
-		return x, true
-	case float32:
-		return float64(x), true
-	case int:
-		return float64(x), true
-	case int64:
-		return float64(x), true
-	case json.Number:
-		f, err := x.Float64()
-		return f, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func asInt(v any) (int, bool) {
-	switch x := v.(type) {
-	case int:
-		return x, true
-	case int64:
-		return int(x), true
-	case float64:
-		return int(x), true
-	case json.Number:
-		n, err := x.Int64()
-		return int(n), err == nil
-	default:
-		return 0, false
-	}
 }
 
 func mapUsage(u provider.Usage) model.TokenUsage {

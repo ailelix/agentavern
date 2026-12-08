@@ -40,7 +40,7 @@ const compactionSystemPrompt = `你是一个剧情长期记忆整理助手。请
 }`
 
 // RunFunc matches llm.Run for dependency injection in tests.
-type RunFunc func(ctx context.Context, conn *model.Connection, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
+type RunFunc func(ctx context.Context, target *llm.Target, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
 
 // Compactor handles background compaction and every-reply incremental memory updates.
 type Compactor struct {
@@ -253,7 +253,7 @@ func (c *Compactor) runStructuredMemoryLLM(
 	chunk []model.Message,
 	startFloor int,
 ) (Document, model.TokenUsage, error) {
-	conn, err := c.loadConnection(ctx)
+	target, err := c.loadTarget(ctx)
 	if err != nil {
 		return Document{}, model.TokenUsage{}, err
 	}
@@ -282,11 +282,11 @@ func (c *Compactor) runStructuredMemoryLLM(
 	attempts := 0
 	for attempt := 0; attempt < 2; attempt++ {
 		attempts++
-		reply, usage, callErr := c.invokeOnce(ctx, conn, req)
+		reply, usage, callErr := c.invokeOnce(ctx, target, req)
 		totalUsage = addTokenUsage(totalUsage, usage)
 		if callErr != nil {
-			c.finishFailedRun(run.ID, conn.APIKey, attempts, callErr)
-			return Document{}, totalUsage, sanitizeError(callErr, conn.APIKey)
+			c.finishFailedRun(run.ID, target.APIKey, attempts, callErr)
+			return Document{}, totalUsage, sanitizeError(callErr, target.APIKey)
 		}
 
 		doc, parseErr := parseMemoryDocument(reply)
@@ -311,18 +311,18 @@ func (c *Compactor) runStructuredMemoryLLM(
 			continue
 		}
 
-		c.finishFailedRun(run.ID, conn.APIKey, attempts, parseErr)
+		c.finishFailedRun(run.ID, target.APIKey, attempts, parseErr)
 		return Document{}, totalUsage, parseErr
 	}
 
 	return Document{}, totalUsage, errors.New("unreachable")
 }
 
-func (c *Compactor) invokeOnce(ctx context.Context, conn *model.Connection, req llm.Request) (string, model.TokenUsage, error) {
+func (c *Compactor) invokeOnce(ctx context.Context, target *llm.Target, req llm.Request) (string, model.TokenUsage, error) {
 	callCtx, cancel := context.WithTimeout(ctx, compactTimeout)
 	defer cancel()
 
-	ch, err := c.run(callCtx, conn, req, nil, 1, "none")
+	ch, err := c.run(callCtx, target, req, nil, 1, "none")
 	if err != nil {
 		return "", model.TokenUsage{}, err
 	}
@@ -397,27 +397,35 @@ func (c *Compactor) loadIntSetting(ctx context.Context, key string, def int) int
 	return parsed
 }
 
-func (c *Compactor) loadConnection(ctx context.Context) (*model.Connection, error) {
+func (c *Compactor) loadTarget(ctx context.Context) (*llm.Target, error) {
 	if bgStr, err := c.store.GetSetting(ctx, store.SettingBackgroundConnection); err == nil && strings.TrimSpace(bgStr) != "" {
 		if id, parseErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); parseErr == nil && id > 0 {
-			if conn, err := c.store.ConnectionWithKey(ctx, id); err == nil {
-				return conn, nil
+			if target, err := c.loadProfileTarget(ctx, id); err == nil {
+				return target, nil
 			}
 		}
 	}
 	mainStr, err := c.store.GetSetting(ctx, store.SettingMainConnection)
 	if err != nil || strings.TrimSpace(mainStr) == "" {
-		return nil, errors.New("memory: no main or background connection configured")
+		return nil, errors.New("memory: no main or background profile configured")
 	}
 	id, err := strconv.ParseUint(strings.TrimSpace(mainStr), 10, 64)
 	if err != nil || id == 0 {
-		return nil, errors.New("memory: invalid main connection id")
+		return nil, errors.New("memory: invalid main profile id")
 	}
-	conn, err := c.store.ConnectionWithKey(ctx, id)
+	return c.loadProfileTarget(ctx, id)
+}
+
+func (c *Compactor) loadProfileTarget(ctx context.Context, profileID uint64) (*llm.Target, error) {
+	prof, err := c.store.GetProfile(ctx, profileID)
 	if err != nil {
-		return nil, fmt.Errorf("memory: load connection: %w", err)
+		return nil, fmt.Errorf("memory: load profile %d: %w", profileID, err)
 	}
-	return conn, nil
+	prov, err := c.store.ProviderWithKey(ctx, prof.ProviderID)
+	if err != nil {
+		return nil, fmt.Errorf("memory: load provider %d: %w", prof.ProviderID, err)
+	}
+	return llm.Resolve(prov, prof, nil), nil
 }
 
 func (c *Compactor) hasInventoryState(ctx context.Context, chatID uint64) bool {

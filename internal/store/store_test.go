@@ -102,41 +102,41 @@ func TestBranchAndChildren(t *testing.T) {
 	}
 }
 
-func TestConnectionKeyURLBinding(t *testing.T) {
+func TestProviderKeyURLBinding(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestStore(t)
 
 	const secret = "sk-super-secret-value-123"
-	conn := &model.Connection{
-		Name:     "Primary",
-		Provider: "openai_chat",
-		BaseURL:  "https://api.example.com/v1",
-		APIKey:   secret,
-		Model:    "gpt-test",
+	prov := &model.Provider{
+		Name:    "Primary",
+		Type:    "openai_chat",
+		BaseURL: "https://api.example.com/v1",
+		APIKey:  secret,
+		Source:  "openai",
 	}
-	if err := s.CreateConnection(ctx, conn); err != nil {
-		t.Fatalf("CreateConnection: %v", err)
+	if err := s.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
 
 	// Changing only BaseURL without APIKey must fail.
 	newURL := "https://evil.example.com/v1"
-	err := s.UpdateConnection(ctx, conn.ID, ConnectionPatch{BaseURL: &newURL})
+	err := s.UpdateProvider(ctx, prov.ID, ProviderPatch{BaseURL: &newURL})
 	if !errors.Is(err, ErrKeyRequiredForURLChange) {
 		t.Fatalf("expected ErrKeyRequiredForURLChange, got %v", err)
 	}
 
 	// Changing BaseURL with a new APIKey must succeed.
 	newKey := "sk-new-secret-456"
-	if err := s.UpdateConnection(ctx, conn.ID, ConnectionPatch{BaseURL: &newURL, APIKey: &newKey}); err != nil {
-		t.Fatalf("UpdateConnection with key: %v", err)
+	if err := s.UpdateProvider(ctx, prov.ID, ProviderPatch{BaseURL: &newURL, APIKey: &newKey}); err != nil {
+		t.Fatalf("UpdateProvider with key: %v", err)
 	}
 
-	views, err := s.ListConnections(ctx)
+	views, err := s.ListProviders(ctx)
 	if err != nil {
-		t.Fatalf("ListConnections: %v", err)
+		t.Fatalf("ListProviders: %v", err)
 	}
 	if len(views) != 1 || !views[0].HasKey || views[0].BaseURL != newURL {
-		t.Fatalf("unexpected connection views: %+v", views)
+		t.Fatalf("unexpected provider views: %+v", views)
 	}
 
 	raw, err := json.Marshal(views)
@@ -144,12 +144,12 @@ func TestConnectionKeyURLBinding(t *testing.T) {
 		t.Fatalf("json.Marshal(views): %v", err)
 	}
 	if strings.Contains(string(raw), secret) || strings.Contains(string(raw), newKey) {
-		t.Fatalf("serialized connections leaked API key: %s", raw)
+		t.Fatalf("serialized providers leaked API key: %s", raw)
 	}
 
-	fullConn, err := s.ConnectionWithKey(ctx, conn.ID)
-	if err != nil || fullConn.APIKey != newKey {
-		t.Fatalf("ConnectionWithKey: got key=%q err=%v, want %q", fullConn.APIKey, err, newKey)
+	fullProv, err := s.ProviderWithKey(ctx, prov.ID)
+	if err != nil || fullProv.APIKey != newKey {
+		t.Fatalf("ProviderWithKey: got key=%q err=%v, want %q", fullProv.APIKey, err, newKey)
 	}
 }
 
