@@ -22,12 +22,6 @@ const (
 	extractTimeout  = 5 * time.Minute
 )
 
-const extractSystemPrompt = `你是一个结构化状态兜底提取助手。你的职责是在回合结束后，对比本回合开始时的状态视图、主流程已经执行过的 state_patch 操作，以及本回合的用户输入和 AI 正文，找出正文中已经明确发生、但当前状态尚未反映的变化（例如漏记的好感度波动、位置转移、物品增减、服饰/心情/时间变化）。
-规则：
-1. 只提取正文中明确发生且尚未被主流程 state_patch 覆盖的变化，不要重复执行相同的增减操作。
-2. 如不确定当前值，先调用 state_get 查看；需要修改时调用 state_patch。
-3. 若状态已经与正文一致，无需修改，直接简短回复「无需补充」。`
-
 // ExtractInput configures a background state extraction pass after an assistant message commits.
 type ExtractInput struct {
 	Store            *store.Store
@@ -37,6 +31,7 @@ type ExtractInput struct {
 	AssistantMsgID   uint64
 	ParentSnapshotID *uint64
 	Target           *llm.Target
+	SystemPrompt     string
 	InitialStateView string
 	MainPatches      []state.PatchOp
 	UserText         string
@@ -105,10 +100,14 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 		return fmt.Errorf("create extract agent run: %w", err)
 	}
 
+	sysPrompt := strings.TrimSpace(in.SystemPrompt)
+	if sysPrompt == "" {
+		sysPrompt = store.DefaultExtractSystemPrompt
+	}
 	userPrompt := buildExtractPrompt(in)
 	req := llm.Request{
 		Messages: []llm.Message{
-			{Role: "system", Parts: []llm.Part{{Text: extractSystemPrompt}}},
+			{Role: "system", Parts: []llm.Part{{Text: sysPrompt}}},
 			{Role: "user", Parts: []llm.Part{{Text: userPrompt}}},
 		},
 	}

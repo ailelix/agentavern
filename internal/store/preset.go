@@ -11,6 +11,9 @@ import (
 
 // CreatePreset inserts a preset, its entries, and its scoped regex scripts in one transaction.
 func (s *Store) CreatePreset(ctx context.Context, p *model.Preset, entries []model.PresetEntry, regex []model.RegexScript) error {
+	if p.Kind == "" {
+		p.Kind = "writing"
+	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(p).Error; err != nil {
 			return err
@@ -61,8 +64,19 @@ func (s *Store) ListPresetEntries(ctx context.Context, presetID uint64) ([]model
 }
 
 // DeletePreset removes a preset, its entries, and its scoped regex scripts.
+// Built-in presets cannot be deleted.
 func (s *Store) DeletePreset(ctx context.Context, id uint64) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var p model.Preset
+		if err := tx.First(&p, id).Error; err != nil {
+			return err
+		}
+		if p.Builtin {
+			return ErrDeleteBuiltinPreset
+		}
+		if err := tx.Model(&model.ModelProfile{}).Where("preset_id = ?", id).Update("preset_id", nil).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("preset_id = ?", id).Delete(&model.PresetEntry{}).Error; err != nil {
 			return err
 		}
@@ -71,6 +85,71 @@ func (s *Store) DeletePreset(ctx context.Context, id uint64) error {
 		}
 		return tx.Delete(&model.Preset{}, id).Error
 	})
+}
+
+// CopyPreset duplicates a preset, its entries, and its scoped regex scripts with Builtin=false.
+func (s *Store) CopyPreset(ctx context.Context, id uint64) (*model.Preset, error) {
+	var copied *model.Preset
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var orig model.Preset
+		if err := tx.First(&orig, id).Error; err != nil {
+			return err
+		}
+		kind := orig.Kind
+		if kind == "" {
+			kind = "writing"
+		}
+		cp := model.Preset{
+			Name:    orig.Name + " 副本",
+			Kind:    kind,
+			Builtin: false,
+			RawJSON: orig.RawJSON,
+			Report:  orig.Report,
+		}
+		if err := tx.Create(&cp).Error; err != nil {
+			return err
+		}
+
+		var entries []model.PresetEntry
+		if err := tx.Where("preset_id = ?", id).
+			Clauses(clause.OrderBy{Columns: []clause.OrderByColumn{
+				{Column: clause.Column{Name: "order"}},
+				{Column: clause.Column{Name: "id"}},
+			}}).
+			Find(&entries).Error; err != nil {
+			return err
+		}
+		if len(entries) > 0 {
+			for i := range entries {
+				entries[i].ID = 0
+				entries[i].PresetID = cp.ID
+			}
+			if err := tx.Create(&entries).Error; err != nil {
+				return err
+			}
+		}
+
+		var regex []model.RegexScript
+		if err := tx.Where("scope = ? AND owner_id = ?", "preset", id).Order("id asc").Find(&regex).Error; err != nil {
+			return err
+		}
+		if len(regex) > 0 {
+			for i := range regex {
+				regex[i].ID = 0
+				regex[i].OwnerID = cp.ID
+			}
+			if err := tx.Create(&regex).Error; err != nil {
+				return err
+			}
+		}
+
+		copied = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return copied, nil
 }
 
 // ListPresets returns all presets without the heavy RawJSON column.

@@ -119,6 +119,8 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/presets/:id/entries", s.listPresetEntries)
 	api.PATCH("/preset-entries/:id", s.patchPresetEntry)
 	api.DELETE("/presets/:id", s.deletePreset)
+	api.POST("/presets/:id/reset", s.resetPreset)
+	api.POST("/presets/:id/copy", s.copyPreset)
 
 	api.GET("/regex", s.listRegex)
 	api.PATCH("/regex/:id", s.patchRegex)

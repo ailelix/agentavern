@@ -340,3 +340,38 @@ func TestEveryReplyModePromotesPendingWithoutExtraLLM(t *testing.T) {
 		t.Fatalf("expected 2 memory_update runs, got %d", updateRuns)
 	}
 }
+
+func TestCompactionUsesProvidedPrompt(t *testing.T) {
+	ctx := context.Background()
+	st, _, chatObj := setupMemoryTest(t)
+
+	_ = st.PutSetting(ctx, store.SettingRawWindowTokens, "20")
+	_ = st.PutSetting(ctx, store.SettingCompactionChunkTokens, "10")
+
+	cur, _ := st.GetChat(ctx, chatObj.ID)
+	u1 := &model.Message{ChatID: chatObj.ID, ParentID: cur.CurrentLeafID, Role: "user", Content: model.LongText(strings.Repeat("对话内容", 20)), Status: "committed"}
+	_ = st.AppendMessage(ctx, u1)
+	a1 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: model.LongText(strings.Repeat("回复内容", 20)), Status: "committed"}
+	_ = st.AppendMessage(ctx, a1)
+	u2 := &model.Message{ChatID: chatObj.ID, ParentID: &a1.ID, Role: "user", Content: "第二回合问题", Status: "committed"}
+	_ = st.AppendMessage(ctx, u2)
+	a2 := &model.Message{ChatID: chatObj.ID, ParentID: &u2.ID, Role: "assistant", Content: "第二回合回答", Status: "committed"}
+	_ = st.AppendMessage(ctx, a2)
+
+	const customPrompt = "CUSTOM COMPACTION SYSTEM PROMPT"
+	var gotSystem string
+	comp := memory.NewCompactor(st, nil, func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		if len(req.Messages) > 0 && req.Messages[0].Role == "system" && len(req.Messages[0].Parts) > 0 {
+			gotSystem = req.Messages[0].Parts[0].Text
+		}
+		return streamTextOnce(fixedMemoryJSON("custom", 0, 1))
+	})
+	comp.SystemPrompt = customPrompt
+
+	if err := comp.MaybeCompact(ctx, chatObj.ID); err != nil {
+		t.Fatalf("MaybeCompact: %v", err)
+	}
+	if gotSystem != customPrompt {
+		t.Fatalf("system prompt = %q, want %q", gotSystem, customPrompt)
+	}
+}

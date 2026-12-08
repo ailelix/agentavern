@@ -148,11 +148,14 @@ func (s *Server) patchLoreEntry(c *gin.Context) {
 }
 
 type presetListItem struct {
-	ID        uint64             `json:"id"`
-	Name      string             `json:"name"`
-	CreatedAt time.Time          `json:"created_at"`
-	UpdatedAt time.Time          `json:"updated_at"`
-	Report    model.ImportReport `json:"report"`
+	ID           uint64             `json:"id"`
+	Name         string             `json:"name"`
+	Kind         string             `json:"kind"`
+	Builtin      bool               `json:"builtin"`
+	ProfileCount int64              `json:"profile_count"`
+	CreatedAt    time.Time          `json:"created_at"`
+	UpdatedAt    time.Time          `json:"updated_at"`
+	Report       model.ImportReport `json:"report"`
 }
 
 type presetEntryDTO struct {
@@ -186,19 +189,32 @@ func toPresetEntryDTO(e model.PresetEntry) presetEntryDTO {
 }
 
 func (s *Server) listPresets(c *gin.Context) {
-	presets, err := s.store.ListPresets(c.Request.Context())
+	ctx := c.Request.Context()
+	presets, err := s.store.ListPresets(ctx)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	counts, err := s.store.CountProfilesByPreset(ctx)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
 	out := make([]presetListItem, len(presets))
 	for i, p := range presets {
+		kind := p.Kind
+		if kind == "" {
+			kind = "writing"
+		}
 		out[i] = presetListItem{
-			ID:        p.ID,
-			Name:      p.Name,
-			CreatedAt: p.CreatedAt,
-			UpdatedAt: p.UpdatedAt,
-			Report:    p.Report,
+			ID:           p.ID,
+			Name:         p.Name,
+			Kind:         kind,
+			Builtin:      p.Builtin,
+			ProfileCount: counts[p.ID],
+			CreatedAt:    p.CreatedAt,
+			UpdatedAt:    p.UpdatedAt,
+			Report:       p.Report,
 		}
 	}
 	c.JSON(http.StatusOK, out)
@@ -281,6 +297,44 @@ func (s *Server) deletePreset(c *gin.Context) {
 		_ = s.store.PutSetting(ctx, store.SettingActivePreset, "")
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) resetPreset(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.store.ResetBackgroundPreset(c.Request.Context(), id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) copyPreset(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	cp, err := s.store.CopyPreset(c.Request.Context(), id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	kind := cp.Kind
+	if kind == "" {
+		kind = "writing"
+	}
+	c.JSON(http.StatusCreated, presetListItem{
+		ID:           cp.ID,
+		Name:         cp.Name,
+		Kind:         kind,
+		Builtin:      cp.Builtin,
+		ProfileCount: 0,
+		CreatedAt:    cp.CreatedAt,
+		UpdatedAt:    cp.UpdatedAt,
+		Report:       cp.Report,
+	})
 }
 
 type regexScriptDTO struct {

@@ -124,6 +124,8 @@ type Preset struct {
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	Name      string       `gorm:"size:255"`
+	Kind      string       `gorm:"size:32;default:'writing'"` // writing | background
+	Builtin   bool
 	RawJSON   LongText     `gorm:"type:text"`
 	Report    ImportReport `gorm:"serializer:json;type:text"`
 }

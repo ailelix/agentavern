@@ -42,6 +42,9 @@ func Run(ctx context.Context, cfg conf.Config) error {
 		return fmt.Errorf("init asset store: %w", err)
 	}
 	stStore := store.New(gdb)
+	if _, err := stStore.EnsureBackgroundPreset(ctx); err != nil {
+		return fmt.Errorf("ensure background preset: %w", err)
+	}
 	catalogSvc := catalog.New(stStore, nil, log)
 	catalogSvc.Start(ctx)
 	imp := importer.New(stStore, assetStore, log)

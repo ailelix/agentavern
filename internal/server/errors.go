@@ -48,6 +48,10 @@ func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "修改 Base URL 时必须重新填写 API Key")
 	case errors.Is(err, store.ErrProviderInUse):
 		writeErr(c, http.StatusConflict, CodeConflict, "仍有模型方案在使用该供应商，无法删除")
+	case errors.Is(err, store.ErrDeleteBuiltinPreset):
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "内置预设不能删除")
+	case errors.Is(err, store.ErrNotBackgroundPreset):
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "只能重置后台预设")
 	case errors.Is(err, chat.ErrCannotRegenerate):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "当前消息无法重新生成")
 	case errors.Is(err, chat.ErrCannotPolish):

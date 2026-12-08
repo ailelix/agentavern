@@ -20,33 +20,15 @@ import (
 
 const compactTimeout = 5 * time.Minute
 
-const compactionSystemPrompt = `你是一个剧情长期记忆整理助手。请将上一版结构化记忆与新一段对话原文合并，输出更新后的唯一 JSON 对象（禁止输出任何解释或额外文字）。
-
-编写要求：
-1. 在上一版的基础上【合并更新】，保留仍然有效的旧设定、人物、关系和早期时间线，不要丢失旧信息。
-2. 人物用明确稳定的姓名指代；如果同一人物出现多个称呼、外号或头衔，在对应人物的 traits 中注明。
-3. timeline 按章节组织，每条事件必须带有准确的原消息楼层号 from 和 to（对应消息前的 #楼层 编号，确保 history_read 能读取）。
-4. 若 timeline 中的事件总数超过 60 条，请把最早的几个章节各自合并压缩成一条高层次概括，但必须保留它们完整的起止楼层范围（from 与 to）。
-5. abstract 是「故事至今」的连贯摘要，不超过 1500 字。
-6. 若提示告知「状态中已有道具类字段」，则 items 必须输出为空数组 []。
-
-输出 JSON 固定格式：
-{
-  "abstract": "...",
-  "profiles": [{"name": "", "traits": ""}],
-  "relationships": [{"a": "", "b": "", "relation": ""}],
-  "timeline": [{"chapter": "", "entries": [{"summary": "", "from": 0, "to": 0}]}],
-  "items": [{"name": "", "holder": "", "note": ""}]
-}`
-
 // RunFunc matches llm.Run for dependency injection in tests.
 type RunFunc func(ctx context.Context, target *llm.Target, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
 
 // Compactor handles background compaction and every-reply incremental memory updates.
 type Compactor struct {
-	store *store.Store
-	log   *slog.Logger
-	run   RunFunc
+	store        *store.Store
+	log          *slog.Logger
+	run          RunFunc
+	SystemPrompt string
 }
 
 // NewCompactor creates a Compactor backed by st. If run is nil, llm.Run is used.
@@ -270,10 +252,14 @@ func (c *Compactor) runStructuredMemoryLLM(
 		return Document{}, model.TokenUsage{}, fmt.Errorf("create %s run: %w", runKind, err)
 	}
 
+	sysPrompt := strings.TrimSpace(c.SystemPrompt)
+	if sysPrompt == "" {
+		sysPrompt = store.DefaultCompactionSystemPrompt
+	}
 	userPrompt := buildMemoryUserPrompt(prevMem, chunk, startFloor, skipItems)
 	req := llm.Request{
 		Messages: []llm.Message{
-			{Role: "system", Parts: []llm.Part{{Text: compactionSystemPrompt}}},
+			{Role: "system", Parts: []llm.Part{{Text: sysPrompt}}},
 			{Role: "user", Parts: []llm.Part{{Text: userPrompt}}},
 		},
 	}

@@ -350,6 +350,7 @@ func (im *Importer) importPreset(ctx context.Context, filename string, data []by
 
 	presetModel := &model.Preset{
 		Name:    name,
+		Kind:    "writing",
 		RawJSON: model.LongText(p.Raw),
 		Report:  report,
 	}
