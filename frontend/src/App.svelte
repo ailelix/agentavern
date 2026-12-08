@@ -5,6 +5,7 @@
 	import Toasts from './components/Toasts.svelte';
 	import { t } from './i18n/index.ts';
 	import { api } from './lib/api.ts';
+	import Character from './pages/Character.svelte';
 	import Home from './pages/Home.svelte';
 	import Login from './pages/Login.svelte';
 	import Lorebook from './pages/Lorebook.svelte';
@@ -55,6 +56,8 @@
 				<Home />
 			{:else if currentRoute.name === 'lorebook'}
 				<Lorebook id={Number(currentRoute.params.id)} />
+			{:else if currentRoute.name === 'character'}
+				<Character id={Number(currentRoute.params.id)} />
 			{:else}
 				<div class="wip">
 					<h2>{t(`nav.${currentRoute.name === 'models' || currentRoute.name === 'presets' || currentRoute.name === 'settings' ? currentRoute.name : 'cards'}`)}</h2>
