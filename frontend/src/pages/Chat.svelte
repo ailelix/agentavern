@@ -1,14 +1,19 @@
 <script lang="ts">
-	import { onDestroy, tick } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import Icon from '../components/Icon.svelte';
 	import Modal from '../components/Modal.svelte';
 	import NotFound from './NotFound.svelte';
 	import Composer from './chat/Composer.svelte';
 	import MessageItem from './chat/MessageItem.svelte';
+	import ToolRail, { type ChatToolPanel } from './chat/ToolRail.svelte';
+	import ChatSettingsPanel from './chat/panels/ChatSettingsPanel.svelte';
+	import MemoryPanel from './chat/panels/MemoryPanel.svelte';
+	import ScriptsPanel from './chat/panels/ScriptsPanel.svelte';
+	import StatePanel from './chat/panels/StatePanel.svelte';
 	import { consumeChatSSE, formatToolEventLine, type StreamMode } from './chat/stream.ts';
 	import { t } from '../i18n/index.ts';
-	import { api, ApiError } from '../lib/api.ts';
-	import { compatReport } from '../lib/compatReport.ts';
+	import { api, ApiError, subscribeJobs } from '../lib/api.ts';
+	import { compatReport, type CompatReportSnapshot } from '../lib/compatReport.ts';
 	import {
 		emitIfCompatLoaded,
 		ensureCompatLoaded,
@@ -20,8 +25,15 @@
 		AgentRun,
 		CardScriptFull,
 		ChatDetail,
+		ChatListItem,
+		ChatLorebook,
+		ChatMemoryResponse,
 		ChatMessage,
-		ModelProfile
+		JobInfo,
+		LorebookItem,
+		MessageStatePayload,
+		ModelProfile,
+		Persona
 	} from '../lib/types.ts';
 	import { navigate } from '../router.svelte.ts';
 	import { appearance, settingsStore } from '../stores/settings.svelte.ts';
@@ -39,10 +51,27 @@
 	let notFound = $state(false);
 	let noProfileError = $state(false);
 
-	// Compat hidden scripts
+	// Right tool rail & panels
+	let activePanel = $state<ChatToolPanel | null>(null);
+	let stateData = $state<MessageStatePayload | null>(null);
+	let chatVars = $state<Record<string, unknown>>({});
+	let charVars = $state<Record<string, unknown>>({});
+	let globalVars = $state<Record<string, unknown>>({});
+	let memoryData = $state<ChatMemoryResponse | null>(null);
+	let activeJobs = $state<JobInfo[]>([]);
+	let personas = $state<Persona[]>([]);
+	let allLorebooks = $state<LorebookItem[]>([]);
+	let chatLorebooks = $state<ChatLorebook[]>([]);
+	let otherChats = $state<ChatListItem[]>([]);
+	let unsubJobs: (() => void) | null = null;
+
+	// Compat hidden scripts & log
+	let allScriptsCount = $state(0);
 	let activeScripts = $state<CardScriptFull[]>([]);
 	let compatReady = $state(false);
 	let scriptButtons = $state<Array<{ ownerId: string; name: string }>>([]);
+	let compatSnap = $state<CompatReportSnapshot>(compatReport.snapshot());
+	let unsubCompat: (() => void) | null = null;
 
 	// Editing / prompts / runs / delete confirmation
 	let editingMsgId = $state<number | null>(null);
@@ -92,6 +121,31 @@
 		return stepOrder.map((s) => stepTexts[s] ?? '').join('');
 	});
 
+	let showScriptsTool = $derived(
+		Boolean(
+			allScriptsCount > 0 ||
+				scriptButtons.length > 0 ||
+				chat?.display?.footer_widget ||
+				compatSnap.unimplemented.length > 0 ||
+				compatSnap.errors.length > 0 ||
+				compatSnap.writeFailures.length > 0 ||
+				chat?.messages.some((m) => /```html|<html|<iframe/i.test(m.content))
+		)
+	);
+
+	function panelTitle(panel: ChatToolPanel): string {
+		switch (panel) {
+			case 'state':
+				return t('panel.stateTitle');
+			case 'memory':
+				return t('panel.memoryTitle');
+			case 'settings':
+				return t('chat.toolSettings');
+			case 'scripts':
+				return t('chat.toolScripts');
+		}
+	}
+
 	function syncScriptButtons() {
 		const groups = getLoadedCompat()?.getAllScriptButtons?.() ?? [];
 		const flat: Array<{ ownerId: string; name: string }> = [];
@@ -103,6 +157,36 @@
 			}
 		}
 		scriptButtons = flat;
+	}
+
+	async function refreshSidePanels(targetChat: ChatDetail | null) {
+		if (!targetChat) return;
+		const leafId = targetChat.current_leaf_id;
+		const [memRes, stRes, cvRes, chvRes, gvRes] = await Promise.allSettled([
+			api.getChatMemory(targetChat.id),
+			leafId ? api.getMessageState(leafId) : Promise.resolve(null),
+			api.getVariables('chat', targetChat.id),
+			api.getVariables('character', targetChat.character_id),
+			api.getVariables('global', 0)
+		]);
+		if (memRes.status === 'fulfilled') memoryData = memRes.value;
+		if (stRes.status === 'fulfilled') stateData = stRes.value;
+		if (cvRes.status === 'fulfilled') chatVars = cvRes.value;
+		if (chvRes.status === 'fulfilled') charVars = chvRes.value;
+		if (gvRes.status === 'fulfilled') globalVars = gvRes.value;
+	}
+
+	async function refreshSettingsPanelData(targetChat: ChatDetail) {
+		const [ps, allBooks, boundBooks, peers] = await Promise.allSettled([
+			api.listPersonas(),
+			api.listLorebooks(),
+			api.getChatLorebooks(targetChat.id),
+			api.listCharacterChats(targetChat.character_id)
+		]);
+		if (ps.status === 'fulfilled') personas = ps.value;
+		if (allBooks.status === 'fulfilled') allLorebooks = allBooks.value;
+		if (boundBooks.status === 'fulfilled') chatLorebooks = boundBooks.value;
+		if (peers.status === 'fulfilled') otherChats = peers.value;
 	}
 
 	function configureCompatHooks() {
@@ -120,7 +204,9 @@
 			},
 			onRefreshChat: async () => {
 				if (!chat) return;
-				chat = await api.getChat(chat.id);
+				const fresh = await api.getChat(chat.id);
+				chat = fresh;
+				await refreshSidePanels(fresh);
 			},
 			onTriggerTurn: async () => {
 				handleRegenerate();
@@ -191,16 +277,22 @@
 
 	async function loadChat(targetChatId: number) {
 		cleanupScripts();
+		if (unsubJobs) {
+			unsubJobs();
+			unsubJobs = null;
+		}
 		loading = true;
 		notFound = false;
 		noProfileError = false;
 		compatReady = false;
+		allScriptsCount = 0;
 		activeScripts = [];
 		scriptButtons = [];
 		editingMsgId = null;
 		promptMsgId = null;
 		runsByMsg = {};
 		streamError = '';
+		activeJobs = [];
 		compatReport.reset();
 		configureCompatHooks();
 
@@ -211,8 +303,20 @@
 			]);
 			chat = detail;
 			profiles = profList;
+			void refreshSidePanels(detail);
+			void refreshSettingsPanelData(detail);
+
+			unsubJobs = subscribeJobs(targetChatId, (jobs) => {
+				const prevCount = activeJobs.length;
+				activeJobs = jobs;
+				if (prevCount > 0 && jobs.length === 0 && chat) {
+					void refreshSidePanels(chat);
+				}
+			});
+
 			try {
 				const scripts = await api.listCharacterScripts(detail.character_id);
+				allScriptsCount = scripts.length;
 				const runnable = scripts.filter(
 					(s) => s.enabled && !s.is_mvu_bundle && !s.is_mvu_zod && s.content.trim() !== ''
 				);
@@ -238,16 +342,39 @@
 		}
 	}
 
+	onMount(() => {
+		unsubCompat = compatReport.subscribe((s) => {
+			compatSnap = s;
+		});
+	});
+
 	$effect(() => {
 		const target = id;
 		void loadChat(target);
 	});
 
 	onDestroy(() => {
+		if (unsubCompat) unsubCompat();
+		if (unsubJobs) unsubJobs();
 		if (abortCtrl) abortCtrl.abort();
 		if (flashTimer) clearTimeout(flashTimer);
 		cleanupScripts();
 	});
+
+	function togglePanel(panel: ChatToolPanel) {
+		if (activePanel === panel) {
+			activePanel = null;
+			return;
+		}
+		activePanel = panel;
+		if (chat) {
+			if (panel === 'state' || panel === 'memory') {
+				void refreshSidePanels(chat);
+			} else if (panel === 'settings') {
+				void refreshSettingsPanelData(chat);
+			}
+		}
+	}
 
 	async function changeProfile(rawVal: string) {
 		if (!chat) return;
@@ -366,6 +493,7 @@
 					}
 					const fresh = await api.getChat(chatId);
 					chat = fresh;
+					await refreshSidePanels(fresh);
 					await refreshCompatIfLoaded(fresh.id);
 					await emitIfCompatLoaded('generation_ended', saved?.content ?? '');
 					await emitIfCompatLoaded(
@@ -448,6 +576,7 @@
 		try {
 			const updated = await api.selectMessage(targetId);
 			chat = updated;
+			await refreshSidePanels(updated);
 			await refreshCompatIfLoaded(updated.id);
 			await emitIfCompatLoaded('message_swiped', Math.max(0, updated.messages.length - 1));
 		} catch (err) {
@@ -483,6 +612,7 @@
 				messages: chat.messages.map((m) => (m.id === msgId ? updated : m))
 			};
 			editingMsgId = null;
+			await refreshSidePanels(chat);
 			await refreshCompatIfLoaded(chat.id);
 			await emitIfCompatLoaded('message_edited', updated.floor);
 		} catch (err) {
@@ -500,6 +630,7 @@
 			await api.deleteMessage(m.id);
 			const fresh = await api.getChat(chat.id);
 			chat = fresh;
+			await refreshSidePanels(fresh);
 			await refreshCompatIfLoaded(fresh.id);
 			await emitIfCompatLoaded('message_deleted', m.floor);
 			toast('ok', t('common.deleted'));
@@ -546,8 +677,12 @@
 	}
 
 	function handleWindowKeydown(e: KeyboardEvent) {
-		if (e.key === 'Escape' && editingMsgId !== null) {
-			editingMsgId = null;
+		if (e.key === 'Escape') {
+			if (editingMsgId !== null) {
+				editingMsgId = null;
+			} else if (activePanel !== null) {
+				activePanel = null;
+			}
 		}
 	}
 </script>
@@ -591,135 +726,166 @@
 			</div>
 		</header>
 
-		<div class="chat-body">
-			<div class="messages" bind:this={messagesEl}>
-				{#each chat.messages as msg, idx (msg.id)}
-					{@const depth = chat.messages.length - 1 - idx}
-					{@const isLastMessage = lastMessage?.id === msg.id}
-					{@const isPolishing = generating && streamMode === 'polish' && polishTargetId === msg.id}
-					<MessageItem
-						{msg}
-						{chat}
-						{depth}
-						{isLastMessage}
-						{generating}
-						{isPolishing}
-						{polishDraftText}
-						flashing={flashMsgId === msg.id && Boolean(flashText)}
-						editing={editingMsgId === msg.id}
-						{savingEdit}
-						runsState={runsByMsg[msg.id]}
-						promptMode={promptMsgId === msg.id ? promptMode : null}
-						oncopy={() => copyText(msg.content)}
-						onstartEdit={() => (editingMsgId = msg.id)}
-						onsaveEdit={(content) => saveEdit(msg.id, content)}
-						oncancelEdit={() => (editingMsgId = null)}
-						ondelete={() => (deleteTarget = msg)}
-						onbranch={() => branchMessage(msg)}
-						onregenerate={handleRegenerate}
-						onopenPrompt={(mode) => {
-							if (promptMsgId === msg.id && promptMode === mode) {
-								promptMsgId = null;
-							} else {
-								promptMsgId = msg.id;
-								promptMode = mode;
-							}
-						}}
-						onsubmitPrompt={(mode, instruction) => handlePolish(msg, mode, instruction)}
-						oncancelPrompt={() => (promptMsgId = null)}
-						ontoggleRuns={() => toggleRuns(msg.id)}
-						onswitchSwipe={switchSwipe}
-					/>
-				{/each}
+		<div class="chat-workspace">
+			<div class="chat-main">
+				<div class="messages" bind:this={messagesEl}>
+					{#each chat.messages as msg, idx (msg.id)}
+						{@const depth = chat.messages.length - 1 - idx}
+						{@const isLastMessage = lastMessage?.id === msg.id}
+						{@const isPolishing = generating && streamMode === 'polish' && polishTargetId === msg.id}
+						<MessageItem
+							{msg}
+							{chat}
+							{depth}
+							{isLastMessage}
+							{generating}
+							{isPolishing}
+							{polishDraftText}
+							flashing={flashMsgId === msg.id && Boolean(flashText)}
+							editing={editingMsgId === msg.id}
+							{savingEdit}
+							runsState={runsByMsg[msg.id]}
+							promptMode={promptMsgId === msg.id ? promptMode : null}
+							oncopy={() => copyText(msg.content)}
+							onstartEdit={() => (editingMsgId = msg.id)}
+							onsaveEdit={(content) => saveEdit(msg.id, content)}
+							oncancelEdit={() => (editingMsgId = null)}
+							ondelete={() => (deleteTarget = msg)}
+							onbranch={() => branchMessage(msg)}
+							onregenerate={handleRegenerate}
+							onopenPrompt={(mode) => {
+								if (promptMsgId === msg.id && promptMode === mode) {
+									promptMsgId = null;
+								} else {
+									promptMsgId = msg.id;
+									promptMode = mode;
+								}
+							}}
+							onsubmitPrompt={(mode, instruction) => handlePolish(msg, mode, instruction)}
+							oncancelPrompt={() => (promptMsgId = null)}
+							ontoggleRuns={() => toggleRuns(msg.id)}
+							onswitchSwipe={switchSwipe}
+						/>
+					{/each}
 
-				{#if (generating && streamMode !== 'polish') || streamError}
-					<article class="msg draft-msg">
-						<div class="draft-head">
-							<strong>{chat.character_name}</strong>
-						</div>
+					{#if (generating && streamMode !== 'polish') || streamError}
+						<article class="msg draft-msg">
+							<div class="draft-head">
+								<strong>{chat.character_name}</strong>
+							</div>
 
-						{#if generating}
-							{#if appearance.processDisplay === 'compact'}
-								<div class="live-compact muted">
-									<span class="dot"></span>
-									<span>{t('chat.generatingCompact', { k: completedToolSteps, max: maxSteps })}</span>
-								</div>
-							{:else}
-								<div class="live-detailed">
+							{#if generating}
+								{#if appearance.processDisplay === 'compact'}
 									<div class="live-compact muted">
 										<span class="dot"></span>
-										<span>{t('chat.generatingWaiting')}</span>
+										<span>
+											{t('chat.generatingCompact', { k: completedToolSteps, max: maxSteps })}
+										</span>
 									</div>
-									{#each streamScratches as sc, i (i)}
-										<div class="live-line muted">{sc}</div>
-									{/each}
-									{#each streamTools as line, i (i)}
-										<div class="live-line muted">{line}</div>
-									{/each}
+								{:else}
+									<div class="live-detailed">
+										<div class="live-compact muted">
+											<span class="dot"></span>
+											<span>{t('chat.generatingWaiting')}</span>
+										</div>
+										{#each streamScratches as sc, i (i)}
+											<div class="live-line muted">{sc}</div>
+										{/each}
+										{#each streamTools as line, i (i)}
+											<div class="live-line muted">{line}</div>
+										{/each}
+									</div>
+								{/if}
+							{/if}
+
+							{#if draftCombinedText}
+								<pre class="streaming-pre">{draftCombinedText}</pre>
+							{/if}
+
+							{#if streamError}
+								<div class="stream-error">
+									<span>{streamError}</span>
+									{#if lastRetryAction}
+										<button
+											type="button"
+											onclick={() => {
+												streamError = '';
+												lastRetryAction?.();
+											}}
+										>
+											{t('chat.retry')}
+										</button>
+									{/if}
 								</div>
 							{/if}
-						{/if}
+						</article>
+					{/if}
+				</div>
 
-						{#if draftCombinedText}
-							<pre class="streaming-pre">{draftCombinedText}</pre>
-						{/if}
-
-						{#if streamError}
-							<div class="stream-error">
-								<span>{streamError}</span>
-								{#if lastRetryAction}
-									<button
-										type="button"
-										onclick={() => {
-											streamError = '';
-											lastRetryAction?.();
-										}}
-									>
-										{t('chat.retry')}
-									</button>
-								{/if}
-							</div>
-						{/if}
-					</article>
-				{/if}
+				<Composer
+					bind:value={inputText}
+					{generating}
+					{noProfile}
+					onsend={handleSend}
+					onstop={() => abortCtrl?.abort()}
+					onswipePrev={swipePrev}
+					onswipeNext={swipeNext}
+				/>
 			</div>
 
-			{#if compatReady && activeScripts.length > 0}
-				<div class="hidden-scripts" aria-hidden="true">
-					{#each activeScripts as sc (sc.id)}
-						<iframe
-							title={sc.name || `Card script ${sc.id}`}
-							style="display:none;width:0;height:0;border:0;"
-							srcdoc={buildHiddenScriptSrcdoc(sc)}
-						></iframe>
-					{/each}
-				</div>
-			{/if}
-
-			{#if scriptButtons.length > 0}
-				<div class="script-buttons">
-					{#each scriptButtons as btn (`${btn.ownerId}:${btn.name}`)}
+			{#if activePanel !== null}
+				<aside class="tool-panel" aria-label={panelTitle(activePanel)}>
+					<header class="panel-head">
+						<h3>{panelTitle(activePanel)}</h3>
 						<button
 							type="button"
-							class="script-btn"
-							onclick={() => void getLoadedCompat()?.triggerScriptButton?.(btn.ownerId, btn.name)}
+							class="panel-close"
+							aria-label={t('common.close')}
+							onclick={() => (activePanel = null)}
 						>
-							{btn.name}
+							<Icon name="close" size={15} />
 						</button>
-					{/each}
-				</div>
+					</header>
+					<div class="panel-body">
+						{#if activePanel === 'state'}
+							<StatePanel {stateData} {chatVars} {charVars} {globalVars} />
+						{:else if activePanel === 'memory'}
+							<MemoryPanel {memoryData} {activeJobs} />
+						{:else if activePanel === 'settings'}
+							<ChatSettingsPanel
+								{chat}
+								{personas}
+								{allLorebooks}
+								{chatLorebooks}
+								{otherChats}
+								onchatUpdated={(next) => {
+									chat = next;
+									void refreshSettingsPanelData(next);
+								}}
+								onlorebooksChange={(next) => (chatLorebooks = next)}
+								onreloadBooks={() => refreshSettingsPanelData(chat!)}
+							/>
+						{:else}
+							<ScriptsPanel {scriptButtons} {compatSnap} />
+						{/if}
+					</div>
+				</aside>
 			{/if}
 
-			<Composer
-				bind:value={inputText}
-				{generating}
-				{noProfile}
-				onsend={handleSend}
-				onstop={() => abortCtrl?.abort()}
-				onswipePrev={swipePrev}
-				onswipeNext={swipeNext}
-			/>
+			<ToolRail {activePanel} showScripts={showScriptsTool} ontoggle={togglePanel} />
 		</div>
+
+		{#if compatReady && activeScripts.length > 0}
+			<div class="hidden-scripts" aria-hidden="true">
+				{#each activeScripts as sc (sc.id)}
+					<iframe
+						title={sc.name || `Card script ${sc.id}`}
+						style="display:none;width:0;height:0;border:0;"
+						srcdoc={buildHiddenScriptSrcdoc(sc)}
+					></iframe>
+				{/each}
+			</div>
+		{/if}
 	</div>
 
 	<Modal
@@ -820,8 +986,17 @@
 		text-overflow: ellipsis;
 	}
 
-	.chat-body {
+	.chat-workspace {
 		flex: 1;
+		min-height: 0;
+		display: flex;
+		position: relative;
+		overflow: hidden;
+	}
+
+	.chat-main {
+		flex: 1;
+		min-width: 0;
 		min-height: 0;
 		display: flex;
 		flex-direction: column;
@@ -893,18 +1068,56 @@
 		font-size: 13px;
 	}
 
-	.script-buttons {
+	.tool-panel {
+		width: 320px;
+		flex-shrink: 0;
+		border-left: 1px solid var(--line);
+		background: var(--bg);
 		display: flex;
-		gap: 6px;
-		flex-wrap: wrap;
-		padding: 6px 14px;
-		border-top: 1px solid var(--line);
-		background: var(--surface);
+		flex-direction: column;
+		min-height: 0;
+		z-index: 25;
 	}
 
-	.script-btn {
-		padding: 3px 10px;
-		font-size: 12px;
+	.panel-head {
+		height: 40px;
+		flex-shrink: 0;
+		padding: 0 12px;
+		border-bottom: 1px solid var(--line);
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+
+	.panel-head h3 {
+		margin: 0;
+		font-size: 13px;
+		font-weight: 600;
+		color: var(--muted);
+	}
+
+	.panel-close {
+		padding: 4px;
+		border-color: transparent;
+		color: var(--muted);
+	}
+
+	.panel-body {
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+		padding: 12px;
+	}
+
+	@media (min-width: 768px) and (max-width: 1199px) {
+		.tool-panel {
+			position: absolute;
+			top: 0;
+			bottom: 0;
+			right: 40px;
+			width: 320px;
+		}
 	}
 
 	@media (max-width: 767px) {
@@ -914,7 +1127,28 @@
 		}
 
 		.profile-select-wrap {
-			max-width: 140px;
+			max-width: 135px;
+		}
+
+		.chat-workspace {
+			flex-direction: column;
+		}
+
+		.chat-workspace > :global(.tool-rail) {
+			order: 1;
+		}
+
+		.tool-panel {
+			order: 2;
+			width: 100%;
+			max-height: 70vh;
+			border-left: none;
+			border-bottom: 1px solid var(--accent);
+		}
+
+		.chat-main {
+			order: 3;
+			flex: 1;
 		}
 	}
 </style>
