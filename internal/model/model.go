@@ -312,3 +312,23 @@ type SchemaVersion struct {
 	UpdatedAt time.Time
 	Version   int
 }
+
+// CatalogModel stores a trimmed model entry imported from models.dev.
+type CatalogModel struct {
+	ID               uint64   `gorm:"primaryKey" json:"-"`
+	ProviderID       string   `gorm:"size:128;index" json:"provider_id"`
+	ModelID          string   `gorm:"size:255;index" json:"model_id"`
+	Name             string   `gorm:"size:255" json:"name"`
+	Context          int      `json:"context"`
+	Output           int      `json:"output"`
+	Reasoning        bool     `json:"reasoning"`
+	ReasoningOptions []string `gorm:"serializer:json;type:text" json:"reasoning_options"`
+	Temperature      bool     `json:"temperature"`
+	ToolCall         bool     `json:"tool_call"`
+	InterleavedField string   `gorm:"size:64" json:"interleaved_field,omitempty"`
+	CostInput        *float64 `json:"cost_input"`
+	CostOutput       *float64 `json:"cost_output"`
+	CostReasoning    *float64 `json:"cost_reasoning"`
+	CostCacheRead    *float64 `json:"cost_cache_read"`
+	CostCacheWrite   *float64 `json:"cost_cache_write"`
+}

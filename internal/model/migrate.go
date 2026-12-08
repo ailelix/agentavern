@@ -32,6 +32,7 @@ var allModels = []any{
 	&Connection{},
 	&Setting{},
 	&AgentRun{},
+	&CatalogModel{},
 	&SchemaVersion{},
 }
 

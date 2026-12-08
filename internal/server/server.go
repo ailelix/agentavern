@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/catalog"
 	"github.com/ailelix/AgenTavern/internal/chat"
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/jobs"
@@ -26,6 +27,7 @@ import (
 type Deps struct {
 	DB       *gorm.DB
 	Store    *store.Store
+	Catalog  *catalog.Service
 	Importer *importer.Importer
 	Chat     *chat.Service
 	Jobs     *jobs.Queue
@@ -39,6 +41,7 @@ type Deps struct {
 type Server struct {
 	db       *gorm.DB
 	store    *store.Store
+	catalog  *catalog.Service
 	importer *importer.Importer
 	chat     *chat.Service
 	jobs     *jobs.Queue
@@ -60,6 +63,7 @@ func New(deps Deps) *Server {
 	return &Server{
 		db:       deps.DB,
 		store:    deps.Store,
+		catalog:  deps.Catalog,
 		importer: deps.Importer,
 		chat:     deps.Chat,
 		jobs:     deps.Jobs,
@@ -129,6 +133,10 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.PATCH("/connections/:id", s.patchConnection)
 	api.DELETE("/connections/:id", s.deleteConnection)
 	api.POST("/connections/:id/test", s.testConnection)
+
+	api.GET("/catalog", s.getCatalogStatus)
+	api.POST("/catalog/refresh", s.refreshCatalog)
+	api.GET("/catalog/models", s.searchCatalogModels)
 
 	api.GET("/settings", s.getSettings)
 	api.PUT("/settings", s.putSettings)

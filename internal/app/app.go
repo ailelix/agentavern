@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/catalog"
 	"github.com/ailelix/AgenTavern/internal/chat"
 	"github.com/ailelix/AgenTavern/internal/conf"
 	"github.com/ailelix/AgenTavern/internal/db"
@@ -41,6 +42,8 @@ func Run(ctx context.Context, cfg conf.Config) error {
 		return fmt.Errorf("init asset store: %w", err)
 	}
 	stStore := store.New(gdb)
+	catalogSvc := catalog.New(stStore, nil, log)
+	catalogSvc.Start(ctx)
 	imp := importer.New(stStore, assetStore, log)
 	chatSvc := chat.New(stStore, log)
 	jobsQueue := chatSvc.Jobs()
@@ -48,6 +51,7 @@ func Run(ctx context.Context, cfg conf.Config) error {
 	srvHandler := server.New(server.Deps{
 		DB:       gdb,
 		Store:    stStore,
+		Catalog:  catalogSvc,
 		Importer: imp,
 		Chat:     chatSvc,
 		Jobs:     jobsQueue,
