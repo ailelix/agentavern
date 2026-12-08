@@ -373,11 +373,17 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64) (<-chan Event, 
 	if err != nil {
 		return nil, fmt.Errorf("load current leaf: %w", err)
 	}
-	if leaf.Role != "assistant" || leaf.ParentID == nil {
-		return nil, ErrCannotRegenerate
+	// A user leaf means the last turn failed or was stopped before a reply was
+	// stored: regenerating retries it. Greetings (no parent) cannot be regenerated.
+	parentID := leaf.ID
+	if leaf.Role != "user" {
+		if leaf.Role != "assistant" || leaf.ParentID == nil {
+			return nil, ErrCannotRegenerate
+		}
+		parentID = *leaf.ParentID
 	}
 
-	ch, err := s.startTurn(ctx, mu, turnCtx, *leaf.ParentID)
+	ch, err := s.startTurn(ctx, mu, turnCtx, parentID)
 	if err != nil {
 		return nil, err
 	}

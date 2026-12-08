@@ -602,12 +602,16 @@ func TestSwipeOnlyLast(t *testing.T) {
 		t.Fatalf("expected leaf = %d, got %v", a2s1.ID, reloaded.CurrentLeafID)
 	}
 
-	// 3. Appending user message u3 and calling regenerate returns 400 regenerate_needs_assistant.
-	u3 := &model.Message{ChatID: chatObj.ID, ParentID: &a2s1.ID, Role: "user", Content: "u3", Status: "committed"}
-	_ = env.store.AppendMessage(ctx, u3)
-	code, regRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/chats/%d/regenerate", env.ts.URL, chatObj.ID), nil)
+	// 3. Regenerate on a greeting-only chat is rejected with regenerate_needs_assistant.
+	greetChat := &model.Chat{CharacterID: chatObj.CharacterID, Title: "greet"}
+	if err := env.store.CreateChat(ctx, greetChat); err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	g := &model.Message{ChatID: greetChat.ID, Role: "assistant", Content: "hello", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, g)
+	code, regRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/chats/%d/regenerate", env.ts.URL, greetChat.ID), nil)
 	if code != http.StatusBadRequest {
-		t.Fatalf("regenerate on user leaf status = %d, want 400: %s", code, regRaw)
+		t.Fatalf("regenerate on greeting status = %d, want 400: %s", code, regRaw)
 	}
 	_ = json.Unmarshal(regRaw, &errResp)
 	if errResp.Code != "regenerate_needs_assistant" {

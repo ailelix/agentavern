@@ -55,7 +55,7 @@ func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 	case errors.Is(err, store.ErrNotBackgroundPreset):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "只能重置后台预设")
 	case errors.Is(err, chat.ErrCannotRegenerate):
-		writeErr(c, http.StatusBadRequest, CodeRegenerateNeedsAssistant, "当前最后一条消息不是 AI 回复，无法重新生成")
+		writeErr(c, http.StatusBadRequest, CodeRegenerateNeedsAssistant, "开场白不能重新生成，请切换 Swipe 选择其他开场白")
 	case errors.Is(err, chat.ErrCannotPolish):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "只能润色或修改 AI 回复消息")
 	case errors.Is(err, importer.ErrUnknownFormat):

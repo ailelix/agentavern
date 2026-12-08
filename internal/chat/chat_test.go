@@ -397,3 +397,52 @@ func TestPTInjectPromptStickyAcrossTurns(t *testing.T) {
 		t.Fatalf("turn 4 expected sticky to expire, still saw %q", observedTails[3])
 	}
 }
+
+func TestRegenerateRetriesFailedTurn(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	calls := 0
+	svc.stream = func(_ context.Context, _ *llm.Target, _ llm.Request) (<-chan llm.Event, error) {
+		calls++
+		ch := make(chan llm.Event, 2)
+		if calls == 1 {
+			ch <- llm.Event{Kind: llm.EventError, Err: errors.New("upstream 502")}
+		} else {
+			ch <- llm.Event{Kind: llm.EventText, Text: "Retried reply"}
+			ch <- llm.Event{Kind: llm.EventDone}
+		}
+		close(ch)
+		return ch, nil
+	}
+
+	chat, err := svc.CreateChat(ctx, charID, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	ch1, err := svc.Send(ctx, chat.ID, "Hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	for range ch1 {
+	}
+	afterFail, _ := st.GetChat(ctx, chat.ID)
+	leaf, _ := st.GetMessage(ctx, *afterFail.CurrentLeafID)
+	if leaf.Role != "user" {
+		t.Fatalf("after a failed turn the leaf should be the user message, got %q", leaf.Role)
+	}
+
+	ch2, err := svc.Regenerate(ctx, chat.ID)
+	if err != nil {
+		t.Fatalf("Regenerate on user leaf: %v", err)
+	}
+	var reply *model.Message
+	for ev := range ch2 {
+		if ev.Kind == "done" {
+			reply = ev.Message
+		}
+	}
+	if reply == nil || reply.Content != "Retried reply" || reply.ParentID == nil || *reply.ParentID != leaf.ID {
+		t.Fatalf("expected a reply to the existing user message, got %+v", reply)
+	}
+}
