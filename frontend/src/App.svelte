@@ -12,6 +12,7 @@
 	import Models from './pages/Models.svelte';
 	import NotFound from './pages/NotFound.svelte';
 	import Presets from './pages/Presets.svelte';
+	import Settings from './pages/Settings.svelte';
 	import { currentRoute, navigate } from './router.svelte.ts';
 	import { loadSettings } from './stores/settings.svelte.ts';
 
@@ -64,9 +65,11 @@
 				<Models />
 			{:else if currentRoute.name === 'presets'}
 				<Presets />
+			{:else if currentRoute.name === 'settings'}
+				<Settings onlogout={handleLogout} />
 			{:else}
 				<div class="wip">
-					<h2>{t(`nav.${currentRoute.name === 'settings' ? 'settings' : 'cards'}`)}</h2>
+					<h2>{t('nav.cards')}</h2>
 					<p class="muted">{currentRoute.name} {JSON.stringify(currentRoute.params)}</p>
 					<p class="muted">{t('placeholder.wip')}</p>
 				</div>
