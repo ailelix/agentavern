@@ -5,7 +5,9 @@
 	import Toasts from './components/Toasts.svelte';
 	import { t } from './i18n/index.ts';
 	import { api } from './lib/api.ts';
+	import Home from './pages/Home.svelte';
 	import Login from './pages/Login.svelte';
+	import Lorebook from './pages/Lorebook.svelte';
 	import NotFound from './pages/NotFound.svelte';
 	import { currentRoute, navigate } from './router.svelte.ts';
 	import { loadSettings } from './stores/settings.svelte.ts';
@@ -49,6 +51,10 @@
 		<main class="main" class:chat-mode={currentRoute.name === 'chat'}>
 			{#if currentRoute.name === 'notFound'}
 				<NotFound />
+			{:else if currentRoute.name === 'home'}
+				<Home />
+			{:else if currentRoute.name === 'lorebook'}
+				<Lorebook id={Number(currentRoute.params.id)} />
 			{:else}
 				<div class="wip">
 					<h2>{t(`nav.${currentRoute.name === 'models' || currentRoute.name === 'presets' || currentRoute.name === 'settings' ? currentRoute.name : 'cards'}`)}</h2>
