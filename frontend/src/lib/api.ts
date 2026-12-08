@@ -1,29 +1,36 @@
 import { navigate } from '../router.svelte.ts';
 import type {
 	AgentRun,
-	AppSettings,
 	AuthStatus,
+	CardScriptFull,
+	CardScriptSummary,
+	CatalogModel,
+	CatalogStatus,
 	CharacterDetail,
 	CharacterListItem,
+	CharacterPatch,
 	ChatDetail,
 	ChatListItem,
+	ChatLorebook,
 	ChatMemoryResponse,
 	ChatMessage,
-	ConnectionParams,
-	ConnectionTestResult,
-	ConnectionView,
 	ImportResult,
 	JobInfo,
+	LorebookItem,
 	LoreEntry,
 	MessageStatePayload,
+	ModelProfile,
 	Persona,
 	PresetEntry,
 	PresetItem,
+	Provider,
+	ProviderModelItem,
+	ProviderTestResult,
+	ProviderType,
 	RawStatePayload,
 	RegexScript,
-	CardScriptFull,
-	CardScriptSummary
-} from './types';
+	Settings
+} from './types.ts';
 
 export class ApiError extends Error {
 	status: number;
@@ -47,7 +54,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
 		// ignore non-JSON error body
 	}
 	if (res.status === 401 && typeof window !== 'undefined' && window.location.pathname !== '/login') {
-		void navigate('/login');
+		navigate('/login');
 	}
 	return new ApiError(res.status, code, msg);
 }
@@ -200,30 +207,104 @@ export const api = {
 
 	listCharacters: () => apiFetch<CharacterListItem[]>('/api/characters'),
 	getCharacter: (id: number) => apiFetch<CharacterDetail>(`/api/characters/${id}`),
+	patchCharacter: (id: number, patch: CharacterPatch) =>
+		apiFetch<CharacterDetail>(`/api/characters/${id}`, {
+			method: 'PATCH',
+			body: JSON.stringify(patch)
+		}),
+	uploadAvatar: (charId: number, file: File) => {
+		const fd = new FormData();
+		fd.append('file', file);
+		return apiFetch<{ avatar: string; avatar_path: string }>(`/api/characters/${charId}/avatar`, {
+			method: 'PUT',
+			body: fd
+		});
+	},
 	deleteCharacter: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/characters/${id}`, { method: 'DELETE' }),
 
+	listLorebooks: () => apiFetch<LorebookItem[]>('/api/lorebooks'),
+	createLorebook: (name: string) =>
+		apiFetch<LorebookItem>('/api/lorebooks', {
+			method: 'POST',
+			body: JSON.stringify({ name })
+		}),
+	patchLorebook: (id: number, name: string) =>
+		apiFetch<{ id: number; name: string; updated_at: string }>(`/api/lorebooks/${id}`, {
+			method: 'PATCH',
+			body: JSON.stringify({ name })
+		}),
+	deleteLorebook: (id: number) =>
+		apiFetch<{ ok: boolean }>(`/api/lorebooks/${id}`, { method: 'DELETE' }),
+
 	listLoreEntries: (lorebookId: number) =>
 		apiFetch<LoreEntry[]>(`/api/lorebooks/${lorebookId}/entries`),
+	createLoreEntry: (
+		lorebookId: number,
+		data: {
+			title: string;
+			content: string;
+			keys: string[];
+			enabled?: boolean;
+			constant?: boolean;
+			zone?: 'prefix' | 'tail' | 'search';
+			mvu_role?: '' | 'initvar' | 'rule' | 'output_format';
+			order?: number;
+		}
+	) =>
+		apiFetch<LoreEntry>(`/api/lorebooks/${lorebookId}/entries`, {
+			method: 'POST',
+			body: JSON.stringify(data)
+		}),
 	patchLoreEntry: (
 		id: number,
-		patch: Partial<Pick<LoreEntry, 'title' | 'content' | 'keys' | 'enabled' | 'constant' | 'zone' | 'mvu_role'>>
+		patch: Partial<
+			Pick<LoreEntry, 'title' | 'content' | 'keys' | 'enabled' | 'constant' | 'zone' | 'mvu_role'>
+		>
 	) =>
 		apiFetch<LoreEntry>(`/api/lore-entries/${id}`, {
 			method: 'PATCH',
 			body: JSON.stringify(patch)
 		}),
+	deleteLoreEntry: (id: number) =>
+		apiFetch<{ ok: boolean }>(`/api/lore-entries/${id}`, { method: 'DELETE' }),
 
 	listPresets: () => apiFetch<PresetItem[]>('/api/presets'),
 	listPresetEntries: (presetId: number) =>
 		apiFetch<PresetEntry[]>(`/api/presets/${presetId}/entries`),
+	createPresetEntry: (
+		presetId: number,
+		data: {
+			identifier?: string;
+			name: string;
+			content: string;
+			enabled?: boolean;
+			zone: 'before' | 'after';
+			original_role?: string;
+		}
+	) =>
+		apiFetch<PresetEntry>(`/api/presets/${presetId}/entries`, {
+			method: 'POST',
+			body: JSON.stringify(data)
+		}),
 	patchPresetEntry: (id: number, patch: { enabled?: boolean; content?: string }) =>
 		apiFetch<PresetEntry>(`/api/preset-entries/${id}`, {
 			method: 'PATCH',
 			body: JSON.stringify(patch)
 		}),
+	deletePresetEntry: (id: number) =>
+		apiFetch<{ ok: boolean }>(`/api/preset-entries/${id}`, { method: 'DELETE' }),
+	reorderPresetEntries: (presetId: number, entries: Array<{ id: number; zone: 'before' | 'after' }>) =>
+		apiFetch<PresetEntry[]>(`/api/presets/${presetId}/order`, {
+			method: 'PUT',
+			body: JSON.stringify({ entries })
+		}),
 	deletePreset: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
+	resetPreset: (id: number) =>
+		apiFetch<{ ok: boolean }>(`/api/presets/${id}/reset`, { method: 'POST' }),
+	copyPreset: (id: number) =>
+		apiFetch<PresetItem>(`/api/presets/${id}/copy`, { method: 'POST' }),
 
 	listRegex: (scope?: string, owner?: number) => {
 		const q = new URLSearchParams();
@@ -232,11 +313,18 @@ export const api = {
 		const qs = q.toString();
 		return apiFetch<RegexScript[]>(`/api/regex${qs ? `?${qs}` : ''}`);
 	},
+	createRegex: (data: Omit<RegexScript, 'id'>) =>
+		apiFetch<RegexScript>('/api/regex', {
+			method: 'POST',
+			body: JSON.stringify(data)
+		}),
 	patchRegex: (id: number, disabled: boolean) =>
 		apiFetch<RegexScript>(`/api/regex/${id}`, {
 			method: 'PATCH',
 			body: JSON.stringify({ disabled })
 		}),
+	deleteRegex: (id: number) =>
+		apiFetch<{ ok: boolean }>(`/api/regex/${id}`, { method: 'DELETE' }),
 
 	listPersonas: () => apiFetch<Persona[]>('/api/personas'),
 	createPersona: (data: { name: string; description: string; is_default: boolean }) =>
@@ -252,58 +340,132 @@ export const api = {
 	deletePersona: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/personas/${id}`, { method: 'DELETE' }),
 
-	listConnections: () => apiFetch<ConnectionView[]>('/api/connections'),
-	createConnection: (data: {
+	listProviders: () => apiFetch<Provider[]>('/api/providers'),
+	createProvider: (data: {
 		name: string;
-		provider: ConnectionView['provider'];
+		type: ProviderType;
 		base_url: string;
 		api_key: string;
-		model: string;
-		params?: ConnectionParams;
-	}) => apiFetch<ConnectionView>('/api/connections', { method: 'POST', body: JSON.stringify(data) }),
-	patchConnection: (
+		source?: string;
+	}) => apiFetch<Provider>('/api/providers', { method: 'POST', body: JSON.stringify(data) }),
+	patchProvider: (
 		id: number,
 		patch: {
 			name?: string;
-			provider?: ConnectionView['provider'];
+			type?: ProviderType;
 			base_url?: string;
 			api_key?: string;
-			model?: string;
-			params?: ConnectionParams;
+			source?: string;
 		}
 	) =>
-		apiFetch<ConnectionView>(`/api/connections/${id}`, {
+		apiFetch<Provider>(`/api/providers/${id}`, {
 			method: 'PATCH',
 			body: JSON.stringify(patch)
 		}),
-	deleteConnection: (id: number) =>
-		apiFetch<{ ok: boolean }>(`/api/connections/${id}`, { method: 'DELETE' }),
-	testConnection: (id: number) =>
-		apiFetch<ConnectionTestResult>(`/api/connections/${id}/test`, { method: 'POST' }),
+	deleteProvider: (id: number) =>
+		apiFetch<{ ok: boolean }>(`/api/providers/${id}`, { method: 'DELETE' }),
+	testProvider: (id: number, model?: string) =>
+		apiFetch<ProviderTestResult>(`/api/providers/${id}/test`, {
+			method: 'POST',
+			body: model ? JSON.stringify({ model }) : undefined
+		}),
+	listProviderModels: (id: number) =>
+		apiFetch<ProviderModelItem[]>(`/api/providers/${id}/models`),
 
-	getSettings: () => apiFetch<AppSettings>('/api/settings'),
-	putSettings: (patch: Partial<AppSettings>) =>
-		apiFetch<AppSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(patch) }),
+	listProfiles: () => apiFetch<ModelProfile[]>('/api/profiles'),
+	createProfile: (data: {
+		name: string;
+		provider_id: number;
+		model_id: string;
+		preset_id: number | null;
+		temperature?: number | null;
+		top_p?: number | null;
+		max_output_tokens?: number | null;
+		reasoning_effort?: string;
+		max_steps?: number;
+		review_enabled?: boolean;
+		state_extractor_enabled?: boolean;
+	}) => apiFetch<ModelProfile>('/api/profiles', { method: 'POST', body: JSON.stringify(data) }),
+	patchProfile: (
+		id: number,
+		patch: {
+			name?: string;
+			provider_id?: number;
+			model_id?: string;
+			preset_id?: number | null;
+			temperature?: number | null;
+			top_p?: number | null;
+			max_output_tokens?: number | null;
+			reasoning_effort?: string;
+			max_steps?: number;
+			review_enabled?: boolean;
+			state_extractor_enabled?: boolean;
+		}
+	) =>
+		apiFetch<ModelProfile>(`/api/profiles/${id}`, {
+			method: 'PATCH',
+			body: JSON.stringify(patch)
+		}),
+	deleteProfile: (id: number) =>
+		apiFetch<{ ok: boolean }>(`/api/profiles/${id}`, { method: 'DELETE' }),
+
+	getCatalogStatus: () => apiFetch<CatalogStatus>('/api/catalog'),
+	refreshCatalog: () =>
+		apiFetch<{ ok: boolean; updated_at: string | null; count: number }>('/api/catalog/refresh', {
+			method: 'POST'
+		}),
+	searchCatalogModels: (q: string) =>
+		apiFetch<CatalogModel[]>(`/api/catalog/models?q=${encodeURIComponent(q)}`),
+
+	getSettings: () => apiFetch<Settings>('/api/settings'),
+	putSettings: (patch: Partial<Settings>) =>
+		apiFetch<Settings>('/api/settings', { method: 'PUT', body: JSON.stringify(patch) }),
 
 	listCharacterChats: (charId: number) =>
 		apiFetch<ChatListItem[]>(`/api/characters/${charId}/chats`),
-	createCharacterChat: (charId: number, data: { persona_id?: number | null; greeting: number }) =>
+	createCharacterChat: (
+		charId: number,
+		data: { persona_id?: number | null; profile_id?: number | null; greeting: number }
+	) =>
 		apiFetch<ChatDetail>(`/api/characters/${charId}/chats`, {
 			method: 'POST',
 			body: JSON.stringify(data)
 		}),
 	getChat: (chatId: number) => apiFetch<ChatDetail>(`/api/chats/${chatId}`),
-	patchChat: (chatId: number, title: string) =>
-		apiFetch<{ id: number; title: string; updated_at: string }>(`/api/chats/${chatId}`, {
+	patchChat: (
+		chatId: number,
+		patch: { title?: string; persona_id?: number | null; profile_id?: number | null }
+	) =>
+		apiFetch<{
+			id: number;
+			title: string;
+			persona_id: number | null;
+			profile_id: number | null;
+			updated_at: string;
+		}>(`/api/chats/${chatId}`, {
 			method: 'PATCH',
-			body: JSON.stringify({ title })
+			body: JSON.stringify(patch)
 		}),
 	deleteChat: (chatId: number) =>
 		apiFetch<{ ok: boolean }>(`/api/chats/${chatId}`, { method: 'DELETE' }),
 	getChatMemory: (chatId: number) => apiFetch<ChatMemoryResponse>(`/api/chats/${chatId}/memory`),
+	getChatLorebooks: (chatId: number) =>
+		apiFetch<ChatLorebook[]>(`/api/chats/${chatId}/lorebooks`),
+	setChatLorebooks: (chatId: number, ids: number[]) =>
+		apiFetch<ChatLorebook[]>(`/api/chats/${chatId}/lorebooks`, {
+			method: 'PUT',
+			body: JSON.stringify({ ids })
+		}),
+	copyChatLorebook: (chatId: number, lorebookId: number) =>
+		apiFetch<{ id: number; name: string; created_at: string; updated_at: string }>(
+			`/api/chats/${chatId}/lorebooks/${lorebookId}/copy`,
+			{ method: 'POST' }
+		),
 
 	selectMessage: (msgId: number) =>
 		apiFetch<ChatDetail>(`/api/messages/${msgId}/select`, { method: 'POST' }),
+	branchFromMessage: (msgId: number) =>
+		apiFetch<ChatDetail>(`/api/messages/${msgId}/branch`, { method: 'POST' }),
 	patchMessage: (msgId: number, content: string) =>
 		apiFetch<ChatMessage>(`/api/messages/${msgId}`, {
 			method: 'PATCH',

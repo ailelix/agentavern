@@ -15,6 +15,7 @@ export interface MVUReport {
 	output_format_entries?: string[];
 	bundle_scripts?: string[];
 	zod_scripts?: string[];
+	zod_applied?: boolean;
 }
 
 export interface PTFeature {
@@ -102,6 +103,40 @@ export interface CharacterDetail {
 	card_scripts: CardScriptSummary[];
 }
 
+export interface CharacterPatch {
+	name?: string;
+	description?: string;
+	personality?: string;
+	scenario?: string;
+	first_mes?: string;
+	alt_greetings?: string[];
+	mes_example?: string;
+	system_prompt?: string;
+	post_history_instructions?: string;
+	creator_notes?: string;
+	tags?: string[];
+	lorebook_id?: number | null;
+}
+
+export interface LorebookItem {
+	id: number;
+	created_at: string;
+	updated_at: string;
+	name: string;
+	character_id: number | null;
+	entry_count: number;
+	chat_count: number;
+	report: ImportReport;
+}
+
+export interface ChatLorebook {
+	id: number;
+	name: string;
+	position: number;
+	created_at: string;
+	updated_at: string;
+}
+
 export interface LoreEntry {
 	id: number;
 	lorebook_id: number;
@@ -122,6 +157,9 @@ export interface LoreEntry {
 export interface PresetItem {
 	id: number;
 	name: string;
+	kind: 'writing' | 'background';
+	builtin: boolean;
+	profile_count: number;
 	created_at: string;
 	updated_at: string;
 	report: ImportReport;
@@ -170,44 +208,105 @@ export interface Persona {
 	is_default: boolean;
 }
 
-export interface ConnectionParams {
-	temperature?: number;
-	top_p?: number;
-	max_output_tokens?: number;
-	dialect?: '' | 'deepseek';
-}
+export type ProviderType = 'openai_chat' | 'openai_responses' | 'anthropic' | 'gemini';
 
-export interface ConnectionView {
+export interface Provider {
 	id: number;
 	created_at: string;
 	updated_at: string;
 	name: string;
-	provider: 'openai_chat' | 'openai_responses' | 'anthropic' | 'gemini';
+	type: ProviderType;
 	base_url: string;
-	model: string;
-	params?: ConnectionParams;
+	source: string;
 	has_key: boolean;
 }
 
-export interface ConnectionTestResult {
+export interface ProviderTestResult {
 	ok: boolean;
 	latency_ms: number;
 	error: string;
 }
 
-export interface AppSettings {
-	main_connection_id: number | null;
-	background_connection_id: number | null;
-	active_preset_id: number | null;
-	agent_max_steps: number;
+export interface CatalogModel {
+	provider_id: string;
+	model_id: string;
+	name: string;
+	context: number;
+	output: number;
+	reasoning: boolean;
+	reasoning_options: string[];
+	temperature: boolean;
+	tool_call: boolean;
+	interleaved_field?: string;
+	cost_input: number | null;
+	cost_output: number | null;
+	cost_reasoning: number | null;
+	cost_cache_read: number | null;
+	cost_cache_write: number | null;
+}
+
+export interface ProviderModelItem {
+	id: string;
+	catalog: CatalogModel | null;
+}
+
+export interface CatalogStatus {
+	updated_at: string | null;
+	count: number;
+}
+
+export interface ModelProfile {
+	id: number;
+	created_at: string;
+	updated_at: string;
+	name: string;
+	provider_id: number;
+	provider_name: string;
+	model_id: string;
+	preset_id: number | null;
+	preset_name: string;
+	temperature: number | null;
+	top_p: number | null;
+	max_output_tokens: number | null;
+	reasoning_effort: string;
+	max_steps: number;
 	review_enabled: boolean;
 	state_extractor_enabled: boolean;
+	catalog: CatalogModel | null;
+}
+
+export interface AppearanceStats {
+	profile: boolean;
+	chars: boolean;
+	duration: boolean;
+	timestamp: boolean;
+	floor: boolean;
+	ttft: boolean;
+	tps: boolean;
+	cacheRate: boolean;
+	cost: boolean;
+}
+
+export interface Appearance {
+	accent: string;
+	fontSize: number;
+	avatarShape: 'circle' | 'square' | 'hidden';
+	processDisplay: 'compact' | 'detailed';
+	stats: AppearanceStats;
+}
+
+export interface Settings {
+	default_profile_id: number | null;
+	background_profile_id: number | null;
 	raw_window_tokens: number;
 	compaction_chunk_tokens: number;
 	memory_update_mode: 'compaction' | 'every_reply';
-	max_context_tokens: number;
+	max_context_tokens: number | null;
 	render_depth: number;
+	appearance: Partial<Appearance>;
 }
+
+export type AppSettings = Settings;
 
 export interface ChatListItem {
 	id: number;
@@ -227,6 +326,26 @@ export interface SwipeInfo {
 	siblings: number[];
 }
 
+export interface TokenUsage {
+	input: number;
+	output: number;
+	cache_read: number;
+	cache_write: number;
+	reasoning: number;
+}
+
+export interface MessageMetrics {
+	profile_id: number | null;
+	profile_name: string;
+	model: string;
+	ttft_ms: number | null;
+	first_token_ms: number | null;
+	tps: number | null;
+	duration_ms: number;
+	cost_usd: number | null;
+	usage: TokenUsage;
+}
+
 export interface ChatMessage {
 	id: number;
 	role: 'user' | 'assistant' | 'system';
@@ -237,6 +356,7 @@ export interface ChatMessage {
 	scratch: string;
 	tool_steps: ToolStep[];
 	swipe: SwipeInfo;
+	metrics: MessageMetrics | null;
 }
 
 export interface ChatDisplayInfo {
@@ -254,6 +374,8 @@ export interface ChatDetail {
 	character_avatar: string;
 	persona_id: number | null;
 	persona_name: string;
+	profile_id: number | null;
+	profile_name: string;
 	title: string;
 	current_leaf_id: number | null;
 	has_state: boolean;
@@ -261,14 +383,6 @@ export interface ChatDetail {
 	created_at: string;
 	updated_at: string;
 	messages: ChatMessage[];
-}
-
-export interface TokenUsage {
-	input: number;
-	output: number;
-	cache_read: number;
-	cache_write: number;
-	reasoning: number;
 }
 
 export interface AgentRun {
@@ -280,6 +394,14 @@ export interface AgentRun {
 	error: string;
 	steps: unknown;
 	usage: TokenUsage;
+	profile_id: number | null;
+	profile_name: string;
+	model: string;
+	ttft_ms: number | null;
+	first_token_ms: number | null;
+	tps: number | null;
+	duration_ms: number;
+	cost_usd: number | null;
 	created_at: string;
 	updated_at: string;
 }

@@ -1,0 +1,134 @@
+import { api } from '../lib/api.ts';
+import type { Appearance, AppearanceStats, Settings } from '../lib/types.ts';
+import { applyTheme } from '../theme.ts';
+
+export const DEFAULT_APPEARANCE: Appearance = {
+	accent: '#D9A25B',
+	fontSize: 14,
+	avatarShape: 'circle',
+	processDisplay: 'compact',
+	stats: {
+		profile: false,
+		chars: true,
+		duration: false,
+		timestamp: false,
+		floor: false,
+		ttft: false,
+		tps: false,
+		cacheRate: true,
+		cost: false
+	}
+};
+
+export const appearance: Appearance = $state({
+	...DEFAULT_APPEARANCE,
+	stats: { ...DEFAULT_APPEARANCE.stats }
+});
+
+export const settingsStore: {
+	loaded: boolean;
+	data: Settings;
+} = $state({
+	loaded: false,
+	data: {
+		default_profile_id: null,
+		background_profile_id: null,
+		raw_window_tokens: 16000,
+		compaction_chunk_tokens: 6000,
+		memory_update_mode: 'compaction',
+		max_context_tokens: null,
+		render_depth: 5,
+		appearance: {}
+	}
+});
+
+function mergeAppearance(raw?: Partial<Appearance> | null): Appearance {
+	const src = raw ?? {};
+	const stats: AppearanceStats = {
+		...DEFAULT_APPEARANCE.stats,
+		...(src.stats ?? {})
+	};
+	return {
+		accent: typeof src.accent === 'string' && src.accent ? src.accent : DEFAULT_APPEARANCE.accent,
+		fontSize:
+			typeof src.fontSize === 'number' && Number.isFinite(src.fontSize)
+				? Math.max(12, Math.min(18, src.fontSize))
+				: DEFAULT_APPEARANCE.fontSize,
+		avatarShape:
+			src.avatarShape === 'circle' || src.avatarShape === 'square' || src.avatarShape === 'hidden'
+				? src.avatarShape
+				: DEFAULT_APPEARANCE.avatarShape,
+		processDisplay:
+			src.processDisplay === 'compact' || src.processDisplay === 'detailed'
+				? src.processDisplay
+				: DEFAULT_APPEARANCE.processDisplay,
+		stats
+	};
+}
+
+function syncAppearanceState(next: Appearance) {
+	appearance.accent = next.accent;
+	appearance.fontSize = next.fontSize;
+	appearance.avatarShape = next.avatarShape;
+	appearance.processDisplay = next.processDisplay;
+	appearance.stats.profile = next.stats.profile;
+	appearance.stats.chars = next.stats.chars;
+	appearance.stats.duration = next.stats.duration;
+	appearance.stats.timestamp = next.stats.timestamp;
+	appearance.stats.floor = next.stats.floor;
+	appearance.stats.ttft = next.stats.ttft;
+	appearance.stats.tps = next.stats.tps;
+	appearance.stats.cacheRate = next.stats.cacheRate;
+	appearance.stats.cost = next.stats.cost;
+	applyTheme(next.accent, next.fontSize);
+}
+
+export async function loadSettings(): Promise<Settings> {
+	const res = await api.getSettings();
+	settingsStore.data = res;
+	settingsStore.loaded = true;
+	const merged = mergeAppearance(res.appearance);
+	syncAppearanceState(merged);
+	return res;
+}
+
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+export interface AppearancePatch {
+	accent?: string;
+	fontSize?: number;
+	avatarShape?: Appearance['avatarShape'];
+	processDisplay?: Appearance['processDisplay'];
+	stats?: Partial<AppearanceStats>;
+}
+
+export function saveAppearance(patch: AppearancePatch) {
+	const next = mergeAppearance({
+		accent: patch.accent ?? appearance.accent,
+		fontSize: patch.fontSize ?? appearance.fontSize,
+		avatarShape: patch.avatarShape ?? appearance.avatarShape,
+		processDisplay: patch.processDisplay ?? appearance.processDisplay,
+		stats: {
+			...appearance.stats,
+			...(patch.stats ?? {})
+		}
+	});
+	syncAppearanceState(next);
+
+	if (saveTimer !== null) {
+		clearTimeout(saveTimer);
+	}
+	saveTimer = setTimeout(() => {
+		saveTimer = null;
+		const snapshot: Appearance = {
+			accent: appearance.accent,
+			fontSize: appearance.fontSize,
+			avatarShape: appearance.avatarShape,
+			processDisplay: appearance.processDisplay,
+			stats: { ...appearance.stats }
+		};
+		void api.putSettings({ appearance: snapshot }).then((updated) => {
+			settingsStore.data = updated;
+		});
+	}, 500);
+}
