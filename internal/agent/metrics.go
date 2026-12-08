@@ -108,7 +108,9 @@ func computeCostUSD(usage model.TokenUsage, pricing *llm.Pricing) *float64 {
 	if pricing.Reasoning != nil {
 		reasonPrice = *pricing.Reasoning
 	}
-	var cacheReadPrice, cacheWritePrice float64
+	// Missing cache prices fall back to the input price rather than free, so the
+	// estimate errs high instead of hiding cached tokens.
+	cacheReadPrice, cacheWritePrice := inPrice, inPrice
 	if pricing.CacheRead != nil {
 		cacheReadPrice = *pricing.CacheRead
 	}

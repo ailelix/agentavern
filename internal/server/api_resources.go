@@ -314,9 +314,9 @@ func (s *Server) deleteLoreEntry(c *gin.Context) {
 }
 
 type chatLorebookDTO struct {
-	ID        uint64 `json:"id"`
-	Name      string `json:"name"`
-	Position  int    `json:"position"`
+	ID        uint64    `json:"id"`
+	Name      string    `json:"name"`
+	Position  int       `json:"position"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }

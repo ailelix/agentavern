@@ -166,7 +166,7 @@ func parseTitlePrefix(title string, meta *PTMeta) {
 		}
 	case strings.HasPrefix(upper, "[GENERATE:"):
 		if closeIdx := strings.IndexByte(t, ']'); closeIdx > len("[GENERATE:") {
-			inner := t[len("[GENERATE:") : closeIdx]
+			inner := t[len("[GENERATE:"):closeIdx]
 			parts := strings.Split(inner, ":")
 			if len(parts) == 2 {
 				if idx, err := strconv.Atoi(strings.TrimSpace(parts[0])); err == nil {

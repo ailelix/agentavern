@@ -195,7 +195,7 @@ func TestTurnMaxStepsFallback(t *testing.T) {
 		Character:   ch,
 		Lore:        lore,
 		Branch:      branch,
-		Target:  conn,
+		Target:      conn,
 		ParentMsgID: userMsg.ID,
 		MaxSteps:    1,
 	}, func(ev Event) {
@@ -240,7 +240,7 @@ func TestTurnKeywordStepZeroAndNoReloadNextTurn(t *testing.T) {
 		Character:   ch,
 		Lore:        lore,
 		Branch:      b1,
-		Target:  conn,
+		Target:      conn,
 		ParentMsgID: u1.ID,
 	}, func(ev Event) {
 		if ev.Kind == "done" {
@@ -295,7 +295,7 @@ func TestTurnKeywordStepZeroAndNoReloadNextTurn(t *testing.T) {
 		Character:   ch,
 		Lore:        lore,
 		Branch:      b2,
-		Target:  conn,
+		Target:      conn,
 		ParentMsgID: u2.ID,
 		RunFn: func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 			secondReq = req
@@ -384,7 +384,7 @@ func TestTurnWithReviewEditAndCommit(t *testing.T) {
 		Character:     ch,
 		Lore:          lore,
 		Branch:        branch,
-		Target:    conn,
+		Target:        conn,
 		ParentMsgID:   u.ID,
 		ReviewEnabled: true,
 	}, func(ev Event) {
@@ -440,15 +440,15 @@ func TestRunPolishInPlaceAndRecordsOriginal(t *testing.T) {
 
 	var doneMsg *model.Message
 	RunPolish(ctx, PolishInput{
-		Store:      st,
-		Log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		RunFn:      fakeRun,
-		Chat:       chat,
-		Character:  ch,
-		Lore:       lore,
-		Branch:     branch,
-		Target: conn,
-		TargetMsg:  a,
+		Store:     st,
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:     fakeRun,
+		Chat:      chat,
+		Character: ch,
+		Lore:      lore,
+		Branch:    branch,
+		Target:    conn,
+		TargetMsg: a,
 	}, func(ev Event) {
 		if ev.Kind == "done" {
 			doneMsg = ev.Message
@@ -567,7 +567,7 @@ func TestTurnLoreInContextAndOutsideRawWindow(t *testing.T) {
 		Lore:         lore,
 		Branch:       fullBranch,
 		PromptBranch: promptBranch,
-		Target:   conn,
+		Target:       conn,
 		ParentMsgID:  u2.ID,
 	}, func(Event) {})
 

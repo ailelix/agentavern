@@ -69,10 +69,10 @@ type TurnInput struct {
 	Chat             *model.Chat
 	Character        *model.Character
 	Persona          *model.Persona
-	Preset    []model.PresetEntry
-	Lore      []model.LoreEntry
-	Lorebooks map[uint64]string
-	Regex     []model.RegexScript
+	Preset           []model.PresetEntry
+	Lore             []model.LoreEntry
+	Lorebooks        map[uint64]string
+	Regex            []model.RegexScript
 	Branch           []model.Message // full branch from root to parent (used for history_* tools)
 	PromptBranch     []model.Message // raw window slice for ③ context; defaults to Branch when nil
 	Memory           *model.MemoryVersion
@@ -193,19 +193,19 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 
 	built, err := buildFn(prompt.Input{
-		Character:    in.Character,
-		Persona:      in.Persona,
-		Preset:       in.Preset,
+		Character: in.Character,
+		Persona:   in.Persona,
+		Preset:    in.Preset,
 		Lore:      in.Lore,
 		Lorebooks: in.Lorebooks,
 		Regex:     in.Regex,
-		Branch:       makeBuildBranch(rawWindow),
-		Memory:       in.Memory,
-		StateView:    stateView,
-		Model:        in.Model,
-		Render:       renderFn,
-		Renderer:     in.Renderer,
-		PT:           ptRT,
+		Branch:    makeBuildBranch(rawWindow),
+		Memory:    in.Memory,
+		StateView: stateView,
+		Model:     in.Model,
+		Render:    renderFn,
+		Renderer:  in.Renderer,
+		PT:        ptRT,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
@@ -236,19 +236,19 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					"remaining_messages", len(trimmed),
 				)
 				built, err = buildFn(prompt.Input{
-					Character:    in.Character,
-					Persona:      in.Persona,
-					Preset:       in.Preset,
+					Character: in.Character,
+					Persona:   in.Persona,
+					Preset:    in.Preset,
 					Lore:      in.Lore,
 					Lorebooks: in.Lorebooks,
 					Regex:     in.Regex,
-					Branch:       makeBuildBranch(trimmed),
-					Memory:       in.Memory,
-					StateView:    stateView,
-					Model:        in.Model,
-					Render:       renderFn,
-					Renderer:     in.Renderer,
-					PT:           ptRT,
+					Branch:    makeBuildBranch(trimmed),
+					Memory:    in.Memory,
+					StateView: stateView,
+					Model:     in.Model,
+					Render:    renderFn,
+					Renderer:  in.Renderer,
+					PT:        ptRT,
 				})
 				if err != nil {
 					emit(Event{Kind: "error", Err: fmt.Errorf("rebuild truncated prompt: %w", err)})

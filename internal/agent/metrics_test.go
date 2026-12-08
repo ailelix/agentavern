@@ -72,13 +72,13 @@ func TestMetricsRecorder(t *testing.T) {
 		t.Fatalf("CostUSD = %v, want %v", mCost.CostUSD, wantCost)
 	}
 
-	// Case 3: reasoning price missing -> falls back to output price.
+	// Case 3: reasoning price missing -> output price; cache prices missing -> input price.
 	pricingNoReason := &llm.Pricing{
 		Input:  float64Ptr(2.0),
 		Output: float64Ptr(8.0),
 	}
 	mFallback := rec.finish(2, draft, usage, pricingNoReason)
-	wantFallback := (1000*2.0 + (500-150)*8.0 + 150*8.0) / 1e6
+	wantFallback := (1000*2.0 + 200*2.0 + 100*2.0 + (500-150)*8.0 + 150*8.0) / 1e6
 	if mFallback.CostUSD == nil || math.Abs(*mFallback.CostUSD-wantFallback) > 1e-12 {
 		t.Fatalf("CostUSD fallback = %v, want %v", mFallback.CostUSD, wantFallback)
 	}

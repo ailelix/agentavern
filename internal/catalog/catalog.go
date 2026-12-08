@@ -341,8 +341,46 @@ func (s *Service) Lookup(modelID, source string) (*model.CatalogModel, bool) {
 			}
 		}
 	}
+	// No source match (e.g. a relay with a custom source): prefer the model's own
+	// vendor, whose entry carries the authoritative capability flags such as
+	// interleaved reasoning; aggregators often omit them.
+	if home := homeProvider(modelID); home != "" {
+		for _, m := range candidates {
+			if m.ProviderID == home {
+				cp := cloneCatalogModel(m)
+				return &cp, true
+			}
+		}
+	}
 	cp := cloneCatalogModel(candidates[0])
 	return &cp, true
+}
+
+// homeProviders maps model-ID prefixes to the models.dev provider of their vendor.
+var homeProviders = []struct{ prefix, provider string }{
+	{"deepseek", "deepseek"},
+	{"claude", "anthropic"},
+	{"gpt", "openai"},
+	{"o1", "openai"},
+	{"o3", "openai"},
+	{"o4", "openai"},
+	{"gemini", "google"},
+	{"gemma", "google"},
+	{"grok", "xai"},
+	{"qwen", "alibaba"},
+	{"kimi", "moonshotai"},
+	{"glm", "zhipuai"},
+	{"mistral", "mistral"},
+}
+
+func homeProvider(modelID string) string {
+	id := strings.ToLower(modelID)
+	for _, h := range homeProviders {
+		if strings.HasPrefix(id, h.prefix) {
+			return h.provider
+		}
+	}
+	return ""
 }
 
 // Search performs a case-insensitive substring search over catalog models, returning at most limit entries.

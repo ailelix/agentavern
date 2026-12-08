@@ -136,7 +136,8 @@ func TestLookupPrefersSource(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
 	err := st.ReplaceCatalog(ctx, []model.CatalogModel{
-		{ProviderID: "deepseek", ModelID: "deepseek-v4-flash", Name: "DS", Context: 128000, Output: 8192},
+		{ProviderID: "agentrouter", ModelID: "deepseek-v4-flash", Name: "AR", Context: 128000, Output: 8192},
+		{ProviderID: "deepseek", ModelID: "deepseek-v4-flash", Name: "DS", Context: 128000, Output: 8192, InterleavedField: "reasoning_content"},
 		{ProviderID: "openrouter", ModelID: "deepseek-v4-flash", Name: "OR", Context: 256000, Output: 16384},
 	})
 	if err != nil {
@@ -150,9 +151,10 @@ func TestLookupPrefersSource(t *testing.T) {
 		t.Fatalf("Lookup(openrouter) = %+v, ok=%v", got, ok)
 	}
 
+	// Custom source: the vendor's own entry wins over aggregators sorted before it.
 	anyMatch, ok := svc.Lookup("deepseek-v4-flash", "")
-	if !ok || anyMatch.ModelID != "deepseek-v4-flash" {
-		t.Fatalf("Lookup('') = %+v, ok=%v", anyMatch, ok)
+	if !ok || anyMatch.ProviderID != "deepseek" {
+		t.Fatalf("Lookup('') = %+v, ok=%v, want the deepseek entry", anyMatch, ok)
 	}
 
 	if _, ok := svc.Lookup("does-not-exist", "openrouter"); ok {

@@ -566,13 +566,13 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 			Lore:      tc.lore,
 			Lorebooks: tc.lorebooks,
 			Regex:     tc.regexes,
-			Branch:       rawWindow,
-			Memory:       activeMem,
-			StateView:    agent.FormatStatePrompt(ws),
-			Model:        tc.target.Model,
-			Render:       renderer.Render,
-			Renderer:     renderer,
-			PT:           ptRT,
+			Branch:    rawWindow,
+			Memory:    activeMem,
+			StateView: agent.FormatStatePrompt(ws),
+			Model:     tc.target.Model,
+			Render:    renderer.Render,
+			Renderer:  renderer,
+			PT:        ptRT,
 		})
 		if err != nil {
 			return "", fmt.Errorf("build prompt: %w", err)

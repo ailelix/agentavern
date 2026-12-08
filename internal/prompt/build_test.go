@@ -680,8 +680,8 @@ func TestPTTier2WorldinfoOrchestration(t *testing.T) {
 		Lore:      lore,
 		Lorebooks: map[uint64]string{0: "MainBook"},
 		StateView: "STATE_VIEW",
-		Branch:       []model.Message{{Role: "user", Content: "hi"}},
-		Renderer:     r,
+		Branch:    []model.Message{{Role: "user", Content: "hi"}},
+		Renderer:  r,
 	})
 	if err != nil {
 		t.Fatalf("Build: %v", err)

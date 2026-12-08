@@ -31,10 +31,10 @@ type PolishInput struct {
 	Chat         *model.Chat
 	Character    *model.Character
 	Persona      *model.Persona
-	Preset    []model.PresetEntry
-	Lore      []model.LoreEntry
-	Lorebooks map[uint64]string
-	Regex     []model.RegexScript
+	Preset       []model.PresetEntry
+	Lore         []model.LoreEntry
+	Lorebooks    map[uint64]string
+	Regex        []model.RegexScript
 	Branch       []model.Message // root -> target assistant message (inclusive)
 	PromptBranch []model.Message // raw window slice for ③ context; defaults to Branch when nil
 	Memory       *model.MemoryVersion
@@ -111,18 +111,18 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	})
 
 	built, err := buildFn(prompt.Input{
-		Character:    in.Character,
-		Persona:      in.Persona,
-		Preset:       in.Preset,
+		Character: in.Character,
+		Persona:   in.Persona,
+		Preset:    in.Preset,
 		Lore:      in.Lore,
 		Lorebooks: in.Lorebooks,
 		Regex:     in.Regex,
-		Branch:       buildBranch,
-		Memory:       in.Memory,
-		StateView:    in.StateView,
-		Model:        in.Model,
-		Render:       in.Render,
-		Renderer:     in.Renderer,
+		Branch:    buildBranch,
+		Memory:    in.Memory,
+		StateView: in.StateView,
+		Model:     in.Model,
+		Render:    in.Render,
+		Renderer:  in.Renderer,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
