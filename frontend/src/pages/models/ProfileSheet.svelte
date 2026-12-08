@@ -1,0 +1,554 @@
+<script lang="ts">
+	import Field from '../../components/Field.svelte';
+	import Modal from '../../components/Modal.svelte';
+	import Sheet from '../../components/Sheet.svelte';
+	import Toggle from '../../components/Toggle.svelte';
+	import { t } from '../../i18n/index.ts';
+	import { api, ApiError } from '../../lib/api.ts';
+	import type {
+		CatalogModel,
+		ModelProfile,
+		PresetItem,
+		Provider,
+		ProviderModelItem
+	} from '../../lib/types.ts';
+	import { settingsStore } from '../../stores/settings.svelte.ts';
+	import { toast } from '../../stores/toast.svelte.ts';
+
+	interface Props {
+		open: boolean;
+		profile: ModelProfile | null;
+		providers: Provider[];
+		presets: PresetItem[];
+		onclose: () => void;
+		onsaved: (prof: ModelProfile, isNew: boolean) => void;
+		ondeleted: (id: number) => void;
+	}
+
+	let { open, profile, providers, presets, onclose, onsaved, ondeleted }: Props = $props();
+
+	let name = $state('');
+	let providerId = $state(0);
+	let modelId = $state('');
+	let presetId = $state<number | null>(null);
+	let tempStr = $state('');
+	let topPStr = $state('');
+	let maxOutStr = $state('');
+	let reasoningEffort = $state('');
+	let maxSteps = $state(6);
+	let reviewEnabled = $state(false);
+	let stateExtractorEnabled = $state(true);
+
+	let providerModels = $state<ProviderModelItem[]>([]);
+	let catalogMatches = $state<CatalogModel[]>([]);
+	let loadingModels = $state(false);
+	let fallbackCatalog = $state(false);
+	let showDropdown = $state(false);
+	let saving = $state(false);
+	let deleteConfirmOpen = $state(false);
+
+	let isBackground = $derived(
+		profile !== null && settingsStore.data.background_profile_id === profile.id
+	);
+	let isDefault = $derived(
+		profile !== null && settingsStore.data.default_profile_id === profile.id
+	);
+
+	let availablePresets = $derived(
+		presets.filter((p) => (isBackground ? p.kind === 'background' : p.kind !== 'background'))
+	);
+
+	$effect(() => {
+		if (!open) return;
+		if (profile) {
+			name = profile.name;
+			providerId = profile.provider_id;
+			modelId = profile.model_id;
+			presetId = profile.preset_id;
+			tempStr = profile.temperature !== null ? String(profile.temperature) : '';
+			topPStr = profile.top_p !== null ? String(profile.top_p) : '';
+			maxOutStr = profile.max_output_tokens !== null ? String(profile.max_output_tokens) : '';
+			reasoningEffort = profile.reasoning_effort || '';
+			maxSteps = profile.max_steps || 6;
+			reviewEnabled = profile.review_enabled;
+			stateExtractorEnabled = profile.state_extractor_enabled;
+		} else {
+			name = '';
+			providerId = providers[0]?.id ?? 0;
+			modelId = '';
+			const firstWriting = presets.find((p) => p.kind !== 'background');
+			presetId = firstWriting?.id ?? null;
+			tempStr = '';
+			topPStr = '';
+			maxOutStr = '';
+			reasoningEffort = '';
+			maxSteps = 6;
+			reviewEnabled = false;
+			stateExtractorEnabled = true;
+		}
+		showDropdown = false;
+		if (providerId > 0) {
+			void fetchModelsForProvider(providerId);
+		} else {
+			providerModels = [];
+			fallbackCatalog = false;
+		}
+	});
+
+	async function fetchModelsForProvider(pid: number) {
+		if (!pid) return;
+		loadingModels = true;
+		fallbackCatalog = false;
+		try {
+			providerModels = await api.listProviderModels(pid);
+		} catch {
+			providerModels = [];
+			fallbackCatalog = true;
+			void queryCatalog(modelId);
+		} finally {
+			loadingModels = false;
+		}
+	}
+
+	let catalogTimer: ReturnType<typeof setTimeout> | null = null;
+	async function queryCatalog(q: string) {
+		try {
+			catalogMatches = await api.searchCatalogModels(q.trim());
+		} catch {
+			catalogMatches = [];
+		}
+	}
+
+	function onModelInput() {
+		showDropdown = true;
+		if (fallbackCatalog || providerModels.length === 0) {
+			if (catalogTimer) clearTimeout(catalogTimer);
+			catalogTimer = setTimeout(() => {
+				void queryCatalog(modelId);
+			}, 250);
+		}
+	}
+
+	let filteredOptions = $derived.by(() => {
+		const q = modelId.trim().toLowerCase();
+		if (!fallbackCatalog && providerModels.length > 0) {
+			const list = q
+				? providerModels.filter((m) => m.id.toLowerCase().includes(q))
+				: providerModels;
+			return list.slice(0, 50);
+		}
+		return catalogMatches.map((cm) => ({ id: cm.model_id, catalog: cm })).slice(0, 50);
+	});
+
+	let selectedCatalog = $derived.by<CatalogModel | null>(() => {
+		const target = modelId.trim();
+		if (!target) return null;
+		const fromProv = providerModels.find((m) => m.id === target)?.catalog;
+		if (fromProv) return fromProv;
+		const fromCat = catalogMatches.find((m) => m.model_id === target);
+		if (fromCat) return fromCat;
+		if (profile && profile.model_id === target) return profile.catalog;
+		return null;
+	});
+
+	let tempUnsupported = $derived(selectedCatalog !== null && selectedCatalog.temperature === false);
+
+	let maxOutError = $derived.by(() => {
+		if (!selectedCatalog || !selectedCatalog.output || maxOutStr.trim() === '') return '';
+		const n = Number(maxOutStr);
+		if (Number.isFinite(n) && n > selectedCatalog.output) {
+			return t('models.maxOutputExceeded', { max: selectedCatalog.output });
+		}
+		return '';
+	});
+
+	function formatContext(ctx: number): string {
+		if (ctx >= 1_000_000) {
+			const m = ctx / 1_000_000;
+			return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+		}
+		if (ctx >= 1000) {
+			return `${Math.round(ctx / 1000)}K`;
+		}
+		return String(ctx);
+	}
+
+	function parseOptFloat(s: string): number | null {
+		const trimmed = s.trim();
+		if (!trimmed) return null;
+		const n = Number(trimmed);
+		return Number.isFinite(n) ? n : null;
+	}
+
+	function parseOptInt(s: string): number | null {
+		const trimmed = s.trim();
+		if (!trimmed) return null;
+		const n = Number(trimmed);
+		return Number.isFinite(n) ? Math.round(n) : null;
+	}
+
+	async function handleSave(e: SubmitEvent) {
+		e.preventDefault();
+		if (!name.trim() || !providerId || !modelId.trim() || maxOutError) return;
+		saving = true;
+		try {
+			const payload = {
+				name: name.trim(),
+				provider_id: providerId,
+				model_id: modelId.trim(),
+				preset_id: presetId,
+				temperature: tempUnsupported ? null : parseOptFloat(tempStr),
+				top_p: parseOptFloat(topPStr),
+				max_output_tokens: parseOptInt(maxOutStr),
+				reasoning_effort: selectedCatalog?.reasoning ? reasoningEffort : '',
+				max_steps: Math.max(1, Math.min(50, Math.round(maxSteps) || 6)),
+				review_enabled: reviewEnabled,
+				state_extractor_enabled: stateExtractorEnabled
+			};
+			if (profile) {
+				const updated = await api.patchProfile(profile.id, payload);
+				onsaved(updated, false);
+			} else {
+				const created = await api.createProfile(payload);
+				onsaved(created, true);
+			}
+			toast('ok', t('common.saved'));
+			onclose();
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		} finally {
+			saving = false;
+		}
+	}
+
+	async function setRole(role: 'default' | 'background') {
+		if (!profile) return;
+		try {
+			const patch =
+				role === 'default'
+					? { default_profile_id: profile.id }
+					: { background_profile_id: profile.id };
+			const updated = await api.putSettings(patch);
+			settingsStore.data = updated;
+			toast('ok', t('common.saved'));
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		}
+	}
+
+	async function confirmDelete() {
+		if (!profile) return;
+		try {
+			await api.deleteProfile(profile.id);
+			const id = profile.id;
+			deleteConfirmOpen = false;
+			ondeleted(id);
+			toast('ok', t('common.deleted'));
+			onclose();
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		}
+	}
+</script>
+
+<Sheet
+	{open}
+	title={profile ? t('models.editProfile') : t('models.newProfile')}
+	{onclose}
+>
+	<form id="profile-sheet-form" onsubmit={handleSave}>
+		<Field label={t('models.profileName')}>
+			<input type="text" bind:value={name} required />
+		</Field>
+
+		<Field label={t('models.provider')}>
+			<select
+				bind:value={providerId}
+				onchange={() => {
+					void fetchModelsForProvider(providerId);
+				}}
+			>
+				{#each providers as p (p.id)}
+					<option value={p.id}>{p.name}</option>
+				{/each}
+			</select>
+		</Field>
+
+		<Field
+			label={t('models.model')}
+			hint={loadingModels
+				? t('models.loadingModels')
+				: fallbackCatalog
+					? t('models.modelCatalogFallback')
+					: undefined}
+		>
+			<div class="combo">
+				<input
+					type="text"
+					bind:value={modelId}
+					placeholder={t('models.modelPlaceholder')}
+					onfocus={() => {
+						showDropdown = true;
+						if (fallbackCatalog || providerModels.length === 0) {
+							void queryCatalog(modelId);
+						}
+					}}
+					oninput={onModelInput}
+					onblur={() => {
+						setTimeout(() => {
+							showDropdown = false;
+						}, 150);
+					}}
+					required
+				/>
+				{#if showDropdown && filteredOptions.length > 0}
+					<div class="combo-list">
+						{#each filteredOptions as opt (opt.id)}
+							<button
+								type="button"
+								class="combo-item"
+								onpointerdown={(e) => {
+									e.preventDefault();
+									modelId = opt.id;
+									showDropdown = false;
+								}}
+							>
+								<span class="combo-id">{opt.id}</span>
+								{#if opt.catalog?.context}
+									<span class="muted combo-ctx">{formatContext(opt.catalog.context)}</span>
+								{/if}
+							</button>
+						{/each}
+					</div>
+				{/if}
+			</div>
+
+			{#if selectedCatalog}
+				<div class="caps">
+					{#if selectedCatalog.reasoning}
+						<span class="cap">{t('models.capReasoning')}</span>
+					{/if}
+					{#if selectedCatalog.tool_call}
+						<span class="cap">{t('models.capTool')}</span>
+					{/if}
+					{#if selectedCatalog.context > 0}
+						<span class="cap">
+							{t('models.capContext', { ctx: formatContext(selectedCatalog.context) })}
+						</span>
+					{/if}
+					{#if selectedCatalog.cost_input !== null || selectedCatalog.cost_output !== null}
+						<span class="cap">
+							{t('models.capPrice', {
+								input: selectedCatalog.cost_input ?? 0,
+								output: selectedCatalog.cost_output ?? 0
+							})}
+						</span>
+					{/if}
+				</div>
+			{/if}
+		</Field>
+
+		<Field label={t('models.preset')}>
+			<select
+				value={presetId === null ? '' : String(presetId)}
+				onchange={(e) => {
+					const v = (e.currentTarget as HTMLSelectElement).value;
+					presetId = v ? Number(v) : null;
+				}}
+			>
+				<option value="">{t('models.noPreset')}</option>
+				{#each availablePresets as pr (pr.id)}
+					<option value={String(pr.id)}>{pr.name}</option>
+				{/each}
+			</select>
+		</Field>
+
+		<h4 class="sec-title">{t('models.sectionParams')}</h4>
+		<div class="grid-two">
+			<Field
+				label={t('models.temperature')}
+				hint={tempUnsupported ? t('models.temperatureUnsupported') : undefined}
+			>
+				<input
+					type="number"
+					step="0.05"
+					min="0"
+					max="2"
+					placeholder={t('common.omitDefault')}
+					disabled={tempUnsupported}
+					bind:value={tempStr}
+				/>
+			</Field>
+			<Field label={t('models.topP')}>
+				<input
+					type="number"
+					step="0.05"
+					min="0.01"
+					max="1"
+					placeholder={t('common.omitDefault')}
+					bind:value={topPStr}
+				/>
+			</Field>
+		</div>
+
+		<div class="grid-two">
+			<Field label={t('models.maxOutput')} error={maxOutError || undefined}>
+				<input
+					type="number"
+					min="1"
+					max={selectedCatalog?.output || undefined}
+					placeholder={t('common.omitDefault')}
+					bind:value={maxOutStr}
+				/>
+			</Field>
+			{#if selectedCatalog?.reasoning && selectedCatalog.reasoning_options?.length}
+				<Field label={t('models.reasoningEffort')}>
+					<select bind:value={reasoningEffort}>
+						<option value="">{t('common.omitDefault')}</option>
+						{#each selectedCatalog.reasoning_options as opt (opt)}
+							<option value={opt}>{opt}</option>
+						{/each}
+					</select>
+				</Field>
+			{/if}
+		</div>
+
+		<h4 class="sec-title">{t('models.sectionAgent')}</h4>
+		<Field label={t('models.maxSteps')}>
+			<input type="number" min="1" max="50" bind:value={maxSteps} />
+		</Field>
+		<div class="toggle-row">
+			<span>{t('models.reviewEnabled')}</span>
+			<Toggle checked={reviewEnabled} onchange={(v) => (reviewEnabled = v)} />
+		</div>
+		<div class="toggle-row">
+			<span>{t('models.stateExtractorEnabled')}</span>
+			<Toggle checked={stateExtractorEnabled} onchange={(v) => (stateExtractorEnabled = v)} />
+		</div>
+
+		{#if profile}
+			<div class="role-actions">
+				<button type="button" disabled={isDefault} onclick={() => setRole('default')}>
+					{isDefault ? t('models.isDefault') : t('models.setDefault')}
+				</button>
+				<button type="button" disabled={isBackground} onclick={() => setRole('background')}>
+					{isBackground ? t('models.isBackground') : t('models.setBackground')}
+				</button>
+			</div>
+		{/if}
+	</form>
+
+	{#snippet footer()}
+		{#if profile}
+			<button type="button" class="danger delete-btn" onclick={() => (deleteConfirmOpen = true)}>
+				{t('common.delete')}
+			</button>
+		{/if}
+		<button type="button" onclick={onclose}>{t('common.cancel')}</button>
+		<button type="submit" form="profile-sheet-form" class="primary" disabled={saving || !!maxOutError}>
+			{saving ? t('common.saving') : t('common.save')}
+		</button>
+	{/snippet}
+</Sheet>
+
+<Modal
+	open={deleteConfirmOpen && profile !== null}
+	title={t('common.delete')}
+	onclose={() => (deleteConfirmOpen = false)}
+>
+	{#if profile}
+		<p>{t('models.deleteProfileConfirm', { name: profile.name })}</p>
+	{/if}
+	{#snippet footer()}
+		<button type="button" onclick={() => (deleteConfirmOpen = false)}>{t('common.cancel')}</button>
+		<button type="button" class="danger" onclick={confirmDelete}>{t('common.confirmDelete')}</button>
+	{/snippet}
+</Modal>
+
+<style>
+	.combo {
+		position: relative;
+	}
+
+	.combo-list {
+		position: absolute;
+		left: 0;
+		right: 0;
+		top: calc(100% + 2px);
+		max-height: 220px;
+		overflow-y: auto;
+		background: var(--surface-2);
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		z-index: 30;
+		display: flex;
+		flex-direction: column;
+	}
+
+	.combo-item {
+		border: none;
+		border-radius: 0;
+		justify-content: space-between;
+		padding: 6px 10px;
+		font-size: 13px;
+		text-align: left;
+	}
+
+	.combo-id {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.combo-ctx {
+		font-size: 11.5px;
+		flex-shrink: 0;
+	}
+
+	.caps {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin-top: 6px;
+	}
+
+	.cap {
+		font-size: 11.5px;
+		padding: 1px 6px;
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		color: var(--muted);
+	}
+
+	.sec-title {
+		margin: 14px 0 8px;
+		font-size: 12px;
+		color: var(--muted);
+		font-weight: 600;
+	}
+
+	.grid-two {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 10px;
+	}
+
+	.toggle-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		padding: 6px 0;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.role-actions {
+		display: flex;
+		gap: 8px;
+		margin-top: 14px;
+		flex-wrap: wrap;
+	}
+
+	.delete-btn {
+		margin-right: auto;
+	}
+</style>

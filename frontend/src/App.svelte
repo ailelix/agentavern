@@ -9,6 +9,7 @@
 	import Home from './pages/Home.svelte';
 	import Login from './pages/Login.svelte';
 	import Lorebook from './pages/Lorebook.svelte';
+	import Models from './pages/Models.svelte';
 	import NotFound from './pages/NotFound.svelte';
 	import { currentRoute, navigate } from './router.svelte.ts';
 	import { loadSettings } from './stores/settings.svelte.ts';
@@ -58,9 +59,11 @@
 				<Lorebook id={Number(currentRoute.params.id)} />
 			{:else if currentRoute.name === 'character'}
 				<Character id={Number(currentRoute.params.id)} />
+			{:else if currentRoute.name === 'models'}
+				<Models />
 			{:else}
 				<div class="wip">
-					<h2>{t(`nav.${currentRoute.name === 'models' || currentRoute.name === 'presets' || currentRoute.name === 'settings' ? currentRoute.name : 'cards'}`)}</h2>
+					<h2>{t(`nav.${currentRoute.name === 'presets' || currentRoute.name === 'settings' ? currentRoute.name : 'cards'}`)}</h2>
 					<p class="muted">{currentRoute.name} {JSON.stringify(currentRoute.params)}</p>
 					<p class="muted">{t('placeholder.wip')}</p>
 				</div>
