@@ -166,7 +166,7 @@ func (s *Store) UpdateLoreEntry(ctx context.Context, entry *model.LoreEntry) err
 	return s.db.WithContext(ctx).
 		Model(&model.LoreEntry{}).
 		Where("id = ?", entry.ID).
-		Select("title", "content", "keys", "enabled", "constant", "zone", "mvu_role", "has_ejs").
+		Select("title", "content", "keys", "secondary_keys", "enabled", "constant", "zone", "order", "mvu_role", "has_ejs").
 		Updates(entry).Error
 }
 

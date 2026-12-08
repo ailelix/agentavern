@@ -69,6 +69,11 @@ func (s *Store) SetRegexDisabled(ctx context.Context, id uint64, disabled bool) 
 		Update("disabled", disabled).Error
 }
 
+// UpdateRegexScript persists editable fields of a regex script.
+func (s *Store) UpdateRegexScript(ctx context.Context, script *model.RegexScript) error {
+	return s.db.WithContext(ctx).Save(script).Error
+}
+
 // CreateRegexScript persists a single regex script.
 func (s *Store) CreateRegexScript(ctx context.Context, script *model.RegexScript) error {
 	return s.db.WithContext(ctx).Create(script).Error

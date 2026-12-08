@@ -98,7 +98,6 @@ export const zhCN: Record<string, string> = {
 	'lorebook.zoneSearch': '按需检索 (search)',
 	'lorebook.deleteEntry': '删除条目',
 	'lorebook.unnamedEntry': '未命名条目',
-	'lorebook.secondaryOrderNote': '注：当前后端接口暂未保存次要关键词与顺序修改。',
 
 	// 正则管理
 	'regex.title': '正则脚本',
@@ -115,7 +114,11 @@ export const zhCN: Record<string, string> = {
 	'regex.placement': '作用域 (placement)',
 	'regex.placeUser': '用户输入 (1)',
 	'regex.placeAI': 'AI 回复 (2)',
-	'regex.editUnsupportedNote': '注：当前后端 PATCH /api/regex/:id 仅支持切换启用状态，修改正则内容请新建后删除旧规则。',
+	'regex.runOnEdit': '编辑时运行',
+	'regex.substituteRegex': '替换宏模式',
+	'regex.subNone': '不替换 (0)',
+	'regex.subRaw': '原样替换 (1)',
+	'regex.subEscaped': '转义替换 (2)',
 
 	// 角色卡页
 	'char.startChat': '开始新聊天',
@@ -165,7 +168,11 @@ export const zhCN: Record<string, string> = {
 	'char.stateTemplate': '状态模板（只读）',
 	'char.stateFields': '字段数',
 	'char.stateTuples': '元组字段数',
-	'char.stateNoDetails': '注：当前后端 GET /api/characters/:id 仅返回状态模板摘要，未返回逐字段明细。',
+	'char.colPath': '路径',
+	'char.colType': '类型',
+	'char.colInitial': '初始值',
+	'char.colRange': '范围',
+	'char.colRule': '规则',
 	'char.mvuReport': 'MVU 转换报告',
 	'char.noStateTemplate': '此角色卡未包含状态模板。',
 
@@ -251,7 +258,6 @@ export const zhCN: Record<string, string> = {
 	'presets.moveDown': '下移',
 	'presets.switchZone': '换组',
 	'presets.dragHint': '点条目展开编辑；拖动可跨区移动',
-	'presets.namePatchNote': '注：当前后端 PATCH /api/preset-entries/:id 仅保存正文与开关，不修改名称。',
 	'presets.switchPreset': '切换预设',
 	'presets.empty': '还没有预设',
 	'presets.emptyDesc': '从 SillyTavern 导入预设 JSON 文件。',

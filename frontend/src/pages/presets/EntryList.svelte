@@ -53,9 +53,14 @@
 	}
 
 	async function saveEdit(entry: PresetEntry) {
+		const trimmedName = editName.trim();
+		if (!trimmedName) return;
 		savingEdit = true;
 		try {
-			const updated = await api.patchPresetEntry(entry.id, { content: editContent });
+			const updated = await api.patchPresetEntry(entry.id, {
+				name: trimmedName,
+				content: editContent
+			});
 			onchange(entries.map((item) => (item.id === entry.id ? updated : item)));
 			expandedId = null;
 			toast('ok', t('common.saved'));
@@ -325,7 +330,6 @@
 							<Field label={t('presets.entryContent')}>
 								<textarea rows="6" bind:value={editContent}></textarea>
 							</Field>
-							<p class="muted note">{t('presets.namePatchNote')}</p>
 							<div class="row-end">
 								<button type="button" class="danger" onclick={() => deleteEntry(entry)}>
 									{t('common.delete')}
@@ -481,11 +485,6 @@
 		background: var(--surface);
 		border-top: 1px solid var(--line);
 		padding: 12px;
-	}
-
-	.note {
-		margin: 0 0 8px;
-		font-size: 12px;
 	}
 
 	.row-end {

@@ -20,6 +20,7 @@
 	let creating = $state(false);
 	let expandedId = $state<number | null>(null);
 
+	// New form state
 	let name = $state('');
 	let findRegex = $state('');
 	let replaceString = $state('');
@@ -30,7 +31,24 @@
 	let maxDepth = $state('');
 	let placeUser = $state(true);
 	let placeAI = $state(true);
+	let runOnEdit = $state(false);
+	let substituteRegex = $state(0);
 	let submitting = $state(false);
+
+	// Edit form state
+	let editName = $state('');
+	let editFindRegex = $state('');
+	let editReplaceString = $state('');
+	let editTrimRaw = $state('');
+	let editDisplayOnly = $state(true);
+	let editPromptOnly = $state(false);
+	let editMinDepth = $state('');
+	let editMaxDepth = $state('');
+	let editPlaceUser = $state(true);
+	let editPlaceAI = $state(true);
+	let editRunOnEdit = $state(false);
+	let editSubstituteRegex = $state(0);
+	let savingEdit = $state(false);
 
 	function resetForm() {
 		name = '';
@@ -43,14 +61,81 @@
 		maxDepth = '';
 		placeUser = true;
 		placeAI = true;
+		runOnEdit = false;
+		substituteRegex = 0;
+	}
+
+	function toggleExpand(sc: RegexScript) {
+		if (expandedId === sc.id) {
+			expandedId = null;
+			return;
+		}
+		expandedId = sc.id;
+		editName = sc.name;
+		editFindRegex = sc.find_regex;
+		editReplaceString = sc.replace_string;
+		editTrimRaw = (sc.trim_strings ?? []).join('\n');
+		editDisplayOnly = sc.display_only;
+		editPromptOnly = sc.prompt_only;
+		editMinDepth = sc.min_depth !== null ? String(sc.min_depth) : '';
+		editMaxDepth = sc.max_depth !== null ? String(sc.max_depth) : '';
+		editPlaceUser = (sc.placement ?? []).includes(1);
+		editPlaceAI = (sc.placement ?? []).includes(2);
+		editRunOnEdit = sc.run_on_edit;
+		editSubstituteRegex = sc.substitute_regex ?? 0;
+	}
+
+	function parseOptDepth(raw: string): number | null {
+		const trimmed = raw.trim();
+		if (trimmed === '') return null;
+		const n = Number(trimmed);
+		return Number.isFinite(n) ? Math.round(n) : null;
+	}
+
+	function parseTrims(raw: string): string[] {
+		return raw
+			.split('\n')
+			.map((s) => s.trim())
+			.filter(Boolean);
 	}
 
 	async function toggleDisabled(sc: RegexScript) {
 		try {
-			const updated = await api.patchRegex(sc.id, !sc.disabled);
+			const updated = await api.patchRegex(sc.id, { disabled: !sc.disabled });
 			onchange(scripts.map((x) => (x.id === sc.id ? updated : x)));
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		}
+	}
+
+	async function saveEdit(sc: RegexScript) {
+		if (!editName.trim() || !editFindRegex) return;
+		savingEdit = true;
+		try {
+			const placement: number[] = [];
+			if (editPlaceUser) placement.push(1);
+			if (editPlaceAI) placement.push(2);
+
+			const updated = await api.patchRegex(sc.id, {
+				name: editName.trim(),
+				find_regex: editFindRegex,
+				replace_string: editReplaceString,
+				trim_strings: parseTrims(editTrimRaw),
+				placement,
+				display_only: editDisplayOnly,
+				prompt_only: editPromptOnly,
+				min_depth: parseOptDepth(editMinDepth),
+				max_depth: parseOptDepth(editMaxDepth),
+				run_on_edit: editRunOnEdit,
+				substitute_regex: editSubstituteRegex
+			});
+			onchange(scripts.map((x) => (x.id === sc.id ? updated : x)));
+			expandedId = null;
+			toast('ok', t('common.saved'));
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		} finally {
+			savingEdit = false;
 		}
 	}
 
@@ -73,8 +158,6 @@
 			const placement: number[] = [];
 			if (placeUser) placement.push(1);
 			if (placeAI) placement.push(2);
-			const parsedMin = minDepth.trim() === '' ? null : Number(minDepth);
-			const parsedMax = maxDepth.trim() === '' ? null : Number(maxDepth);
 
 			const created = await api.createRegex({
 				scope,
@@ -82,18 +165,15 @@
 				name: name.trim(),
 				find_regex: findRegex,
 				replace_string: replaceString,
-				trim_strings: trimRaw
-					.split('\n')
-					.map((s) => s.trim())
-					.filter(Boolean),
+				trim_strings: parseTrims(trimRaw),
 				placement,
 				display_only: displayOnly,
 				prompt_only: promptOnly,
-				min_depth: parsedMin !== null && Number.isFinite(parsedMin) ? parsedMin : null,
-				max_depth: parsedMax !== null && Number.isFinite(parsedMax) ? parsedMax : null,
+				min_depth: parseOptDepth(minDepth),
+				max_depth: parseOptDepth(maxDepth),
 				disabled: false,
-				run_on_edit: false,
-				substitute_regex: 0,
+				run_on_edit: runOnEdit,
+				substitute_regex: substituteRegex,
 				order: scripts.length
 			});
 			onchange([...scripts, created]);
@@ -130,12 +210,19 @@
 			<Field label={t('regex.replace')}>
 				<textarea rows="2" bind:value={replaceString}></textarea>
 			</Field>
-			<div class="grid-two">
+			<div class="grid-three">
 				<Field label={t('regex.minDepth')}>
 					<input type="number" bind:value={minDepth} />
 				</Field>
 				<Field label={t('regex.maxDepth')}>
 					<input type="number" bind:value={maxDepth} />
+				</Field>
+				<Field label={t('regex.substituteRegex')}>
+					<select bind:value={substituteRegex}>
+						<option value={0}>{t('regex.subNone')}</option>
+						<option value={1}>{t('regex.subRaw')}</option>
+						<option value={2}>{t('regex.subEscaped')}</option>
+					</select>
 				</Field>
 			</div>
 			<Field label={t('regex.trim')}>
@@ -149,6 +236,10 @@
 				<label class="flag">
 					<Toggle checked={promptOnly} onchange={(v) => (promptOnly = v)} />
 					<span>{t('regex.promptOnly')}</span>
+				</label>
+				<label class="flag">
+					<Toggle checked={runOnEdit} onchange={(v) => (runOnEdit = v)} />
+					<span>{t('regex.runOnEdit')}</span>
 				</label>
 				<label class="flag">
 					<input type="checkbox" bind:checked={placeUser} />
@@ -175,11 +266,7 @@
 			{#each scripts as sc (sc.id)}
 				<div class="rx-item">
 					<div class="rx-row">
-						<button
-							type="button"
-							class="rx-title"
-							onclick={() => (expandedId = expandedId === sc.id ? null : sc.id)}
-						>
+						<button type="button" class="rx-title" onclick={() => toggleExpand(sc)}>
 							<span class:disabled-text={sc.disabled}>{sc.name}</span>
 							<code class="pattern">{sc.find_regex}</code>
 						</button>
@@ -194,14 +281,73 @@
 						</button>
 					</div>
 					{#if expandedId === sc.id}
-						<div class="rx-detail">
-							<div><span class="muted">{t('regex.find')}：</span><code>{sc.find_regex}</code></div>
-							<div>
-								<span class="muted">{t('regex.replace')}：</span>
-								<code>{sc.replace_string || '""'}</code>
+						<form
+							class="rx-detail"
+							onsubmit={(e) => {
+								e.preventDefault();
+								void saveEdit(sc);
+							}}
+						>
+							<div class="grid-two">
+								<Field label={t('regex.name')}>
+									<input type="text" bind:value={editName} required />
+								</Field>
+								<Field label={t('regex.find')}>
+									<input type="text" bind:value={editFindRegex} required />
+								</Field>
 							</div>
-							<div class="muted note">{t('regex.editUnsupportedNote')}</div>
-						</div>
+							<Field label={t('regex.replace')}>
+								<textarea rows="2" bind:value={editReplaceString}></textarea>
+							</Field>
+							<div class="grid-three">
+								<Field label={t('regex.minDepth')}>
+									<input type="number" bind:value={editMinDepth} />
+								</Field>
+								<Field label={t('regex.maxDepth')}>
+									<input type="number" bind:value={editMaxDepth} />
+								</Field>
+								<Field label={t('regex.substituteRegex')}>
+									<select bind:value={editSubstituteRegex}>
+										<option value={0}>{t('regex.subNone')}</option>
+										<option value={1}>{t('regex.subRaw')}</option>
+										<option value={2}>{t('regex.subEscaped')}</option>
+									</select>
+								</Field>
+							</div>
+							<Field label={t('regex.trim')}>
+								<textarea rows="2" bind:value={editTrimRaw}></textarea>
+							</Field>
+							<div class="flags">
+								<label class="flag">
+									<Toggle checked={editDisplayOnly} onchange={(v) => (editDisplayOnly = v)} />
+									<span>{t('regex.displayOnly')}</span>
+								</label>
+								<label class="flag">
+									<Toggle checked={editPromptOnly} onchange={(v) => (editPromptOnly = v)} />
+									<span>{t('regex.promptOnly')}</span>
+								</label>
+								<label class="flag">
+									<Toggle checked={editRunOnEdit} onchange={(v) => (editRunOnEdit = v)} />
+									<span>{t('regex.runOnEdit')}</span>
+								</label>
+								<label class="flag">
+									<input type="checkbox" bind:checked={editPlaceUser} />
+									<span>{t('regex.placeUser')}</span>
+								</label>
+								<label class="flag">
+									<input type="checkbox" bind:checked={editPlaceAI} />
+									<span>{t('regex.placeAI')}</span>
+								</label>
+							</div>
+							<div class="form-actions">
+								<button type="button" onclick={() => (expandedId = null)}>
+									{t('common.cancel')}
+								</button>
+								<button type="submit" class="primary" disabled={savingEdit}>
+									{savingEdit ? t('common.saving') : t('common.save')}
+								</button>
+							</div>
+						</form>
 					{/if}
 				</div>
 			{/each}
@@ -239,6 +385,12 @@
 	.grid-two {
 		display: grid;
 		grid-template-columns: 1fr 1fr;
+		gap: 10px;
+	}
+
+	.grid-three {
+		display: grid;
+		grid-template-columns: 1fr 1fr 1fr;
 		gap: 10px;
 	}
 
@@ -322,27 +474,15 @@
 	}
 
 	.rx-detail {
-		padding: 8px 10px 10px;
+		padding: 12px;
 		background: var(--surface);
 		border-top: 1px solid var(--line);
 		font-size: 12.5px;
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-
-	.rx-detail code {
-		font-family: var(--font-mono);
-		word-break: break-all;
-	}
-
-	.note {
-		font-size: 12px;
-		margin-top: 4px;
 	}
 
 	@media (max-width: 767px) {
-		.grid-two {
+		.grid-two,
+		.grid-three {
 			grid-template-columns: 1fr;
 		}
 	}

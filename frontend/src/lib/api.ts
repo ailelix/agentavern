@@ -28,9 +28,11 @@ import type {
 	ProviderTestResult,
 	ProviderType,
 	RawStatePayload,
+	RegexPatch,
 	RegexScript,
 	Settings
 } from './types.ts';
+import type { CharacterStateTemplate } from './types.ts';
 
 export class ApiError extends Error {
 	status: number;
@@ -245,6 +247,7 @@ export const api = {
 			title: string;
 			content: string;
 			keys: string[];
+			secondary_keys?: string[];
 			enabled?: boolean;
 			constant?: boolean;
 			zone?: 'prefix' | 'tail' | 'search';
@@ -259,7 +262,18 @@ export const api = {
 	patchLoreEntry: (
 		id: number,
 		patch: Partial<
-			Pick<LoreEntry, 'title' | 'content' | 'keys' | 'enabled' | 'constant' | 'zone' | 'mvu_role'>
+			Pick<
+				LoreEntry,
+				| 'title'
+				| 'content'
+				| 'keys'
+				| 'secondary_keys'
+				| 'enabled'
+				| 'constant'
+				| 'zone'
+				| 'order'
+				| 'mvu_role'
+			>
 		>
 	) =>
 		apiFetch<LoreEntry>(`/api/lore-entries/${id}`, {
@@ -287,7 +301,7 @@ export const api = {
 			method: 'POST',
 			body: JSON.stringify(data)
 		}),
-	patchPresetEntry: (id: number, patch: { enabled?: boolean; content?: string }) =>
+	patchPresetEntry: (id: number, patch: { name?: string; enabled?: boolean; content?: string }) =>
 		apiFetch<PresetEntry>(`/api/preset-entries/${id}`, {
 			method: 'PATCH',
 			body: JSON.stringify(patch)
@@ -318,10 +332,10 @@ export const api = {
 			method: 'POST',
 			body: JSON.stringify(data)
 		}),
-	patchRegex: (id: number, disabled: boolean) =>
+	patchRegex: (id: number, patch: boolean | RegexPatch) =>
 		apiFetch<RegexScript>(`/api/regex/${id}`, {
 			method: 'PATCH',
-			body: JSON.stringify({ disabled })
+			body: JSON.stringify(typeof patch === 'boolean' ? { disabled: patch } : patch)
 		}),
 	deleteRegex: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/regex/${id}`, { method: 'DELETE' }),
@@ -525,6 +539,9 @@ export const api = {
 			method: 'PATCH',
 			body: JSON.stringify({ enabled })
 		}),
+
+	getCharacterStateTemplate: (charId: number) =>
+		apiFetch<CharacterStateTemplate>(`/api/characters/${charId}/state-template`),
 
 	putCharacterStateSchema: (charId: number, jsonSchema: unknown) =>
 		apiFetch<{ character_id: number; state_template: { field_count: number; tuple_count: number } }>(

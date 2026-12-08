@@ -170,12 +170,12 @@ func (s *Store) GetPresetEntry(ctx context.Context, id uint64) (*model.PresetEnt
 	return &entry, nil
 }
 
-// UpdatePresetEntry persists enabled, content, and has_ejs on a preset entry.
+// UpdatePresetEntry persists name, enabled, content, and has_ejs on a preset entry.
 func (s *Store) UpdatePresetEntry(ctx context.Context, entry *model.PresetEntry) error {
 	return s.db.WithContext(ctx).
 		Model(&model.PresetEntry{}).
 		Where("id = ?", entry.ID).
-		Select("enabled", "content", "has_ejs").
+		Select("name", "enabled", "content", "has_ejs").
 		Updates(entry).Error
 }
 

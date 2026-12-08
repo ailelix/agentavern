@@ -79,6 +79,31 @@ export interface StateTemplateSummary {
 	zod_warnings?: string[];
 }
 
+export interface StateSchemaNode {
+	type: string;
+	described?: boolean;
+	description?: string;
+	rule?: string;
+	extensible?: boolean;
+	required?: string[];
+	template?: unknown;
+	properties?: Record<string, StateSchemaNode>;
+	order?: string[];
+	items?: StateSchemaNode;
+	min?: number;
+	max?: number;
+	enum?: unknown[];
+}
+
+export interface StateSchema {
+	root: StateSchemaNode | null;
+}
+
+export interface CharacterStateTemplate {
+	schema: StateSchema;
+	initial: unknown;
+}
+
 export interface CharacterDetail {
 	id: number;
 	created_at: string;
@@ -197,6 +222,24 @@ export interface RegexScript {
 	substitute_regex: number;
 	order: number;
 }
+
+export type RegexPatch = Partial<
+	Pick<
+		RegexScript,
+		| 'name'
+		| 'find_regex'
+		| 'replace_string'
+		| 'trim_strings'
+		| 'placement'
+		| 'display_only'
+		| 'prompt_only'
+		| 'min_depth'
+		| 'max_depth'
+		| 'disabled'
+		| 'run_on_edit'
+		| 'substitute_regex'
+	>
+>;
 
 export interface Persona {
 	id: number;

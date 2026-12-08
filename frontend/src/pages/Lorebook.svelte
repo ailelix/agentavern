@@ -40,6 +40,7 @@
 	let newTitle = $state('');
 	let newContent = $state('');
 	let newKeys = $state('');
+	let newSecondaryKeys = $state('');
 	let newConstant = $state(false);
 	let newZone = $state<'prefix' | 'tail' | 'search'>('search');
 	let newOrder = $state(0);
@@ -139,8 +140,10 @@
 				title: editTitle,
 				content: editContent,
 				keys: parseKeys(editKeys),
+				secondary_keys: parseKeys(editSecondaryKeys),
 				constant: editConstant,
-				zone: editZone
+				zone: editZone,
+				order: Number(editOrder) || 0
 			});
 			entries = entries.map((item) => (item.id === entry.id ? updated : item));
 			expandedId = null;
@@ -171,6 +174,7 @@
 				title: newTitle.trim(),
 				content: newContent,
 				keys: parseKeys(newKeys),
+				secondary_keys: parseKeys(newSecondaryKeys),
 				constant: newConstant,
 				zone: newZone,
 				order: newOrder
@@ -180,6 +184,7 @@
 			newTitle = '';
 			newContent = '';
 			newKeys = '';
+			newSecondaryKeys = '';
 			newConstant = false;
 			newZone = 'search';
 			newOrder = 0;
@@ -259,10 +264,13 @@
 					<Field label={t('lorebook.fieldKeys')}>
 						<input type="text" bind:value={newKeys} />
 					</Field>
-					<Field label={t('lorebook.fieldOrder')}>
-						<input type="number" bind:value={newOrder} />
+					<Field label={t('lorebook.fieldSecondaryKeys')}>
+						<input type="text" bind:value={newSecondaryKeys} />
 					</Field>
 				</div>
+				<Field label={t('lorebook.fieldOrder')}>
+					<input type="number" bind:value={newOrder} />
+				</Field>
 				<Field label={t('lorebook.fieldContent')}>
 					<textarea rows="5" bind:value={newContent}></textarea>
 				</Field>
@@ -332,7 +340,6 @@
 								<Field label={t('lorebook.fieldContent')}>
 									<textarea rows="6" bind:value={editContent}></textarea>
 								</Field>
-								<p class="muted note">{t('lorebook.secondaryOrderNote')}</p>
 								<div class="row-end">
 									<button type="button" class="danger" onclick={() => removeEntry(entry)}>
 										{t('lorebook.deleteEntry')}
@@ -551,11 +558,6 @@
 		display: flex;
 		gap: 8px;
 		margin-left: auto;
-	}
-
-	.note {
-		margin: 0 0 10px;
-		font-size: 12px;
 	}
 
 	@media (max-width: 767px) {

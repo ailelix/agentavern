@@ -346,6 +346,40 @@ func (s *Server) putCharacterAvatar(c *gin.Context) {
 	})
 }
 
+func (s *Server) getCharacterStateTemplate(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetCharacter(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	tpl, err := s.store.GetStateTemplate(ctx, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		writeErr(c, http.StatusNotFound, CodeNotFound, "该角色卡没有状态模板")
+		return
+	}
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if tpl == nil || tpl.Schema.Root == nil {
+		writeErr(c, http.StatusNotFound, CodeNotFound, "该角色卡没有状态模板")
+		return
+	}
+
+	rawInit := strings.TrimSpace(string(tpl.Initial))
+	if rawInit == "" || !json.Valid([]byte(rawInit)) {
+		rawInit = "{}"
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"schema":  tpl.Schema,
+		"initial": json.RawMessage(rawInit),
+	})
+}
+
 func (s *Server) deleteCharacter(c *gin.Context) {
 	id, ok := parseUintParam(c, "id")
 	if !ok {

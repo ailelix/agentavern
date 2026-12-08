@@ -32,6 +32,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/server"
+	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
@@ -1153,5 +1154,213 @@ func TestJobsEventsSSETransitions(t *testing.T) {
 	emptySnap := readNextJobs()
 	if len(emptySnap) != 0 {
 		t.Fatalf("expected empty jobs snapshot, got %+v", emptySnap)
+	}
+}
+
+func TestEditFieldsForNewFrontend(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	// 1. Lorebook entry: POST secondary_keys + PATCH secondary_keys/order -> read back.
+	code, body := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/lorebooks", map[string]any{"name": "lb-edit"})
+	if code != http.StatusCreated {
+		t.Fatalf("create lorebook: %d %s", code, body)
+	}
+	var lb struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(body, &lb)
+
+	code, body = doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/lorebooks/%d/entries", env.ts.URL, lb.ID), map[string]any{
+		"title":          "entry1",
+		"content":        "body1",
+		"keys":           []string{"k1"},
+		"secondary_keys": []string{"sk1", "sk2"},
+		"order":          3,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create lore entry: %d %s", code, body)
+	}
+	var le struct {
+		ID            uint64   `json:"id"`
+		SecondaryKeys []string `json:"secondary_keys"`
+		Order         int      `json:"order"`
+	}
+	_ = json.Unmarshal(body, &le)
+	if len(le.SecondaryKeys) != 2 || le.SecondaryKeys[0] != "sk1" || le.Order != 3 {
+		t.Fatalf("unexpected created lore entry: %+v", le)
+	}
+
+	code, body = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/lore-entries/%d", env.ts.URL, le.ID), map[string]any{
+		"secondary_keys": []string{"sk3"},
+		"order":          9,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("patch lore entry: %d %s", code, body)
+	}
+	code, body = doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/lorebooks/%d/entries", env.ts.URL, lb.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("list lore entries: %d %s", code, body)
+	}
+	var entries []struct {
+		ID            uint64   `json:"id"`
+		SecondaryKeys []string `json:"secondary_keys"`
+		Order         int      `json:"order"`
+	}
+	_ = json.Unmarshal(body, &entries)
+	if len(entries) != 1 || len(entries[0].SecondaryKeys) != 1 || entries[0].SecondaryKeys[0] != "sk3" || entries[0].Order != 9 {
+		t.Fatalf("read back lore entries mismatch: %+v", entries)
+	}
+
+	// 2. Preset entry: PATCH name works on normal entry, returns 400 on marker entry.
+	preset := &model.Preset{Name: "p1", Kind: "writing"}
+	normalEntry := model.PresetEntry{Name: "old-name", Content: "hello", Enabled: true, Marker: false, Order: 0, Zone: "before", OriginalRole: "system"}
+	markerEntry := model.PresetEntry{Name: "charDescription", Identifier: "charDescription", Enabled: true, Marker: true, Order: 1, Zone: "before", OriginalRole: "system"}
+	if err := env.store.CreatePreset(ctx, preset, []model.PresetEntry{normalEntry, markerEntry}, nil); err != nil {
+		t.Fatalf("CreatePreset: %v", err)
+	}
+	pEntries, err := env.store.ListPresetEntries(ctx, preset.ID)
+	if err != nil || len(pEntries) != 2 {
+		t.Fatalf("ListPresetEntries: %v len=%d", err, len(pEntries))
+	}
+
+	code, body = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/preset-entries/%d", env.ts.URL, pEntries[0].ID), map[string]any{
+		"name": "new-name",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("patch normal preset entry name: %d %s", code, body)
+	}
+	code, body = doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/presets/%d/entries", env.ts.URL, preset.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("list preset entries: %d %s", code, body)
+	}
+	var gotPE []struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(body, &gotPE)
+	if gotPE[0].Name != "new-name" {
+		t.Fatalf("expected updated preset entry name 'new-name', got %q", gotPE[0].Name)
+	}
+
+	code, _ = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/preset-entries/%d", env.ts.URL, pEntries[1].ID), map[string]any{
+		"name": "hacked",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when renaming marker entry, got %d", code)
+	}
+
+	// 3. Regex: PATCH all editable fields, invalid regex -> 400, scope/owner_id change -> 400.
+	code, body = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/regex", map[string]any{
+		"scope":       "global",
+		"name":        "rx1",
+		"find_regex":  "/foo/g",
+		"min_depth":   1,
+		"display_only": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create regex: %d %s", code, body)
+	}
+	var rx struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(body, &rx)
+
+	code, _ = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/regex/%d", env.ts.URL, rx.ID), map[string]any{
+		"find_regex": "[[unclosed",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid find_regex, got %d", code)
+	}
+
+	code, _ = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/regex/%d", env.ts.URL, rx.ID), map[string]any{
+		"scope": "preset",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on scope change, got %d", code)
+	}
+
+	code, body = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/regex/%d", env.ts.URL, rx.ID), map[string]any{
+		"name":             "rx1-edited",
+		"find_regex":       "/bar/i",
+		"replace_string":   "baz",
+		"trim_strings":     []string{"t1"},
+		"placement":        []int{2},
+		"display_only":     false,
+		"prompt_only":      true,
+		"min_depth":        nil,
+		"max_depth":        5,
+		"run_on_edit":      true,
+		"substitute_regex": 2,
+		"disabled":         true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("patch regex: %d %s", code, body)
+	}
+	code, body = doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/regex?scope=global", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list regex: %d %s", code, body)
+	}
+	var rxList []struct {
+		Name            string   `json:"name"`
+		FindRegex       string   `json:"find_regex"`
+		ReplaceString   string   `json:"replace_string"`
+		TrimStrings     []string `json:"trim_strings"`
+		Placement       []int    `json:"placement"`
+		DisplayOnly     bool     `json:"display_only"`
+		PromptOnly      bool     `json:"prompt_only"`
+		MinDepth        *int     `json:"min_depth"`
+		MaxDepth        *int     `json:"max_depth"`
+		RunOnEdit       bool     `json:"run_on_edit"`
+		SubstituteRegex int      `json:"substitute_regex"`
+		Disabled        bool     `json:"disabled"`
+	}
+	_ = json.Unmarshal(body, &rxList)
+	if len(rxList) != 1 || rxList[0].Name != "rx1-edited" || rxList[0].FindRegex != "/bar/i" ||
+		rxList[0].ReplaceString != "baz" || len(rxList[0].TrimStrings) != 1 || rxList[0].TrimStrings[0] != "t1" ||
+		len(rxList[0].Placement) != 1 || rxList[0].Placement[0] != 2 || rxList[0].DisplayOnly ||
+		!rxList[0].PromptOnly || rxList[0].MinDepth != nil || rxList[0].MaxDepth == nil || *rxList[0].MaxDepth != 5 ||
+		!rxList[0].RunOnEdit || rxList[0].SubstituteRegex != 2 || !rxList[0].Disabled {
+		t.Fatalf("read back regex mismatch: %+v", rxList)
+	}
+
+	// 4. GET /api/characters/:id/state-template: 404 when absent, 200 {schema, initial} when present.
+	chNoTpl := &model.Character{Name: "no-tpl", FirstMes: "hi"}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: chNoTpl}); err != nil {
+		t.Fatalf("CreateCharacterGraph(no-tpl): %v", err)
+	}
+	code, _ = doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/characters/%d/state-template", env.ts.URL, chNoTpl.ID), nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("expected 404 for character without state template, got %d", code)
+	}
+
+	minVal := 0.0
+	maxVal := 100.0
+	chTpl := &model.Character{Name: "with-tpl", FirstMes: "hi"}
+	tpl := &model.StateTemplate{
+		Schema: state.Schema{
+			Root: &state.Node{
+				Type: "object",
+				Properties: map[string]*state.Node{
+					"hp": {Type: "number", Min: &minVal, Max: &maxVal, Rule: "0..100"},
+				},
+			},
+		},
+		Initial: model.LongText(`{"hp":80}`),
+	}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: chTpl, StateTemplate: tpl}); err != nil {
+		t.Fatalf("CreateCharacterGraph(with-tpl): %v", err)
+	}
+	code, body = doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/characters/%d/state-template", env.ts.URL, chTpl.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET state-template: %d %s", code, body)
+	}
+	var gotTpl struct {
+		Schema  state.Schema   `json:"schema"`
+		Initial map[string]any `json:"initial"`
+	}
+	_ = json.Unmarshal(body, &gotTpl)
+	if gotTpl.Schema.Root == nil || gotTpl.Schema.Root.Properties["hp"] == nil ||
+		gotTpl.Schema.Root.Properties["hp"].Rule != "0..100" || gotTpl.Initial["hp"] != float64(80) {
+		t.Fatalf("unexpected state-template response: %s", body)
 	}
 }

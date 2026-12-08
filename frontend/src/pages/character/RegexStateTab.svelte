@@ -3,9 +3,15 @@
 	import Toggle from '../../components/Toggle.svelte';
 	import { t } from '../../i18n/index.ts';
 	import { api, ApiError } from '../../lib/api.ts';
-	import type { CardScriptSummary, CharacterDetail, RegexScript } from '../../lib/types.ts';
+	import type {
+		CardScriptSummary,
+		CharacterDetail,
+		CharacterStateTemplate,
+		RegexScript
+	} from '../../lib/types.ts';
 	import { extractAndSaveZodSchema } from '../../lib/zodExtract.ts';
 	import { toast } from '../../stores/toast.svelte.ts';
+	import { flattenStateTemplate } from './stateTemplate.ts';
 
 	interface Props {
 		character: CharacterDetail;
@@ -18,6 +24,33 @@
 
 	let zodParsing = $state(false);
 	let zodMessage = $state('');
+	let templateDetail = $state<CharacterStateTemplate | null>(null);
+	let loadingTemplate = $state(false);
+
+	let templateRows = $derived(
+		templateDetail ? flattenStateTemplate(templateDetail.schema, templateDetail.initial) : []
+	);
+
+	async function loadTemplate(charId: number, hasTpl: boolean) {
+		if (!hasTpl) {
+			templateDetail = null;
+			return;
+		}
+		loadingTemplate = true;
+		try {
+			templateDetail = await api.getCharacterStateTemplate(charId);
+		} catch {
+			templateDetail = null;
+		} finally {
+			loadingTemplate = false;
+		}
+	}
+
+	$effect(() => {
+		const charId = character.id;
+		const hasTpl = character.state_template !== null;
+		void loadTemplate(charId, hasTpl);
+	});
 
 	async function toggleScript(sc: CardScriptSummary) {
 		try {
@@ -42,6 +75,7 @@
 					tuples: res.tupleCount ?? 0
 				});
 				await onreload();
+				await loadTemplate(character.id, true);
 				toast('ok', zodMessage);
 			} else {
 				zodMessage = res.error || t('common.saveFailed');
@@ -116,7 +150,35 @@
 					{/each}
 				</ul>
 			{/if}
-			<p class="muted note">{t('char.stateNoDetails')}</p>
+
+			{#if loadingTemplate}
+				<p class="muted note">{t('common.loading')}</p>
+			{:else if templateRows.length > 0}
+				<div class="tpl-table-wrap">
+					<table class="tpl-table">
+						<thead>
+							<tr>
+								<th>{t('char.colPath')}</th>
+								<th>{t('char.colType')}</th>
+								<th>{t('char.colInitial')}</th>
+								<th>{t('char.colRange')}</th>
+								<th>{t('char.colRule')}</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each templateRows as row (row.path)}
+								<tr>
+									<td><code>{row.path}</code></td>
+									<td class="muted">{row.type}</td>
+									<td>{row.initial}</td>
+									<td class="muted">{row.range}</td>
+									<td class="rule-cell">{row.rule}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/if}
 		{:else}
 			<p class="muted note">{t('char.noStateTemplate')}</p>
 		{/if}
@@ -241,6 +303,47 @@
 		padding-left: 18px;
 		color: var(--warn);
 		font-size: 13px;
+	}
+
+	.tpl-table-wrap {
+		overflow-x: auto;
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+	}
+
+	.tpl-table {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: 12.5px;
+		text-align: left;
+	}
+
+	.tpl-table th,
+	.tpl-table td {
+		padding: 7px 10px;
+		border-bottom: 1px solid var(--line);
+		vertical-align: top;
+	}
+
+	.tpl-table tr:last-child td {
+		border-bottom: none;
+	}
+
+	.tpl-table th {
+		background: var(--surface);
+		color: var(--muted);
+		font-weight: 500;
+		white-space: nowrap;
+	}
+
+	.tpl-table code {
+		font-family: var(--font-mono);
+		font-size: 12px;
+	}
+
+	.rule-cell {
+		min-width: 140px;
+		white-space: pre-wrap;
 	}
 
 	.mvu-list {

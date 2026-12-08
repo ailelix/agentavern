@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
@@ -173,13 +175,15 @@ func (s *Server) patchLoreEntry(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Title    *string   `json:"title"`
-		Content  *string   `json:"content"`
-		Keys     *[]string `json:"keys"`
-		Enabled  *bool     `json:"enabled"`
-		Constant *bool     `json:"constant"`
-		Zone     *string   `json:"zone"`
-		MVURole  *string   `json:"mvu_role"`
+		Title         *string   `json:"title"`
+		Content       *string   `json:"content"`
+		Keys          *[]string `json:"keys"`
+		SecondaryKeys *[]string `json:"secondary_keys"`
+		Enabled       *bool     `json:"enabled"`
+		Constant      *bool     `json:"constant"`
+		Zone          *string   `json:"zone"`
+		Order         *int      `json:"order"`
+		MVURole       *string   `json:"mvu_role"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
@@ -221,11 +225,17 @@ func (s *Server) patchLoreEntry(c *gin.Context) {
 	if req.Keys != nil {
 		entry.Keys = *req.Keys
 	}
+	if req.SecondaryKeys != nil {
+		entry.SecondaryKeys = *req.SecondaryKeys
+	}
 	if req.Enabled != nil {
 		entry.Enabled = *req.Enabled
 	}
 	if req.Constant != nil {
 		entry.Constant = *req.Constant
+	}
+	if req.Order != nil {
+		entry.Order = *req.Order
 	}
 
 	if err := s.store.UpdateLoreEntry(ctx, entry); err != nil {
@@ -241,14 +251,15 @@ func (s *Server) createLoreEntry(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Title    string   `json:"title"`
-		Content  string   `json:"content"`
-		Keys     []string `json:"keys"`
-		Enabled  *bool    `json:"enabled"`
-		Constant bool     `json:"constant"`
-		Zone     string   `json:"zone"`
-		MVURole  string   `json:"mvu_role"`
-		Order    int      `json:"order"`
+		Title         string   `json:"title"`
+		Content       string   `json:"content"`
+		Keys          []string `json:"keys"`
+		SecondaryKeys []string `json:"secondary_keys"`
+		Enabled       *bool    `json:"enabled"`
+		Constant      bool     `json:"constant"`
+		Zone          string   `json:"zone"`
+		MVURole       string   `json:"mvu_role"`
+		Order         int      `json:"order"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
@@ -278,16 +289,17 @@ func (s *Server) createLoreEntry(c *gin.Context) {
 		enabled = *req.Enabled
 	}
 	entry := &model.LoreEntry{
-		LorebookID: lbID,
-		Title:      req.Title,
-		Content:    req.Content,
-		Keys:       req.Keys,
-		Constant:   req.Constant,
-		Enabled:    enabled,
-		Zone:       zone,
-		Order:      req.Order,
-		HasEJS:     importer.HasEJS(req.Content),
-		MVURole:    mvuRole,
+		LorebookID:    lbID,
+		Title:         req.Title,
+		Content:       req.Content,
+		Keys:          req.Keys,
+		SecondaryKeys: req.SecondaryKeys,
+		Constant:      req.Constant,
+		Enabled:       enabled,
+		Zone:          zone,
+		Order:         req.Order,
+		HasEJS:        importer.HasEJS(req.Content),
+		MVURole:       mvuRole,
 	}
 	if err := s.store.CreateLoreEntry(ctx, entry); err != nil {
 		s.mapAndWriteErr(c, err)
@@ -507,6 +519,7 @@ func (s *Server) patchPresetEntry(c *gin.Context) {
 		return
 	}
 	var req struct {
+		Name    *string `json:"name"`
 		Enabled *bool   `json:"enabled"`
 		Content *string `json:"content"`
 	}
@@ -519,6 +532,18 @@ func (s *Server) patchPresetEntry(c *gin.Context) {
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
+	}
+	if req.Name != nil {
+		if entry.Marker {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "标记条目不支持修改名称")
+			return
+		}
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "预设条目名称不能为空")
+			return
+		}
+		entry.Name = trimmed
 	}
 	if req.Enabled != nil {
 		entry.Enabled = *req.Enabled
@@ -809,24 +834,112 @@ func (s *Server) patchRegex(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req struct {
-		Disabled *bool `json:"disabled"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Disabled == nil {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "必须提供 disabled 字段")
+	rawBytes, err := c.GetRawData()
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
 		return
 	}
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(rawBytes, &rawKeys); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	if _, hasScope := rawKeys["scope"]; hasScope {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "不允许修改正则作用域 scope")
+		return
+	}
+	if _, hasOwner := rawKeys["owner_id"]; hasOwner {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "不允许修改正则归属 owner_id")
+		return
+	}
+
+	var req struct {
+		Name            *string   `json:"name"`
+		FindRegex       *string   `json:"find_regex"`
+		ReplaceString   *string   `json:"replace_string"`
+		TrimStrings     *[]string `json:"trim_strings"`
+		Placement       *[]int    `json:"placement"`
+		DisplayOnly     *bool     `json:"display_only"`
+		PromptOnly      *bool     `json:"prompt_only"`
+		MinDepth        *int      `json:"min_depth"`
+		MaxDepth        *int      `json:"max_depth"`
+		Disabled        *bool     `json:"disabled"`
+		RunOnEdit       *bool     `json:"run_on_edit"`
+		SubstituteRegex *int      `json:"substitute_regex"`
+	}
+	if err := json.Unmarshal(rawBytes, &req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+
 	ctx := c.Request.Context()
 	sc, err := s.store.GetRegexScript(ctx, id)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	if err := s.store.SetRegexDisabled(ctx, id, *req.Disabled); err != nil {
+
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "正则名称不能为空")
+			return
+		}
+		sc.Name = trimmed
+	}
+	if req.FindRegex != nil {
+		if *req.FindRegex == "" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "正则匹配表达式不能为空")
+			return
+		}
+		sc.FindRegex = *req.FindRegex
+	}
+	if req.ReplaceString != nil {
+		sc.ReplaceString = *req.ReplaceString
+	}
+	if req.TrimStrings != nil {
+		sc.TrimStrings = *req.TrimStrings
+	}
+	if req.Placement != nil {
+		sc.Placement = *req.Placement
+	}
+	if req.DisplayOnly != nil {
+		sc.DisplayOnly = *req.DisplayOnly
+	}
+	if req.PromptOnly != nil {
+		sc.PromptOnly = *req.PromptOnly
+	}
+	if isExplicitJSONNull(rawKeys, "min_depth") {
+		sc.MinDepth = nil
+	} else if req.MinDepth != nil {
+		sc.MinDepth = req.MinDepth
+	}
+	if isExplicitJSONNull(rawKeys, "max_depth") {
+		sc.MaxDepth = nil
+	} else if req.MaxDepth != nil {
+		sc.MaxDepth = req.MaxDepth
+	}
+	if req.Disabled != nil {
+		sc.Disabled = *req.Disabled
+	}
+	if req.RunOnEdit != nil {
+		sc.RunOnEdit = *req.RunOnEdit
+	}
+	if req.SubstituteRegex != nil {
+		sc.SubstituteRegex = *req.SubstituteRegex
+	}
+
+	if req.FindRegex != nil || req.SubstituteRegex != nil {
+		if _, ok := prompt.CompileRegex(*sc); !ok {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "正则匹配表达式语法无效")
+			return
+		}
+	}
+
+	if err := s.store.UpdateRegexScript(ctx, sc); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	sc.Disabled = *req.Disabled
 	c.JSON(http.StatusOK, toRegexDTO(*sc))
 }
 
