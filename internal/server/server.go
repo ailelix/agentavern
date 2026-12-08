@@ -112,8 +112,14 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/variables", s.getVariables)
 	api.PUT("/variables", s.putVariables)
 
+	api.GET("/lorebooks", s.listLorebooks)
+	api.POST("/lorebooks", s.createLorebook)
+	api.PATCH("/lorebooks/:id", s.patchLorebook)
+	api.DELETE("/lorebooks/:id", s.deleteLorebook)
 	api.GET("/lorebooks/:id/entries", s.listLorebookEntries)
+	api.POST("/lorebooks/:id/entries", s.createLoreEntry)
 	api.PATCH("/lore-entries/:id", s.patchLoreEntry)
+	api.DELETE("/lore-entries/:id", s.deleteLoreEntry)
 
 	api.GET("/presets", s.listPresets)
 	api.GET("/presets/:id/entries", s.listPresetEntries)
@@ -159,6 +165,9 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.POST("/chats/:id/messages", s.appendChatMessage)
 	api.POST("/chats/:id/generate", s.generateChatText)
 	api.GET("/chats/:id/memory", s.getChatMemory)
+	api.GET("/chats/:id/lorebooks", s.getChatLorebooks)
+	api.PUT("/chats/:id/lorebooks", s.putChatLorebooks)
+	api.POST("/chats/:id/lorebooks/:lorebookId/copy", s.copyChatLorebook)
 	api.GET("/chats/:id/jobs/events", s.streamChatJobEvents)
 
 	api.POST("/messages/:id/select", s.selectMessage)

@@ -356,7 +356,7 @@ func (s *Server) patchMessage(c *gin.Context) {
 		}
 	}
 
-	loreTitles := s.loadChatLoreTitles(ctx, ch.CharacterID)
+	loreTitles := s.loadChatLoreTitles(ctx, ch.ID)
 	floor := 0
 	if editIdx >= 0 {
 		floor = editIdx
@@ -812,7 +812,7 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 		}
 	}
 
-	loreTitles := s.loadChatLoreTitles(ctx, ch.CharacterID)
+	loreTitles := s.loadChatLoreTitles(ctx, ch.ID)
 	msgs := make([]messageDTO, len(branch))
 	for i, m := range branch {
 		dto, err := s.buildMessageDTO(ctx, m, i, loreTitles)
@@ -963,7 +963,7 @@ func (s *Server) buildSingleMessageDTO(ctx context.Context, chatID uint64, msg m
 	if len(branch) > 0 {
 		floor = len(branch) - 1
 	}
-	loreTitles := s.loadChatLoreTitles(ctx, ch.CharacterID)
+	loreTitles := s.loadChatLoreTitles(ctx, ch.ID)
 	return s.buildMessageDTO(ctx, msg, floor, loreTitles)
 }
 
@@ -1003,12 +1003,8 @@ func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int
 	}, nil
 }
 
-func (s *Server) loadChatLoreTitles(ctx context.Context, charID uint64) map[uint64]string {
-	ch, err := s.store.GetCharacter(ctx, charID)
-	if err != nil || ch.LorebookID == nil {
-		return nil
-	}
-	entries, err := s.store.ListLoreEntries(ctx, *ch.LorebookID)
+func (s *Server) loadChatLoreTitles(ctx context.Context, chatID uint64) map[uint64]string {
+	entries, _, err := s.store.ChatLoreEntries(ctx, chatID)
 	if err != nil {
 		return nil
 	}

@@ -69,10 +69,10 @@ type ptTempRegex struct {
 // PTRuntime coordinates per-turn PT execution: preload, preprocessing, @@if evaluation,
 // getwi, activewi, injectPrompt (with sticky), and activateRegex on a single ejs.Renderer.
 type PTRuntime struct {
-	Renderer     *ejs.Renderer
-	LorebookName string
-	Lore         []model.LoreEntry
-	Macros       StaticMacros
+	Renderer *ejs.Renderer
+	Books    map[uint64]string
+	Lore     []model.LoreEntry
+	Macros   StaticMacros
 
 	metas        []PTMeta
 	wiDepth      int
@@ -89,14 +89,15 @@ type PTRuntime struct {
 }
 
 // NewPTRuntime constructs a PTRuntime and registers getwi/activewi helpers on renderer.
-func NewPTRuntime(renderer *ejs.Renderer, lorebookName string, lore []model.LoreEntry, macros StaticMacros) *PTRuntime {
+// books maps lorebook ID to lorebook name for book-scoped getwi/activewi lookups.
+func NewPTRuntime(renderer *ejs.Renderer, books map[uint64]string, lore []model.LoreEntry, macros StaticMacros) *PTRuntime {
 	metas := make([]PTMeta, len(lore))
 	for i, e := range lore {
 		metas[i] = ParsePT(e.Title, e.Content)
 	}
 	rt := &PTRuntime{
 		Renderer:     renderer,
-		LorebookName: lorebookName,
+		Books:        books,
 		Lore:         lore,
 		Macros:       macros,
 		metas:        metas,
@@ -625,19 +626,22 @@ func (rt *PTRuntime) RunPreprocessing() string {
 }
 
 func (rt *PTRuntime) findLoreEntry(book, kind, strVal string, numVal int, flags string) (int, bool) {
-	if book != "" && rt.LorebookName != "" && book != rt.LorebookName {
-		return -1, false
+	matchesBook := func(e model.LoreEntry) bool {
+		if book == "" {
+			return true
+		}
+		return rt.Books != nil && rt.Books[e.LorebookID] == book
 	}
 	switch kind {
 	case "uid":
 		for i, e := range rt.Lore {
-			if e.SourceUID == numVal {
+			if matchesBook(e) && e.SourceUID == numVal {
 				return i, true
 			}
 		}
 		if numVal > 0 {
 			for i, e := range rt.Lore {
-				if e.ID == uint64(numVal) {
+				if matchesBook(e) && e.ID == uint64(numVal) {
 					return i, true
 				}
 			}
@@ -660,6 +664,9 @@ func (rt *PTRuntime) findLoreEntry(book, kind, strVal string, numVal int, flags 
 		}
 		re.MatchTimeout = regexMatchTimeout
 		for i, e := range rt.Lore {
+			if !matchesBook(e) {
+				continue
+			}
 			matched, err := re.MatchString(e.Title)
 			if err == nil && matched {
 				return i, true
@@ -667,7 +674,7 @@ func (rt *PTRuntime) findLoreEntry(book, kind, strVal string, numVal int, flags 
 		}
 	default: // "title"
 		for i, e := range rt.Lore {
-			if e.Title == strVal {
+			if matchesBook(e) && e.Title == strVal {
 				return i, true
 			}
 		}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/store"
 )
 
 type loreEntryDTO struct {
@@ -54,6 +55,94 @@ func toLoreEntryDTO(e model.LoreEntry) loreEntryDTO {
 		HasEJS:        e.HasEJS,
 		MVURole:       e.MVURole,
 	}
+}
+
+func (s *Server) listLorebooks(c *gin.Context) {
+	items, err := s.store.ListLorebooksWithStats(c.Request.Context())
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, items)
+}
+
+func (s *Server) createLorebook(c *gin.Context) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "世界书名称不能为空")
+		return
+	}
+	lb := &model.Lorebook{Name: name}
+	if err := s.store.CreateLorebook(c.Request.Context(), lb, nil); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, store.LorebookWithStats{
+		ID:        lb.ID,
+		CreatedAt: lb.CreatedAt,
+		UpdatedAt: lb.UpdatedAt,
+		Name:      lb.Name,
+		Report:    lb.Report,
+	})
+}
+
+func (s *Server) patchLorebook(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "世界书名称不能为空")
+		return
+	}
+	ctx := c.Request.Context()
+	lb, err := s.store.GetLorebook(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.UpdateLorebook(ctx, id, name); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	lb.Name = name
+	c.JSON(http.StatusOK, gin.H{
+		"id":         lb.ID,
+		"name":       lb.Name,
+		"updated_at": lb.UpdatedAt,
+	})
+}
+
+func (s *Server) deleteLorebook(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetLorebook(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.DeleteLorebook(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 func (s *Server) listLorebookEntries(c *gin.Context) {
@@ -144,6 +233,177 @@ func (s *Server) patchLoreEntry(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, toLoreEntryDTO(*entry))
+}
+
+func (s *Server) createLoreEntry(c *gin.Context) {
+	lbID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Title    string   `json:"title"`
+		Content  string   `json:"content"`
+		Keys     []string `json:"keys"`
+		Enabled  *bool    `json:"enabled"`
+		Constant bool     `json:"constant"`
+		Zone     string   `json:"zone"`
+		MVURole  string   `json:"mvu_role"`
+		Order    int      `json:"order"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	zone := strings.TrimSpace(req.Zone)
+	if zone == "" {
+		zone = "search"
+	}
+	if zone != "prefix" && zone != "tail" && zone != "search" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "zone 只能为 prefix、tail 或 search")
+		return
+	}
+	mvuRole := strings.TrimSpace(req.MVURole)
+	if mvuRole != "" && mvuRole != "initvar" && mvuRole != "rule" && mvuRole != "output_format" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "mvu_role 无效")
+		return
+	}
+
+	ctx := c.Request.Context()
+	if _, err := s.store.GetLorebook(ctx, lbID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	entry := &model.LoreEntry{
+		LorebookID: lbID,
+		Title:      req.Title,
+		Content:    req.Content,
+		Keys:       req.Keys,
+		Constant:   req.Constant,
+		Enabled:    enabled,
+		Zone:       zone,
+		Order:      req.Order,
+		HasEJS:     importer.HasEJS(req.Content),
+		MVURole:    mvuRole,
+	}
+	if err := s.store.CreateLoreEntry(ctx, entry); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, toLoreEntryDTO(*entry))
+}
+
+func (s *Server) deleteLoreEntry(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetLoreEntry(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.DeleteLoreEntry(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+type chatLorebookDTO struct {
+	ID        uint64 `json:"id"`
+	Name      string `json:"name"`
+	Position  int    `json:"position"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (s *Server) getChatLorebooks(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetChat(ctx, chatID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	books, err := s.store.ChatLorebooks(ctx, chatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]chatLorebookDTO, len(books))
+	for i, lb := range books {
+		out[i] = chatLorebookDTO{
+			ID:        lb.ID,
+			Name:      lb.Name,
+			Position:  i,
+			CreatedAt: lb.CreatedAt,
+			UpdatedAt: lb.UpdatedAt,
+		}
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) putChatLorebooks(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Ids []uint64 `json:"ids"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	ctx := c.Request.Context()
+	if err := s.store.SetChatLorebooks(ctx, chatID, req.Ids); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	books, err := s.store.ChatLorebooks(ctx, chatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]chatLorebookDTO, len(books))
+	for i, lb := range books {
+		out[i] = chatLorebookDTO{
+			ID:        lb.ID,
+			Name:      lb.Name,
+			Position:  i,
+			CreatedAt: lb.CreatedAt,
+			UpdatedAt: lb.UpdatedAt,
+		}
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) copyChatLorebook(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	lbID, ok := parseUintParam(c, "lorebookId")
+	if !ok {
+		return
+	}
+	cp, err := s.store.CopyAndReplaceChatLorebook(c.Request.Context(), chatID, lbID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{
+		"id":         cp.ID,
+		"name":       cp.Name,
+		"created_at": cp.CreatedAt,
+		"updated_at": cp.UpdatedAt,
+	})
 }
 
 type presetListItem struct {

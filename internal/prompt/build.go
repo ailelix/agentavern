@@ -25,19 +25,19 @@ const StartNewChatPrompt = "[Start a new chat]"
 
 // Input supplies all persisted entities needed to assemble a four-layer LLM request.
 type Input struct {
-	Character    *model.Character
-	Persona      *model.Persona
-	Preset       []model.PresetEntry
-	Lore         []model.LoreEntry
-	LorebookName string
-	Regex        []model.RegexScript
-	Branch       []model.Message
-	Memory       *model.MemoryVersion
-	StateView    string
-	Model        string
-	Render       func(tpl string) (string, error)
-	Renderer     *ejs.Renderer
-	PT           *PTRuntime
+	Character *model.Character
+	Persona   *model.Persona
+	Preset    []model.PresetEntry
+	Lore      []model.LoreEntry
+	Lorebooks map[uint64]string
+	Regex     []model.RegexScript
+	Branch    []model.Message
+	Memory    *model.MemoryVersion
+	StateView string
+	Model     string
+	Render    func(tpl string) (string, error)
+	Renderer  *ejs.Renderer
+	PT        *PTRuntime
 }
 
 type dynamicSegment struct {
@@ -85,7 +85,7 @@ func Build(in Input) (Built, error) {
 
 	rt := in.PT
 	if rt == nil && in.Renderer != nil {
-		rt = NewPTRuntime(in.Renderer, in.LorebookName, in.Lore, baseMacros)
+		rt = NewPTRuntime(in.Renderer, in.Lorebooks, in.Lore, baseMacros)
 		rt.RunPreload()
 		_ = rt.RunPreprocessing()
 	}

@@ -69,10 +69,10 @@ type TurnInput struct {
 	Chat             *model.Chat
 	Character        *model.Character
 	Persona          *model.Persona
-	Preset           []model.PresetEntry
-	Lore             []model.LoreEntry
-	LorebookName     string
-	Regex            []model.RegexScript
+	Preset    []model.PresetEntry
+	Lore      []model.LoreEntry
+	Lorebooks map[uint64]string
+	Regex     []model.RegexScript
 	Branch           []model.Message // full branch from root to parent (used for history_* tools)
 	PromptBranch     []model.Message // raw window slice for ③ context; defaults to Branch when nil
 	Memory           *model.MemoryVersion
@@ -146,7 +146,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 	var ptRT *prompt.PTRuntime
 	if in.Renderer != nil {
-		ptRT = prompt.NewPTRuntime(in.Renderer, in.LorebookName, in.Lore, staticMacros)
+		ptRT = prompt.NewPTRuntime(in.Renderer, in.Lorebooks, in.Lore, staticMacros)
 		ptRT.LoadStickyFromVars(in.ChatVars)
 	}
 
@@ -194,9 +194,9 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Character:    in.Character,
 		Persona:      in.Persona,
 		Preset:       in.Preset,
-		Lore:         in.Lore,
-		LorebookName: in.LorebookName,
-		Regex:        in.Regex,
+		Lore:      in.Lore,
+		Lorebooks: in.Lorebooks,
+		Regex:     in.Regex,
 		Branch:       makeBuildBranch(rawWindow),
 		Memory:       in.Memory,
 		StateView:    stateView,
@@ -237,9 +237,9 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					Character:    in.Character,
 					Persona:      in.Persona,
 					Preset:       in.Preset,
-					Lore:         in.Lore,
-					LorebookName: in.LorebookName,
-					Regex:        in.Regex,
+					Lore:      in.Lore,
+					Lorebooks: in.Lorebooks,
+					Regex:     in.Regex,
 					Branch:       makeBuildBranch(trimmed),
 					Memory:       in.Memory,
 					StateView:    stateView,

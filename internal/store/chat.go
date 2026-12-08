@@ -188,6 +188,9 @@ func (s *Store) DeleteChat(ctx context.Context, chatID uint64) error {
 				return err
 			}
 		}
+		if err := tx.Where("chat_id = ?", chatID).Delete(&model.ChatLorebook{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("scope = ? AND owner_id = ?", "chat", chatID).Delete(&model.VariableBag{}).Error; err != nil {
 			return err
 		}

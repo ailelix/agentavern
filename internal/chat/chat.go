@@ -197,6 +197,13 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 	if err := s.store.CreateChat(ctx, chat); err != nil {
 		return nil, fmt.Errorf("create chat: %w", err)
 	}
+	if ch.LorebookID != nil && *ch.LorebookID > 0 {
+		if _, lbErr := s.store.GetLorebook(ctx, *ch.LorebookID); lbErr == nil {
+			if err := s.store.SetChatLorebooks(ctx, chat.ID, []uint64{*ch.LorebookID}); err != nil {
+				return nil, fmt.Errorf("bind default lorebook: %w", err)
+			}
+		}
+	}
 
 	var initStateData *state.OrderedValue
 	tpl, err := s.store.GetStateTemplate(ctx, ch.ID)
@@ -228,14 +235,7 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 	if greetingText != "" {
 		rewritten := prompt.ExpandDynamicMacros(greetingText, "char:greeting")
 		if strings.Contains(rewritten, "<%") {
-			var lbName string
-			var lore []model.LoreEntry
-			if ch.LorebookID != nil {
-				if lb, lbErr := s.store.GetLorebook(ctx, *ch.LorebookID); lbErr == nil {
-					lbName = lb.Name
-				}
-				lore, _ = s.store.ListLoreEntries(ctx, *ch.LorebookID)
-			}
+			lore, lbBooks, _ := s.store.ChatLoreEntries(ctx, chat.ID)
 			userName := "User"
 			if resolvedPersonaID != nil {
 				if p, pErr := s.store.GetPersona(ctx, *resolvedPersonaID); pErr == nil && p.Name != "" {
@@ -248,7 +248,7 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 				greetingText = ""
 			} else {
 				if len(lore) > 0 {
-					rt := prompt.NewPTRuntime(renderer, lbName, lore, prompt.StaticMacros{Char: ch.Name, User: userName})
+					rt := prompt.NewPTRuntime(renderer, lbBooks, lore, prompt.StaticMacros{Char: ch.Name, User: userName})
 					rt.RunPreload()
 				}
 				rendered, rErr := renderer.Render(rewritten)
@@ -461,7 +461,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Persona:      turnCtx.persona,
 			Preset:       turnCtx.preset,
 			Lore:         turnCtx.lore,
-			LorebookName: turnCtx.lorebookName,
+			Lorebooks:    turnCtx.lorebooks,
 			Regex:        turnCtx.regexes,
 			Branch:       branch,
 			PromptBranch: rawWindow,
@@ -557,15 +557,15 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 			return "", err
 		}
 		genMacros := prompt.StaticMacrosFrom(tc.char, tc.persona, tc.target.Model)
-		ptRT := prompt.NewPTRuntime(renderer, tc.lorebookName, tc.lore, genMacros)
+		ptRT := prompt.NewPTRuntime(renderer, tc.lorebooks, tc.lore, genMacros)
 		ptRT.LoadStickyFromVars(chatVars)
 		built, err := s.resolveBuildFunc()(prompt.Input{
-			Character:    tc.char,
-			Persona:      tc.persona,
-			Preset:       tc.preset,
-			Lore:         tc.lore,
-			LorebookName: tc.lorebookName,
-			Regex:        tc.regexes,
+			Character: tc.char,
+			Persona:   tc.persona,
+			Preset:    tc.preset,
+			Lore:      tc.lore,
+			Lorebooks: tc.lorebooks,
+			Regex:     tc.regexes,
 			Branch:       rawWindow,
 			Memory:       activeMem,
 			StateView:    agent.FormatStatePrompt(ws),
@@ -657,7 +657,7 @@ type turnContext struct {
 	persona          *model.Persona
 	preset           []model.PresetEntry
 	lore             []model.LoreEntry
-	lorebookName     string
+	lorebooks        map[uint64]string
 	regexes          []model.RegexScript
 	target           *llm.Target
 	bgTarget         *llm.Target
@@ -697,16 +697,9 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		}
 	}
 
-	var lore []model.LoreEntry
-	var lorebookName string
-	if char.LorebookID != nil {
-		if lb, lbErr := s.store.GetLorebook(ctx, *char.LorebookID); lbErr == nil {
-			lorebookName = lb.Name
-		}
-		lore, err = s.store.ListLoreEntries(ctx, *char.LorebookID)
-		if err != nil {
-			return nil, fmt.Errorf("load lore entries: %w", err)
-		}
+	lore, lorebooks, err := s.store.ChatLoreEntries(ctx, chat.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load chat lore entries: %w", err)
 	}
 
 	globalRx, err := s.store.ListRegexScripts(ctx, "global", 0)
@@ -756,7 +749,7 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		persona:          persona,
 		preset:           mainProf.Preset,
 		lore:             lore,
-		lorebookName:     lorebookName,
+		lorebooks:        lorebooks,
 		regexes:          allRegex,
 		target:           mainProf.Target,
 		bgTarget:         bgProf.Target,
@@ -911,7 +904,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Persona:          tc.persona,
 			Preset:           tc.preset,
 			Lore:             tc.lore,
-			LorebookName:     tc.lorebookName,
+			Lorebooks:        tc.lorebooks,
 			Regex:            tc.regexes,
 			Branch:           branch,
 			PromptBranch:     rawWindow,

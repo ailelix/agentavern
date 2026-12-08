@@ -212,6 +212,13 @@ type Chat struct {
 	CurrentLeafID *uint64
 }
 
+type ChatLorebook struct {
+	ID         uint64 `gorm:"primaryKey"`
+	ChatID     uint64 `gorm:"uniqueIndex:idx_chat_lorebook"`
+	LorebookID uint64 `gorm:"uniqueIndex:idx_chat_lorebook;index"`
+	Position   int
+}
+
 type Message struct {
 	ID              uint64 `gorm:"primaryKey"`
 	CreatedAt       time.Time

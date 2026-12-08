@@ -676,10 +676,10 @@ func TestPTTier2WorldinfoOrchestration(t *testing.T) {
 	}
 
 	built, err := prompt.Build(prompt.Input{
-		Character:    ch,
-		Lore:         lore,
-		LorebookName: "MainBook",
-		StateView:    "STATE_VIEW",
+		Character: ch,
+		Lore:      lore,
+		Lorebooks: map[uint64]string{0: "MainBook"},
+		StateView: "STATE_VIEW",
 		Branch:       []model.Message{{Role: "user", Content: "hi"}},
 		Renderer:     r,
 	})

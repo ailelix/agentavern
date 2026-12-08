@@ -111,6 +111,9 @@ func (s *Store) DeleteCharacter(ctx context.Context, id uint64) error {
 			if err := tx.Where("lorebook_id IN ?", lorebookIDs).Delete(&model.LoreEntry{}).Error; err != nil {
 				return err
 			}
+			if err := tx.Where("lorebook_id IN ?", lorebookIDs).Delete(&model.ChatLorebook{}).Error; err != nil {
+				return err
+			}
 			if err := tx.Where("id IN ?", lorebookIDs).Delete(&model.Lorebook{}).Error; err != nil {
 				return err
 			}
@@ -132,6 +135,7 @@ func (s *Store) DeleteCharacter(ctx context.Context, id uint64) error {
 		}
 		if len(chatIDs) > 0 {
 			for _, m := range []any{
+				&model.ChatLorebook{},
 				&model.Message{},
 				&model.StateSchema{},
 				&model.StateSnapshot{},

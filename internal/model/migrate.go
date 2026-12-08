@@ -24,6 +24,7 @@ var allModels = []any{
 	&CardScript{},
 	&StateTemplate{},
 	&Chat{},
+	&ChatLorebook{},
 	&Message{},
 	&StateSchema{},
 	&StateSnapshot{},

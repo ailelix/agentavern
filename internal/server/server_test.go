@@ -456,6 +456,56 @@ func TestFirstProfileBecomesDefault(t *testing.T) {
 	}
 }
 
+func TestCopyAndReplace(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	lb := &model.Lorebook{Name: "SharedWorld"}
+	if err := env.store.CreateLorebook(ctx, lb, []model.LoreEntry{
+		{Title: "City", Content: "Capital city.", Enabled: true, Zone: "prefix", Order: 1},
+	}); err != nil {
+		t.Fatalf("CreateLorebook: %v", err)
+	}
+	ch := &model.Character{Name: "Guide", FirstMes: "Hi.", LorebookID: &lb.ID}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	c1, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat 1: %v", err)
+	}
+	c2, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat 2: %v", err)
+	}
+
+	code, copyRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/chats/%d/lorebooks/%d/copy", env.ts.URL, c1.ID, lb.ID), nil)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("copy lorebook status = %d: %s", code, copyRaw)
+	}
+	var copied struct {
+		ID   uint64 `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(copyRaw, &copied); err != nil {
+		t.Fatalf("decode copy resp: %v", err)
+	}
+	if copied.ID == 0 || copied.ID == lb.ID || copied.Name != "SharedWorld 副本" {
+		t.Fatalf("unexpected copied lorebook: %+v", copied)
+	}
+
+	// Chat 1 now binds the copy; Chat 2 still binds the original.
+	c1Books, err := env.store.ChatLorebooks(ctx, c1.ID)
+	if err != nil || len(c1Books) != 1 || c1Books[0].ID != copied.ID {
+		t.Fatalf("expected chat 1 bound to copy %d, got %+v (err=%v)", copied.ID, c1Books, err)
+	}
+	c2Books, err := env.store.ChatLorebooks(ctx, c2.ID)
+	if err != nil || len(c2Books) != 1 || c2Books[0].ID != lb.ID {
+		t.Fatalf("expected chat 2 still bound to original %d, got %+v (err=%v)", lb.ID, c2Books, err)
+	}
+}
+
 func TestPasswordAuthFlow(t *testing.T) {
 	env := setupTestServer(t, "tavern-pass-42")
 

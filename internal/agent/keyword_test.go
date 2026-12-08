@@ -103,7 +103,7 @@ func TestScanKeywordsWithPTPreprocessingAndActiveWI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRenderer: %v", err)
 	}
-	rt := prompt.NewPTRuntime(r, "", lore, prompt.StaticMacros{})
+	rt := prompt.NewPTRuntime(r, nil, lore, prompt.StaticMacros{})
 	branch := []model.Message{{ID: 1, Role: "user", Content: "hi"}}
 
 	step := ScanKeywordsWithPT(branch, nil, lore, prompt.StaticMacros{}, r.Render, rt)
@@ -137,7 +137,7 @@ func TestScanKeywordsWithPTRegexMatchedMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRenderer: %v", err)
 	}
-	rt := prompt.NewPTRuntime(r, "", lore, prompt.StaticMacros{})
+	rt := prompt.NewPTRuntime(r, nil, lore, prompt.StaticMacros{})
 	branch := []model.Message{
 		{ID: 1, Role: "assistant", Content: "Hello traveler"},
 		{ID: 2, Role: "user", Content: "This is URGENT news"},
