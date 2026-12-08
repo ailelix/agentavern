@@ -104,6 +104,8 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 
 	api.GET("/characters", s.listCharacters)
 	api.GET("/characters/:id", s.getCharacter)
+	api.PATCH("/characters/:id", s.patchCharacter)
+	api.PUT("/characters/:id/avatar", s.putCharacterAvatar)
 	api.DELETE("/characters/:id", s.deleteCharacter)
 	api.GET("/characters/:id/scripts", s.listCharacterScripts)
 	api.PUT("/characters/:id/state-schema", s.putCharacterStateSchema)
@@ -123,13 +125,18 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 
 	api.GET("/presets", s.listPresets)
 	api.GET("/presets/:id/entries", s.listPresetEntries)
+	api.POST("/presets/:id/entries", s.createPresetEntry)
 	api.PATCH("/preset-entries/:id", s.patchPresetEntry)
+	api.DELETE("/preset-entries/:id", s.deletePresetEntry)
+	api.PUT("/presets/:id/order", s.putPresetOrder)
 	api.DELETE("/presets/:id", s.deletePreset)
 	api.POST("/presets/:id/reset", s.resetPreset)
 	api.POST("/presets/:id/copy", s.copyPreset)
 
 	api.GET("/regex", s.listRegex)
+	api.POST("/regex", s.createRegex)
 	api.PATCH("/regex/:id", s.patchRegex)
+	api.DELETE("/regex/:id", s.deleteRegex)
 
 	api.GET("/personas", s.listPersonas)
 	api.POST("/personas", s.createPersona)

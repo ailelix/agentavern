@@ -68,3 +68,13 @@ func (s *Store) SetRegexDisabled(ctx context.Context, id uint64, disabled bool) 
 		Where("id = ?", id).
 		Update("disabled", disabled).Error
 }
+
+// CreateRegexScript persists a single regex script.
+func (s *Store) CreateRegexScript(ctx context.Context, script *model.RegexScript) error {
+	return s.db.WithContext(ctx).Create(script).Error
+}
+
+// DeleteRegexScript deletes a regex script by ID.
+func (s *Store) DeleteRegexScript(ctx context.Context, id uint64) error {
+	return s.db.WithContext(ctx).Delete(&model.RegexScript{}, id).Error
+}

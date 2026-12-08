@@ -30,6 +30,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/jobs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/server"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
@@ -780,6 +781,102 @@ func TestSendSSEReplayAndConcurrentBusy(t *testing.T) {
 	}
 	if len(detail.Messages[2].Metrics) == 0 || string(detail.Messages[2].Metrics) == "null" {
 		t.Fatalf("expected non-null metrics on generated assistant message, got %s", detail.Messages[2].Metrics)
+	}
+}
+
+func TestPresetReorder(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	preset := &model.Preset{Name: "ReorderTest", Kind: "writing"}
+	entries := []model.PresetEntry{
+		{Identifier: "e1", Name: "Entry 1", Content: "PREFIX_E1", Enabled: true, Order: 0, Zone: "before"},
+		{Identifier: "e2", Name: "Entry 2", Content: "PREFIX_E2", Enabled: true, Order: 1, Zone: "before"},
+	}
+	if err := env.store.CreatePreset(ctx, preset, entries, nil); err != nil {
+		t.Fatalf("CreatePreset: %v", err)
+	}
+	saved, err := env.store.ListPresetEntries(ctx, preset.ID)
+	if err != nil || len(saved) != 2 {
+		t.Fatalf("ListPresetEntries: %v (len=%d)", err, len(saved))
+	}
+
+	// Move Entry 1 to "after" (volatile tail) and reorder so Entry 2 comes first.
+	code, orderRaw := doJSON(t, env.client, http.MethodPut, fmt.Sprintf("%s/api/presets/%d/order", env.ts.URL, preset.ID), map[string]any{
+		"entries": []map[string]any{
+			{"id": saved[1].ID, "zone": "before"},
+			{"id": saved[0].ID, "zone": "after"},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT /api/presets/%d/order status = %d: %s", preset.ID, code, orderRaw)
+	}
+
+	after, err := env.store.ListPresetEntries(ctx, preset.ID)
+	if err != nil || len(after) != 2 {
+		t.Fatalf("ListPresetEntries after: %v", err)
+	}
+	if after[0].ID != saved[1].ID || after[0].Zone != "before" || after[0].Order != 0 {
+		t.Fatalf("unexpected first entry: %+v", after[0])
+	}
+	if after[1].ID != saved[0].ID || after[1].Zone != "after" || after[1].Order != 1 {
+		t.Fatalf("unexpected second entry: %+v", after[1])
+	}
+
+	built, err := prompt.Build(prompt.Input{
+		Character: &model.Character{Name: "Aria"},
+		Preset:    after,
+		Branch:    []model.Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("prompt.Build: %v", err)
+	}
+	if !strings.Contains(built.Prefix, "PREFIX_E2") || strings.Contains(built.Prefix, "PREFIX_E1") {
+		t.Fatalf("expected PREFIX_E2 in ① prefix and PREFIX_E1 moved out, got prefix:\n%s", built.Prefix)
+	}
+	if !strings.Contains(built.Tail, "PREFIX_E1") {
+		t.Fatalf("expected PREFIX_E1 in ④ tail, got tail:\n%s", built.Tail)
+	}
+}
+
+func TestPatchCharacterLorebook(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	lb1 := &model.Lorebook{Name: "Book1"}
+	_ = env.store.CreateLorebook(ctx, lb1, nil)
+	lb2 := &model.Lorebook{Name: "Book2"}
+	_ = env.store.CreateLorebook(ctx, lb2, nil)
+
+	ch := &model.Character{Name: "Hero", FirstMes: "Hi", LorebookID: &lb1.ID}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	c1, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat 1: %v", err)
+	}
+
+	code, patchRaw := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/characters/%d", env.ts.URL, ch.ID), map[string]any{
+		"lorebook_id": lb2.ID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH /api/characters/%d status = %d: %s", ch.ID, code, patchRaw)
+	}
+
+	c2, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("CreateChat 2: %v", err)
+	}
+
+	b1, _ := env.store.ChatLorebooks(ctx, c1.ID)
+	b2, _ := env.store.ChatLorebooks(ctx, c2.ID)
+	if len(b1) != 1 || b1[0].ID != lb1.ID {
+		t.Fatalf("existing chat binding changed: got %+v, want lb1 (%d)", b1, lb1.ID)
+	}
+	if len(b2) != 1 || b2[0].ID != lb2.ID {
+		t.Fatalf("new chat binding wrong: got %+v, want lb2 (%d)", b2, lb2.ID)
 	}
 }
 

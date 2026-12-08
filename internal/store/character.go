@@ -250,3 +250,78 @@ func (s *Store) MarkZodSchemaApplied(ctx context.Context, characterID uint64) er
 	return s.db.WithContext(ctx).Model(&model.Character{ID: characterID}).
 		Select("report").Updates(&model.Character{Report: rep}).Error
 }
+
+// CharacterPatch specifies partial updates to editable character fields.
+type CharacterPatch struct {
+	Name                    *string
+	Description             *string
+	Personality             *string
+	Scenario                *string
+	FirstMes                *string
+	AltGreetings            *[]string
+	MesExample              *string
+	SystemPrompt            *string
+	PostHistoryInstructions *string
+	CreatorNotes            *string
+	Tags                    *[]string
+	LorebookID              *uint64
+	ClearLorebookID         bool
+}
+
+// UpdateCharacter applies partial updates to a Character.
+func (s *Store) UpdateCharacter(ctx context.Context, id uint64, patch CharacterPatch) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ch model.Character
+		if err := tx.First(&ch, id).Error; err != nil {
+			return err
+		}
+		if patch.Name != nil {
+			ch.Name = *patch.Name
+		}
+		if patch.Description != nil {
+			ch.Description = *patch.Description
+		}
+		if patch.Personality != nil {
+			ch.Personality = *patch.Personality
+		}
+		if patch.Scenario != nil {
+			ch.Scenario = *patch.Scenario
+		}
+		if patch.FirstMes != nil {
+			ch.FirstMes = *patch.FirstMes
+		}
+		if patch.AltGreetings != nil {
+			ch.AltGreetings = *patch.AltGreetings
+		}
+		if patch.MesExample != nil {
+			ch.MesExample = *patch.MesExample
+		}
+		if patch.SystemPrompt != nil {
+			ch.SystemPrompt = *patch.SystemPrompt
+		}
+		if patch.PostHistoryInstructions != nil {
+			ch.PostHistoryInstructions = *patch.PostHistoryInstructions
+		}
+		if patch.CreatorNotes != nil {
+			ch.CreatorNotes = *patch.CreatorNotes
+		}
+		if patch.Tags != nil {
+			ch.Tags = *patch.Tags
+		}
+		if patch.ClearLorebookID {
+			ch.LorebookID = nil
+		} else if patch.LorebookID != nil {
+			v := *patch.LorebookID
+			ch.LorebookID = &v
+		}
+		return tx.Save(&ch).Error
+	})
+}
+
+// UpdateCharacterAvatar updates AvatarPath on a character.
+func (s *Store) UpdateCharacterAvatar(ctx context.Context, id uint64, avatarPath string) error {
+	return s.db.WithContext(ctx).
+		Model(&model.Character{}).
+		Where("id = ?", id).
+		Update("avatar_path", avatarPath).Error
+}

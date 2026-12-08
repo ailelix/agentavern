@@ -538,6 +538,142 @@ func (s *Server) patchPresetEntry(c *gin.Context) {
 	c.JSON(http.StatusOK, toPresetEntryDTO(*entry))
 }
 
+func (s *Server) createPresetEntry(c *gin.Context) {
+	presetID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Identifier   string `json:"identifier"`
+		Name         string `json:"name"`
+		Content      string `json:"content"`
+		Enabled      *bool  `json:"enabled"`
+		Zone         string `json:"zone"`
+		OriginalRole string `json:"original_role"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "预设条目名称不能为空")
+		return
+	}
+	zone := strings.TrimSpace(req.Zone)
+	if zone == "" {
+		zone = "before"
+	}
+	if zone != "before" && zone != "after" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "zone 只能为 before 或 after")
+		return
+	}
+
+	ctx := c.Request.Context()
+	if _, err := s.store.GetPreset(ctx, presetID); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	existing, err := s.store.ListPresetEntries(ctx, presetID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	nextOrder := 0
+	for _, e := range existing {
+		if e.Order >= nextOrder {
+			nextOrder = e.Order + 1
+		}
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	role := strings.TrimSpace(req.OriginalRole)
+	if role == "" {
+		role = "system"
+	}
+	entry := &model.PresetEntry{
+		PresetID:     presetID,
+		Identifier:   strings.TrimSpace(req.Identifier),
+		Name:         name,
+		Content:      req.Content,
+		Enabled:      enabled,
+		Marker:       false,
+		Order:        nextOrder,
+		Zone:         zone,
+		OriginalRole: role,
+		HasEJS:       importer.HasEJS(req.Content),
+	}
+	if err := s.store.CreatePresetEntry(ctx, entry); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, toPresetEntryDTO(*entry))
+}
+
+func (s *Server) deletePresetEntry(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	entry, err := s.store.GetPresetEntry(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if entry.Marker {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "标记条目不能删除")
+		return
+	}
+	if err := s.store.DeletePresetEntry(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) putPresetOrder(c *gin.Context) {
+	presetID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Entries []store.PresetOrderItem `json:"entries"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	for _, item := range req.Entries {
+		if item.ID == 0 {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "条目 ID 无效")
+			return
+		}
+		if item.Zone != "before" && item.Zone != "after" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "zone 只能为 before 或 after")
+			return
+		}
+	}
+	ctx := c.Request.Context()
+	if err := s.store.ReorderPresetEntries(ctx, presetID, req.Entries); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	entries, err := s.store.ListPresetEntries(ctx, presetID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	out := make([]presetEntryDTO, len(entries))
+	for i, e := range entries {
+		out[i] = toPresetEntryDTO(e)
+	}
+	c.JSON(http.StatusOK, out)
+}
+
 func (s *Server) deletePreset(c *gin.Context) {
 	id, ok := parseUintParam(c, "id")
 	if !ok {
@@ -692,6 +828,104 @@ func (s *Server) patchRegex(c *gin.Context) {
 	}
 	sc.Disabled = *req.Disabled
 	c.JSON(http.StatusOK, toRegexDTO(*sc))
+}
+
+func (s *Server) createRegex(c *gin.Context) {
+	var req struct {
+		Scope           string   `json:"scope"`
+		OwnerID         uint64   `json:"owner_id"`
+		Name            string   `json:"name"`
+		FindRegex       string   `json:"find_regex"`
+		ReplaceString   string   `json:"replace_string"`
+		TrimStrings     []string `json:"trim_strings"`
+		Placement       []int    `json:"placement"`
+		DisplayOnly     bool     `json:"display_only"`
+		PromptOnly      bool     `json:"prompt_only"`
+		MinDepth        *int     `json:"min_depth"`
+		MaxDepth        *int     `json:"max_depth"`
+		Disabled        bool     `json:"disabled"`
+		RunOnEdit       bool     `json:"run_on_edit"`
+		SubstituteRegex int      `json:"substitute_regex"`
+		Order           int      `json:"order"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	scope := strings.TrimSpace(req.Scope)
+	if scope != "global" && scope != "preset" && scope != "character" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "scope 只能为 global、preset 或 character")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || req.FindRegex == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "正则名称和匹配表达式不能为空")
+		return
+	}
+	ctx := c.Request.Context()
+	ownerID := req.OwnerID
+	switch scope {
+	case "global":
+		ownerID = 0
+	case "preset":
+		if ownerID == 0 {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "preset 作用域必须提供 owner_id")
+			return
+		}
+		if _, err := s.store.GetPreset(ctx, ownerID); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+	case "character":
+		if ownerID == 0 {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "character 作用域必须提供 owner_id")
+			return
+		}
+		if _, err := s.store.GetCharacter(ctx, ownerID); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+	}
+
+	sc := &model.RegexScript{
+		Scope:           scope,
+		OwnerID:         ownerID,
+		Name:            name,
+		FindRegex:       req.FindRegex,
+		ReplaceString:   req.ReplaceString,
+		TrimStrings:     req.TrimStrings,
+		Placement:       req.Placement,
+		DisplayOnly:     req.DisplayOnly,
+		PromptOnly:      req.PromptOnly,
+		MinDepth:        req.MinDepth,
+		MaxDepth:        req.MaxDepth,
+		Disabled:        req.Disabled,
+		RunOnEdit:       req.RunOnEdit,
+		SubstituteRegex: req.SubstituteRegex,
+		Order:           req.Order,
+	}
+	if err := s.store.CreateRegexScript(ctx, sc); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, toRegexDTO(*sc))
+}
+
+func (s *Server) deleteRegex(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetRegexScript(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.DeleteRegexScript(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 type personaDTO struct {

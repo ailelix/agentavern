@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -11,6 +15,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
+	"github.com/ailelix/AgenTavern/internal/store"
 )
 
 type characterListItem struct {
@@ -102,11 +107,18 @@ func (s *Server) getCharacter(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-
-	scripts, err := s.store.ListCardScripts(ctx, id)
+	detail, err := s.buildCharacterDetail(ctx, ch)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+func (s *Server) buildCharacterDetail(ctx context.Context, ch *model.Character) (characterDetail, error) {
+	scripts, err := s.store.ListCardScripts(ctx, ch.ID)
+	if err != nil {
+		return characterDetail{}, err
 	}
 	scriptViews := make([]cardScriptSummary, len(scripts))
 	for i, sc := range scripts {
@@ -120,10 +132,9 @@ func (s *Server) getCharacter(c *gin.Context) {
 	}
 
 	var tplSummary *stateTemplateSummary
-	tpl, err := s.store.GetStateTemplate(ctx, id)
+	tpl, err := s.store.GetStateTemplate(ctx, ch.ID)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		s.mapAndWriteErr(c, err)
-		return
+		return characterDetail{}, err
 	}
 	if tpl != nil {
 		fields, tuples := countSchemaStats(tpl.Schema.Root)
@@ -143,7 +154,7 @@ func (s *Server) getCharacter(c *gin.Context) {
 		alts = []string{}
 	}
 
-	c.JSON(http.StatusOK, characterDetail{
+	return characterDetail{
 		ID:                      ch.ID,
 		CreatedAt:               ch.CreatedAt,
 		UpdatedAt:               ch.UpdatedAt,
@@ -165,6 +176,173 @@ func (s *Server) getCharacter(c *gin.Context) {
 		Report:                  ch.Report,
 		StateTemplate:           tplSummary,
 		CardScripts:             scriptViews,
+	}, nil
+}
+
+func (s *Server) patchCharacter(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	rawBytes, err := c.GetRawData()
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
+		return
+	}
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(rawBytes, &rawKeys); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	var req struct {
+		Name                    *string   `json:"name"`
+		Description             *string   `json:"description"`
+		Personality             *string   `json:"personality"`
+		Scenario                *string   `json:"scenario"`
+		FirstMes                *string   `json:"first_mes"`
+		AltGreetings            *[]string `json:"alt_greetings"`
+		MesExample              *string   `json:"mes_example"`
+		SystemPrompt            *string   `json:"system_prompt"`
+		PostHistoryInstructions *string   `json:"post_history_instructions"`
+		CreatorNotes            *string   `json:"creator_notes"`
+		Tags                    *[]string `json:"tags"`
+		LorebookID              *uint64   `json:"lorebook_id"`
+	}
+	if err := json.Unmarshal(rawBytes, &req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	if req.Name != nil && strings.TrimSpace(*req.Name) == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "角色卡名称不能为空")
+		return
+	}
+
+	ctx := c.Request.Context()
+	if _, err := s.store.GetCharacter(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+
+	patch := store.CharacterPatch{
+		Description:             req.Description,
+		Personality:             req.Personality,
+		Scenario:                req.Scenario,
+		FirstMes:                req.FirstMes,
+		AltGreetings:            req.AltGreetings,
+		MesExample:              req.MesExample,
+		SystemPrompt:            req.SystemPrompt,
+		PostHistoryInstructions: req.PostHistoryInstructions,
+		CreatorNotes:            req.CreatorNotes,
+		Tags:                    req.Tags,
+	}
+	if req.Name != nil {
+		v := strings.TrimSpace(*req.Name)
+		patch.Name = &v
+	}
+	if isExplicitJSONNull(rawKeys, "lorebook_id") || (req.LorebookID != nil && *req.LorebookID == 0) {
+		patch.ClearLorebookID = true
+	} else if req.LorebookID != nil {
+		if _, err := s.store.GetLorebook(ctx, *req.LorebookID); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
+		patch.LorebookID = req.LorebookID
+	}
+
+	if err := s.store.UpdateCharacter(ctx, id, patch); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	ch, err := s.store.GetCharacter(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	detail, err := s.buildCharacterDetail(ctx, ch)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+const maxAvatarBytes = 10 << 20
+
+func (s *Server) putCharacterAvatar(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetCharacter(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if s.assets == nil {
+		writeErr(c, http.StatusInternalServerError, CodeInternal, "资源存储未初始化")
+		return
+	}
+
+	fh, err := c.FormFile("file")
+	if err != nil {
+		fh, err = c.FormFile("avatar")
+	}
+	if err != nil || fh == nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请上传头像图片文件")
+		return
+	}
+	f, err := fh.Open()
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "无法读取上传的文件")
+		return
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxAvatarBytes+1))
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取上传的文件失败")
+		return
+	}
+	if len(data) == 0 {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "上传的图片文件为空")
+		return
+	}
+	if len(data) > maxAvatarBytes {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "头像文件大小不能超过 10MB")
+		return
+	}
+
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(fh.Filename), "."))
+	switch ext {
+	case "png", "jpg", "jpeg", "webp", "gif":
+	default:
+		switch http.DetectContentType(data) {
+		case "image/png":
+			ext = "png"
+		case "image/jpeg":
+			ext = "jpg"
+		case "image/webp":
+			ext = "webp"
+		case "image/gif":
+			ext = "gif"
+		default:
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "仅支持 png、jpg、webp 或 gif 格式的图片")
+			return
+		}
+	}
+
+	relPath, err := s.assets.Save("avatars", data, ext)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.UpdateCharacterAvatar(ctx, id, relPath); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"avatar":      assetURL(relPath),
+		"avatar_path": relPath,
 	})
 }
 

@@ -178,3 +178,44 @@ func (s *Store) UpdatePresetEntry(ctx context.Context, entry *model.PresetEntry)
 		Select("enabled", "content", "has_ejs").
 		Updates(entry).Error
 }
+
+// CreatePresetEntry appends a new PresetEntry to a preset.
+func (s *Store) CreatePresetEntry(ctx context.Context, entry *model.PresetEntry) error {
+	return s.db.WithContext(ctx).Create(entry).Error
+}
+
+// DeletePresetEntry deletes a non-marker PresetEntry by ID.
+func (s *Store) DeletePresetEntry(ctx context.Context, id uint64) error {
+	return s.db.WithContext(ctx).Delete(&model.PresetEntry{}, id).Error
+}
+
+// PresetOrderItem identifies a preset entry and its target zone in a reorder operation.
+type PresetOrderItem struct {
+	ID   uint64 `json:"id"`
+	Zone string `json:"zone"`
+}
+
+// ReorderPresetEntries rewrites Order (0..N-1) and Zone for entries belonging to presetID.
+func (s *Store) ReorderPresetEntries(ctx context.Context, presetID uint64, items []PresetOrderItem) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var p model.Preset
+		if err := tx.First(&p, presetID).Error; err != nil {
+			return err
+		}
+		for i, item := range items {
+			res := tx.Model(&model.PresetEntry{}).
+				Where("id = ? AND preset_id = ?", item.ID, presetID).
+				Updates(map[string]any{
+					"order": i,
+					"zone":  item.Zone,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+		}
+		return nil
+	})
+}
