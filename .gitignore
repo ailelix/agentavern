@@ -16,3 +16,4 @@
 
 # Local-only: third-party fixtures, spikes
 /.temp/
+/.superpowers/
