@@ -82,6 +82,8 @@ type TurnInput struct {
 	MaxContextTokens int
 	ReviewEnabled    bool
 	Macros           prompt.Macros
+	ProfileID        *uint64
+	ProfileName      string
 	Model            string
 	State            *WorkingState
 	StateView        string
@@ -258,10 +260,13 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 
 	run := &model.AgentRun{
-		ChatID:    in.Chat.ID,
-		MessageID: &in.ParentMsgID,
-		Kind:      "turn",
-		Status:    "running",
+		ChatID:      in.Chat.ID,
+		MessageID:   &in.ParentMsgID,
+		Kind:        "turn",
+		Status:      "running",
+		ProfileID:   in.ProfileID,
+		ProfileName: in.ProfileName,
+		Model:       in.Model,
 	}
 	if err := in.Store.CreateAgentRun(ctx, run); err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("create agent run: %w", err)})
@@ -290,6 +295,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 
 	// Step 2: Main Agent loop.
+	rec := newMetricsRecorder(time.Now)
 	evCh, err := runFn(streamCtx, in.Target, built.Request, mainTools, maxSteps, "auto")
 	if err != nil {
 		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, "", err, emit)
@@ -302,12 +308,14 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		scratchParts     []string
 		loopTranscript   []llm.Message
 		draft            string
+		draftStep        int
 		lastStepHadTools bool
 	)
 
 	res, err := consumeLoopEvents(evCh, emit, consumeOpts{
 		forwardText: true,
 		forwardTool: true,
+		onEvent:     rec.onEvent,
 	})
 	if err != nil {
 		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, append(stepSummaries, res.summaries...), res.reasoning, err, emit)
@@ -324,6 +332,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		}
 	}
 	draft = res.finalDraft
+	draftStep = res.finalDraftStep
 	lastStepHadTools = res.lastHadTools
 
 	// Step 3: If loop stopped on a tool call step (hit maxSteps), force a no-tool draft step.
@@ -340,6 +349,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		fbRes, err := consumeLoopEvents(fallbackCh, emit, consumeOpts{
 			forwardText: true,
 			stepOffset:  nextStepOffset(stepSummaries),
+			onEvent:     rec.onEvent,
 		})
 		if err != nil {
 			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, append(stepSummaries, fbRes.summaries...), reasoningBuf.String()+fbRes.reasoning, err, emit)
@@ -349,6 +359,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		reasoningBuf.WriteString(fbRes.reasoning)
 		stepSummaries = append(stepSummaries, fbRes.summaries...)
 		draft = fbRes.finalDraft
+		draftStep = fbRes.finalDraftStep
 	}
 
 	// Step 4: Optional review loop (tool calls here are NOT written to ToolEvents).
@@ -381,6 +392,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			forwardText: false,
 			forwardTool: true,
 			stepOffset:  nextStepOffset(stepSummaries),
+			onEvent:     rec.onEvent,
 		})
 		if err != nil {
 			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, append(stepSummaries, revRes.summaries...), reasoningBuf.String()+revRes.reasoning, err, emit)
@@ -453,11 +465,23 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		}
 	}
 
+	var pricing *llm.Pricing
+	if in.Target != nil {
+		pricing = in.Target.Pricing
+	}
+	metrics := rec.finish(draftStep, draft, totalUsage, pricing)
+
 	stepsBytes, _ := json.Marshal(turnRunSteps{
 		Steps:     stepSummaries,
 		Reasoning: reasoningBuf.String(),
 	})
-	if err := in.Store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsBytes), totalUsage); err != nil {
+	if err := in.Store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsBytes), totalUsage, store.AgentRunMetrics{
+		TTFTMs:       metrics.TTFTMs,
+		FirstTokenMs: metrics.FirstTokenMs,
+		TPS:          metrics.TPS,
+		DurationMs:   metrics.DurationMs,
+		CostUSD:      metrics.CostUSD,
+	}); err != nil {
 		log.Warn("finish agent run failed", "run_id", run.ID, "err", err)
 	}
 
@@ -502,17 +526,19 @@ type consumeOpts struct {
 	forwardText bool
 	forwardTool bool
 	stepOffset  int
+	onEvent     func(llm.Event)
 }
 
 type consumeResult struct {
-	finalDraft   string
-	lastHadTools bool
-	scratches    []string
-	summaries    []stepSummary
-	toolSteps    []llm.ToolStep
-	transcript   []llm.Message
-	reasoning    string
-	usage        model.TokenUsage
+	finalDraft     string
+	finalDraftStep int
+	lastHadTools   bool
+	scratches      []string
+	summaries      []stepSummary
+	toolSteps      []llm.ToolStep
+	transcript     []llm.Message
+	reasoning      string
+	usage          model.TokenUsage
 }
 
 func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) (consumeResult, error) {
@@ -581,6 +607,7 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 		} else {
 			out.lastHadTools = false
 			out.finalDraft = text
+			out.finalDraftStep = opts.stepOffset + step
 		}
 
 		cur = &stepAcc{}
@@ -588,6 +615,15 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 	}
 
 	for ev := range ch {
+		if opts.onEvent != nil {
+			adj := ev
+			if adj.Step > 0 {
+				adj.Step += opts.stepOffset
+			} else {
+				adj.Step = opts.stepOffset + curStepNum
+			}
+			opts.onEvent(adj)
+		}
 		step := ev.Step
 		if step <= 0 {
 			step = curStepNum

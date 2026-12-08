@@ -42,16 +42,29 @@ type toolStepDTO struct {
 	Summary string `json:"summary"`
 }
 
+type runMetricsDTO struct {
+	ProfileID    *uint64          `json:"profile_id"`
+	ProfileName  string           `json:"profile_name"`
+	Model        string           `json:"model"`
+	TTFTMs       *int64           `json:"ttft_ms"`
+	FirstTokenMs *int64           `json:"first_token_ms"`
+	TPS          *float64         `json:"tps"`
+	DurationMs   int64            `json:"duration_ms"`
+	CostUSD      *float64         `json:"cost_usd"`
+	Usage        model.TokenUsage `json:"usage"`
+}
+
 type messageDTO struct {
-	ID        uint64        `json:"id"`
-	Role      string        `json:"role"`
-	Content   string        `json:"content"`
-	Status    string        `json:"status"`
-	Floor     int           `json:"floor"`
-	CreatedAt time.Time     `json:"created_at"`
-	Scratch   string        `json:"scratch"`
-	ToolSteps []toolStepDTO `json:"tool_steps"`
-	Swipe     swipeInfo     `json:"swipe"`
+	ID        uint64         `json:"id"`
+	Role      string         `json:"role"`
+	Content   string         `json:"content"`
+	Status    string         `json:"status"`
+	Floor     int            `json:"floor"`
+	CreatedAt time.Time      `json:"created_at"`
+	Scratch   string         `json:"scratch"`
+	ToolSteps []toolStepDTO  `json:"tool_steps"`
+	Swipe     swipeInfo      `json:"swipe"`
+	Metrics   *runMetricsDTO `json:"metrics"`
 }
 
 type chatDisplayDTO struct {
@@ -609,16 +622,24 @@ func (s *Server) sanitizeServerError(err error) string {
 }
 
 type agentRunDTO struct {
-	ID        uint64           `json:"id"`
-	ChatID    uint64           `json:"chat_id"`
-	MessageID *uint64          `json:"message_id"`
-	Kind      string           `json:"kind"`
-	Status    string           `json:"status"`
-	Error     string           `json:"error"`
-	Steps     json.RawMessage  `json:"steps"`
-	Usage     model.TokenUsage `json:"usage"`
-	CreatedAt time.Time        `json:"created_at"`
-	UpdatedAt time.Time        `json:"updated_at"`
+	ID           uint64           `json:"id"`
+	ChatID       uint64           `json:"chat_id"`
+	MessageID    *uint64          `json:"message_id"`
+	Kind         string           `json:"kind"`
+	Status       string           `json:"status"`
+	Error        string           `json:"error"`
+	Steps        json.RawMessage  `json:"steps"`
+	Usage        model.TokenUsage `json:"usage"`
+	ProfileID    *uint64          `json:"profile_id"`
+	ProfileName  string           `json:"profile_name"`
+	Model        string           `json:"model"`
+	TTFTMs       *int64           `json:"ttft_ms"`
+	FirstTokenMs *int64           `json:"first_token_ms"`
+	TPS          *float64         `json:"tps"`
+	DurationMs   int64            `json:"duration_ms"`
+	CostUSD      *float64         `json:"cost_usd"`
+	CreatedAt    time.Time        `json:"created_at"`
+	UpdatedAt    time.Time        `json:"updated_at"`
 }
 
 func (s *Server) listMessageRuns(c *gin.Context) {
@@ -646,16 +667,24 @@ func (s *Server) listMessageRuns(c *gin.Context) {
 			stepsRaw = json.RawMessage("null")
 		}
 		out[i] = agentRunDTO{
-			ID:        r.ID,
-			ChatID:    r.ChatID,
-			MessageID: r.MessageID,
-			Kind:      r.Kind,
-			Status:    r.Status,
-			Error:     r.Error,
-			Steps:     stepsRaw,
-			Usage:     r.Usage,
-			CreatedAt: r.CreatedAt,
-			UpdatedAt: r.UpdatedAt,
+			ID:           r.ID,
+			ChatID:       r.ChatID,
+			MessageID:    r.MessageID,
+			Kind:         r.Kind,
+			Status:       r.Status,
+			Error:        r.Error,
+			Steps:        stepsRaw,
+			Usage:        r.Usage,
+			ProfileID:    r.ProfileID,
+			ProfileName:  r.ProfileName,
+			Model:        r.Model,
+			TTFTMs:       r.TTFTMs,
+			FirstTokenMs: r.FirstTokenMs,
+			TPS:          r.TPS,
+			DurationMs:   r.DurationMs,
+			CostUSD:      r.CostUSD,
+			CreatedAt:    r.CreatedAt,
+			UpdatedAt:    r.UpdatedAt,
 		}
 	}
 	c.JSON(http.StatusOK, out)
@@ -1034,6 +1063,21 @@ func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int
 		sibIDs = []uint64{m.ID}
 	}
 
+	var metrics *runMetricsDTO
+	if run, rErr := s.store.TurnRunForMessage(ctx, &m); rErr == nil && run != nil {
+		metrics = &runMetricsDTO{
+			ProfileID:    run.ProfileID,
+			ProfileName:  run.ProfileName,
+			Model:        run.Model,
+			TTFTMs:       run.TTFTMs,
+			FirstTokenMs: run.FirstTokenMs,
+			TPS:          run.TPS,
+			DurationMs:   run.DurationMs,
+			CostUSD:      run.CostUSD,
+			Usage:        run.Usage,
+		}
+	}
+
 	return messageDTO{
 		ID:        m.ID,
 		Role:      m.Role,
@@ -1048,6 +1092,7 @@ func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int
 			Total:    total,
 			Siblings: sibIDs,
 		},
+		Metrics: metrics,
 	}, nil
 }
 

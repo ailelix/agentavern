@@ -757,6 +757,30 @@ func TestSendSSEReplayAndConcurrentBusy(t *testing.T) {
 	if !gotDone || deltaText.String() != "Hello world!" {
 		t.Fatalf("unexpected SSE frames: gotDone=%v delta=%q frames=%+v", gotDone, deltaText.String(), res.frames)
 	}
+
+	// Verify GET /api/chats/:id exposes non-null metrics on the generated assistant message.
+	code, chatDetailRaw := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d", env.ts.URL, chatResp.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET chat status = %d: %s", code, chatDetailRaw)
+	}
+	var detail struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Metrics json.RawMessage `json:"metrics"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(chatDetailRaw, &detail); err != nil {
+		t.Fatalf("decode chat detail: %v", err)
+	}
+	if len(detail.Messages) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(detail.Messages))
+	}
+	if string(detail.Messages[0].Metrics) != "null" || string(detail.Messages[1].Metrics) != "null" {
+		t.Fatalf("expected null metrics on greeting/user, got %s / %s", detail.Messages[0].Metrics, detail.Messages[1].Metrics)
+	}
+	if len(detail.Messages[2].Metrics) == 0 || string(detail.Messages[2].Metrics) == "null" {
+		t.Fatalf("expected non-null metrics on generated assistant message, got %s", detail.Messages[2].Metrics)
+	}
 }
 
 func TestSwipeSelectAndEditMemoryInvalidation(t *testing.T) {

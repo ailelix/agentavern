@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"errors"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -24,18 +26,57 @@ func (s *Store) CreateAgentRun(ctx context.Context, run *model.AgentRun) error {
 	return s.db.WithContext(ctx).Create(run).Error
 }
 
+// AgentRunMetrics holds timing and cost metrics recorded for an AgentRun.
+type AgentRunMetrics struct {
+	TTFTMs       *int64
+	FirstTokenMs *int64
+	TPS          *float64
+	DurationMs   int64
+	CostUSD      *float64
+}
+
 // FinishAgentRun updates the status, error, steps, and token usage of an AgentRun.
 func (s *Store) FinishAgentRun(ctx context.Context, id uint64, status string, errMsg string, steps model.LongText, usage model.TokenUsage) error {
+	return s.FinishAgentRunWithMetrics(ctx, id, status, errMsg, steps, usage, AgentRunMetrics{})
+}
+
+// FinishAgentRunWithMetrics updates an AgentRun's final state and execution metrics.
+func (s *Store) FinishAgentRunWithMetrics(ctx context.Context, id uint64, status string, errMsg string, steps model.LongText, usage model.TokenUsage, m AgentRunMetrics) error {
 	return s.db.WithContext(ctx).
 		Model(&model.AgentRun{}).
 		Where("id = ?", id).
-		Select("status", "error", "steps", "usage").
+		Select("status", "error", "steps", "usage", "ttft_ms", "first_token_ms", "tps", "duration_ms", "cost_usd").
 		Updates(&model.AgentRun{
-			Status: status,
-			Error:  errMsg,
-			Steps:  steps,
-			Usage:  usage,
+			Status:       status,
+			Error:        errMsg,
+			Steps:        steps,
+			Usage:        usage,
+			TTFTMs:       m.TTFTMs,
+			FirstTokenMs: m.FirstTokenMs,
+			TPS:          m.TPS,
+			DurationMs:   m.DurationMs,
+			CostUSD:      m.CostUSD,
 		}).Error
+}
+
+// TurnRunForMessage returns the kind=turn AgentRun that produced an assistant message, or nil if none exists.
+func (s *Store) TurnRunForMessage(ctx context.Context, msg *model.Message) (*model.AgentRun, error) {
+	if msg == nil || msg.Role != "assistant" || msg.ParentID == nil {
+		return nil, nil
+	}
+	var run model.AgentRun
+	err := s.db.WithContext(ctx).
+		Where("chat_id = ? AND message_id = ? AND kind = ? AND created_at <= ?",
+			msg.ChatID, *msg.ParentID, "turn", msg.CreatedAt).
+		Order("id desc").
+		First(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &run, nil
 }
 
 // GetSetting reads a setting value by key.

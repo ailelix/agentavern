@@ -662,6 +662,8 @@ type turnContext struct {
 	target           *llm.Target
 	bgTarget         *llm.Target
 	bgPresetID       *uint64
+	profileID        *uint64
+	profileName      string
 	macros           prompt.Macros
 	maxSteps         int
 	maxContextTokens int
@@ -743,6 +745,14 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		return nil, fmt.Errorf("load state schema: %w", err)
 	}
 
+	var profID *uint64
+	var profName string
+	if mainProf.Profile != nil {
+		id := mainProf.Profile.ID
+		profID = &id
+		profName = mainProf.Profile.Name
+	}
+
 	return &turnContext{
 		chat:             chat,
 		char:             char,
@@ -754,6 +764,8 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		target:           mainProf.Target,
 		bgTarget:         bgProf.Target,
 		bgPresetID:       bgPresetID,
+		profileID:        profID,
+		profileName:      profName,
 		macros:           prompt.Macros{Char: char.Name, User: userName},
 		maxSteps:         maxSteps,
 		maxContextTokens: maxContextTokens,
@@ -915,6 +927,8 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			MaxContextTokens: tc.maxContextTokens,
 			ReviewEnabled:    tc.reviewEnabled,
 			Macros:           tc.macros,
+			ProfileID:        tc.profileID,
+			ProfileName:      tc.profileName,
 			Model:            tc.target.Model,
 			State:            ws,
 			StateView:        stateView,

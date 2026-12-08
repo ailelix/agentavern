@@ -105,7 +105,9 @@ func TestTurnScratchAndToolEvents(t *testing.T) {
 		Character:   ch,
 		Lore:        lore,
 		Branch:      branch,
-		Target:  conn,
+		Target:      conn,
+		ProfileName: "TestProfile",
+		Model:       conn.Model,
 		ParentMsgID: userMsg2.ID,
 		MaxSteps:    6,
 	}, func(ev Event) { events = append(events, ev) })
@@ -137,6 +139,9 @@ func TestTurnScratchAndToolEvents(t *testing.T) {
 	var run model.AgentRun
 	if err := db.Where("kind = ? AND message_id = ?", "turn", userMsg2.ID).First(&run).Error; err != nil {
 		t.Fatalf("query turn AgentRun: %v", err)
+	}
+	if run.ProfileName != "TestProfile" || run.Model != "gpt-test" || run.DurationMs < 0 {
+		t.Fatalf("expected ProfileName, Model, DurationMs on AgentRun, got %+v", run)
 	}
 	var runSteps turnRunSteps
 	if err := json.Unmarshal([]byte(run.Steps), &runSteps); err != nil {
