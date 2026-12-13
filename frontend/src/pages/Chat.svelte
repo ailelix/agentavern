@@ -16,7 +16,9 @@
 	import { api, ApiError, subscribeJobs } from '../lib/api.ts';
 	import { compatReport, type CompatReportSnapshot } from '../lib/compatReport.ts';
 	import {
+		captureMvuDataIfLoaded,
 		emitIfCompatLoaded,
+		emitMvuVariableUpdatesIfLoaded,
 		ensureCompatLoaded,
 		getLoadedCompat,
 		refreshCompatIfLoaded,
@@ -266,6 +268,23 @@
 		}
 	}
 
+	type CompatMessageRenderType = 'normal' | 'swipe' | 'regenerate';
+
+	async function emitMessagesRendered(
+		messages: ChatMessage[],
+		type: CompatMessageRenderType = 'normal'
+	): Promise<void> {
+		if (!getLoadedCompat()) return;
+		await tick();
+		for (const message of messages) {
+			if (message.role === 'user') {
+				await emitIfCompatLoaded('user_message_rendered', message.floor);
+			} else if (message.role === 'assistant') {
+				await emitIfCompatLoaded('character_message_rendered', message.floor, type);
+			}
+		}
+	}
+
 	function triggerFlash(text: string, msgId: number | null) {
 		if (!text) return;
 		flashText = text;
@@ -376,6 +395,9 @@
 		} finally {
 			loading = false;
 		}
+		if (chat?.id === targetChatId) {
+			await emitMessagesRendered(chat.messages);
+		}
 	}
 
 	onMount(() => {
@@ -449,10 +471,28 @@
 		endpoint: string,
 		body: unknown,
 		optimisticUserText?: string,
-		targetMsgForPolish?: ChatMessage
+		targetMsgForPolish?: ChatMessage,
+		requestedCompatType?: CompatMessageRenderType
 	) {
 		if (!chat || generating) return;
 		const chatId = chat.id;
+		const prevMessages = chat.messages;
+		const previousLastMessage = prevMessages[prevMessages.length - 1];
+		const optimisticUserFloor = optimisticUserText !== undefined ? prevMessages.length : null;
+		// MVU reports one update per AI floor; "before" is the state the turn started from.
+		const mvuBaseFloor = targetMsgForPolish?.floor ?? prevMessages.length - 1;
+		const turnStartMvu = mvuBaseFloor >= 0 ? captureMvuDataIfLoaded([mvuBaseFloor]) : null;
+		const generatedFloor =
+			targetMsgForPolish?.floor ??
+			(mode === 'send'
+				? prevMessages.length + 1
+				: mode === 'regenerate'
+					? previousLastMessage?.role === 'assistant'
+						? previousLastMessage.floor
+						: prevMessages.length
+					: null);
+		const compatRenderType: CompatMessageRenderType =
+			requestedCompatType ?? (mode === 'regenerate' ? 'regenerate' : 'normal');
 
 		generating = true;
 		streamMode = mode;
@@ -462,11 +502,12 @@
 			polishDraftText = targetMsgForPolish.content;
 		}
 		regenInPlaceId =
-			mode === 'regenerate' && lastMessage?.role === 'assistant' && lastMessage.floor > 0
-				? lastMessage.id
+			mode === 'regenerate' &&
+			previousLastMessage?.role === 'assistant' &&
+			previousLastMessage.floor > 0
+				? previousLastMessage.id
 				: null;
 
-		const prevMessages = chat.messages;
 		if (optimisticUserText !== undefined) {
 			const tempUser: ChatMessage = {
 				id: -Date.now(),
@@ -485,10 +526,13 @@
 
 		abortCtrl = new AbortController();
 		await scrollToBottom();
-		void emitIfCompatLoaded('generation_started', mode);
-		if (optimisticUserText !== undefined) {
-			void emitIfCompatLoaded('message_sent');
+		if (optimisticUserFloor !== null) {
+			await emitIfCompatLoaded('message_sent', optimisticUserFloor);
+			const optimisticUser = chat.messages[optimisticUserFloor];
+			if (optimisticUser) await emitMessagesRendered([optimisticUser]);
 		}
+		await emitIfCompatLoaded('generation_after_commands', compatRenderType, {}, false);
+		await emitIfCompatLoaded('generation_started', mode);
 
 		try {
 			await consumeChatSSE(endpoint, body, abortCtrl.signal, {
@@ -524,10 +568,15 @@
 					if (saved && flashText) {
 						flashMsgId = saved.id;
 					}
+					const mvuFloor = saved?.floor ?? generatedFloor;
+					const turnStartData = turnStartMvu?.[mvuBaseFloor];
+					const oldMvuData =
+						mvuFloor !== null && turnStartData ? { [mvuFloor]: turnStartData } : null;
 					const fresh = await api.getChat(chatId);
 					chat = fresh;
 					await refreshSidePanels(fresh);
 					await refreshCompatIfLoaded(fresh.id);
+					await emitMvuVariableUpdatesIfLoaded(oldMvuData);
 					await emitIfCompatLoaded('generation_ended', saved?.content ?? '');
 					await emitIfCompatLoaded(
 						'message_received',
@@ -536,6 +585,11 @@
 					resetStreamState();
 					regenInPlaceId = null;
 					await scrollToBottom();
+					const renderedMessage =
+						saved ?? fresh.messages.find((message) => message.floor === generatedFloor);
+					if (renderedMessage) {
+						await emitMessagesRendered([renderedMessage], compatRenderType);
+					}
 				},
 				onError: async (msg, receivedAnyEvent, status, code) => {
 					if (status === 409 && code === 'no_profile') {
@@ -586,13 +640,27 @@
 		void runSSEStream('send', `/api/chats/${chat.id}/send`, { text }, text);
 	}
 
-	function handleRegenerate() {
+	function handleRegenerate(type: 'swipe' | 'regenerate' = 'regenerate') {
 		if (!chat || generating || noProfile) return;
 		lastRetryAction = () => {
 			if (!chat) return;
-			void runSSEStream('regenerate', `/api/chats/${chat.id}/regenerate`, undefined);
+			void runSSEStream(
+				'regenerate',
+				`/api/chats/${chat.id}/regenerate`,
+				undefined,
+				undefined,
+				undefined,
+				type
+			);
 		};
-		void runSSEStream('regenerate', `/api/chats/${chat.id}/regenerate`, undefined);
+		void runSSEStream(
+			'regenerate',
+			`/api/chats/${chat.id}/regenerate`,
+			undefined,
+			undefined,
+			undefined,
+			type
+		);
 	}
 
 	function handlePolish(m: ChatMessage, mode: 'polish' | 'fix', instruction: string) {
@@ -608,12 +676,17 @@
 
 	async function switchSwipe(targetId: number) {
 		if (generating) return;
+		const floor = lastMessage?.floor;
+		const oldMvuData = floor === undefined ? null : captureMvuDataIfLoaded([floor]);
 		try {
 			const updated = await api.selectMessage(targetId);
 			chat = updated;
 			await refreshSidePanels(updated);
 			await refreshCompatIfLoaded(updated.id);
+			await emitMvuVariableUpdatesIfLoaded(oldMvuData);
 			await emitIfCompatLoaded('message_swiped', Math.max(0, updated.messages.length - 1));
+			const selected = updated.messages.find((message) => message.id === targetId);
+			if (selected) await emitMessagesRendered([selected], 'swipe');
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
 		}
@@ -629,7 +702,7 @@
 		if (!lastMessage || lastMessage.role !== 'assistant') return;
 		if (lastMessage.swipe.index >= lastMessage.swipe.total) {
 			// Right of the last swipe = generate a new one (not for the greeting).
-			if (lastMessage.floor > 0) handleRegenerate();
+			if (lastMessage.floor > 0) handleRegenerate('swipe');
 			return;
 		}
 		const target = lastMessage.swipe.siblings[lastMessage.swipe.index];
@@ -649,6 +722,7 @@
 			await refreshSidePanels(chat);
 			await refreshCompatIfLoaded(chat.id);
 			await emitIfCompatLoaded('message_edited', updated.floor);
+			await emitMessagesRendered([updated]);
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
 		} finally {
@@ -660,12 +734,17 @@
 		if (!chat || !deleteTarget) return;
 		const m = deleteTarget;
 		deleteTarget = null;
+		const affectedFloors = chat.messages
+			.filter((message) => message.floor >= m.floor)
+			.map((message) => message.floor);
+		const oldMvuData = captureMvuDataIfLoaded(affectedFloors);
 		try {
 			await api.deleteMessage(m.id);
 			const fresh = await api.getChat(chat.id);
 			chat = fresh;
 			await refreshSidePanels(fresh);
 			await refreshCompatIfLoaded(fresh.id);
+			await emitMvuVariableUpdatesIfLoaded(oldMvuData);
 			await emitIfCompatLoaded('message_deleted', m.floor);
 			toast('ok', t('common.deleted'));
 		} catch (err) {
@@ -674,8 +753,14 @@
 	}
 
 	async function branchMessage(m: ChatMessage) {
+		const affectedFloors = (chat?.messages ?? [])
+			.filter((message) => message.floor <= m.floor)
+			.map((message) => message.floor);
+		const oldMvuData = captureMvuDataIfLoaded(affectedFloors);
 		try {
 			const branched = await api.branchFromMessage(m.id);
+			await refreshCompatIfLoaded(branched.id);
+			await emitMvuVariableUpdatesIfLoaded(oldMvuData);
 			toast('ok', t('chat.branchCreated'));
 			navigate(`/chats/${branched.id}`);
 		} catch (err) {

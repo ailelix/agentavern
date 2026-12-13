@@ -3,8 +3,10 @@ export interface SlashExecContext {
 	setVar: (scope: 'chat' | 'global', name: string, value: unknown) => void;
 	getMessageVar: (path: string) => unknown;
 	setMessageVar: (path: string, value: unknown) => void;
+	deleteMessageVar: (path: string) => void;
 	echo: (text: string) => void;
 	send: (text: string) => Promise<void>;
+	sendAs: (name: string, text: string) => Promise<void>;
 	trigger: () => Promise<void>;
 	gen: (prompt: string) => Promise<string>;
 	genraw: (prompt: string) => Promise<string>;
@@ -35,8 +37,11 @@ const KNOWN_NAMED_KEYS: Record<string, Set<string>> = {
 	xbsetvar: new Set(['key']),
 	xbgetvar: new Set(['key']),
 	xbaddvar: new Set(['key']),
+	xbdelvar: new Set(['key']),
+	xbpushvar: new Set(['key']),
 	echo: new Set(['severity', 'title', 'timeout']),
 	send: new Set(['name', 'at']),
+	sendas: new Set(['name']),
 	gen: new Set(['prompt', 'as', 'lock', 'length', 'quiet']),
 	genraw: new Set(['prompt', 'as', 'lock', 'length', 'quiet', 'system']),
 	xbgen: new Set(['prompt', 'as', 'lock', 'length', 'quiet']),
@@ -342,6 +347,12 @@ export async function executeSlashCommand(
 				pipe = text;
 				break;
 			}
+			case 'sendas': {
+				const text = joinedOrPipe();
+				await ctx.sendAs(named.name ?? '', text);
+				pipe = text;
+				break;
+			}
 			case 'trigger': {
 				await ctx.trigger();
 				break;
@@ -393,6 +404,28 @@ export async function executeSlashCommand(
 						? positional.slice(1).join(' ')
 						: pipe;
 				const next = addValues(ctx.getMessageVar(path), delta);
+				ctx.setMessageVar(path, next);
+				pipe = stringifyVar(next);
+				break;
+			}
+			case 'xbdelvar': {
+				const path = named.key ?? positional[0] ?? '';
+				if (!path) break;
+				ctx.deleteMessageVar(path);
+				pipe = '';
+				break;
+			}
+			case 'xbpushvar': {
+				const path = named.key ?? positional[0] ?? '';
+				if (!path) break;
+				const rawVal = named.key
+					? positional.join(' ')
+					: positional.length > 1
+						? positional.slice(1).join(' ')
+						: pipe;
+				const current = ctx.getMessageVar(path);
+				const next = Array.isArray(current) ? [...current] : current == null ? [] : [current];
+				next.push(parseXbValue(rawVal));
 				ctx.setMessageVar(path, next);
 				pipe = stringifyVar(next);
 				break;

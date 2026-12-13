@@ -31,7 +31,7 @@
 		oncancelEdit: () => void;
 		ondelete: () => void;
 		onbranch: () => void;
-		onregenerate: () => void;
+		onregenerate: (type: 'swipe' | 'regenerate') => void;
 		onopenPrompt: (mode: 'polish' | 'fix') => void;
 		onsubmitPrompt: (mode: 'polish' | 'fix', instruction: string) => void;
 		oncancelPrompt: () => void;
@@ -97,7 +97,7 @@
 
 	function swipeNext() {
 		if (atLastSwipe) {
-			if (canRegenerateSwipe) onregenerate();
+			if (canRegenerateSwipe) onregenerate('swipe');
 			return;
 		}
 		onswitchSwipe(msg.swipe.siblings[msg.swipe.index]);
@@ -208,7 +208,7 @@
 						type="button"
 						class="act-btn"
 						title={t('chat.actionRegenerate')}
-						onclick={onregenerate}
+						onclick={() => onregenerate('regenerate')}
 					>
 						<Icon name="regenerate" size={14} />
 					</button>

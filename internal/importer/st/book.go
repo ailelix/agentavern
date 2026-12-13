@@ -137,17 +137,33 @@ type rawStandaloneBook struct {
 	Entries json.RawMessage `json:"entries"`
 }
 
+type rawStandaloneStrings []string
+
+func (s *rawStandaloneStrings) UnmarshalJSON(data []byte) error {
+	var values []string
+	if err := json.Unmarshal(data, &values); err == nil {
+		*s = values
+		return nil
+	}
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return fmt.Errorf("expected a string or string array: %w", err)
+	}
+	*s = rawStandaloneStrings{value}
+	return nil
+}
+
 type rawStandaloneEntry struct {
-	UID          int      `json:"uid"`
-	Key          []string `json:"key"`
-	KeySecondary []string `json:"keysecondary"`
-	Comment      string   `json:"comment"`
-	Content      string   `json:"content"`
-	Constant     bool     `json:"constant"`
-	Disable      bool     `json:"disable"`
-	Order        int      `json:"order"`
-	Position     int      `json:"position"`
-	Depth        *int     `json:"depth"`
+	UID          int                  `json:"uid"`
+	Key          rawStandaloneStrings `json:"key"`
+	KeySecondary rawStandaloneStrings `json:"keysecondary"`
+	Comment      rawStandaloneStrings `json:"comment"`
+	Content      string               `json:"content"`
+	Constant     bool                 `json:"constant"`
+	Disable      bool                 `json:"disable"`
+	Order        int                  `json:"order"`
+	Position     int                  `json:"position"`
+	Depth        *int                 `json:"depth"`
 }
 
 // ParseBook parses a standalone SillyTavern World Info JSON document.
@@ -188,12 +204,19 @@ func ParseBook(data []byte) (*Book, error) {
 		Entries: make([]BookEntry, 0, len(entries)),
 	}
 	for _, e := range entries {
+		var title string
+		for _, comment := range e.Comment {
+			if strings.TrimSpace(comment) != "" {
+				title = comment
+				break
+			}
+		}
 		book.Entries = append(book.Entries, BookEntry{
 			SourceUID:     e.UID,
-			Title:         e.Comment,
+			Title:         title,
 			Content:       e.Content,
-			Keys:          e.Key,
-			SecondaryKeys: e.KeySecondary,
+			Keys:          []string(e.Key),
+			SecondaryKeys: []string(e.KeySecondary),
 			Constant:      e.Constant,
 			Enabled:       !e.Disable,
 			Order:         e.Order,

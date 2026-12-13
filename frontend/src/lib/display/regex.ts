@@ -168,6 +168,28 @@ export function applySingleRegex(
 	});
 }
 
+/**
+ * Runs both-side rules (neither display- nor prompt-only) on the footer widget. The backend
+ * applies those rules to a reply when it is saved, but the widget is only appended at display
+ * time, so a status bar whose rule is both-side would otherwise never render.
+ */
+export function applyFooterWidgetRegexes(
+	rules: RegexScript[],
+	widget: string,
+	depth: number,
+	macros: DisplayMacros
+): string {
+	let out = widget;
+	for (const r of rules) {
+		if (r.disabled || r.display_only || r.prompt_only) continue;
+		if (!r.placement?.includes(2)) continue;
+		if (r.min_depth !== null && r.min_depth !== undefined && depth < r.min_depth) continue;
+		if (r.max_depth !== null && r.max_depth !== undefined && depth > r.max_depth) continue;
+		out = applySingleRegex(r, out, macros);
+	}
+	return out;
+}
+
 export function applyDisplayRegexes(
 	rules: RegexScript[],
 	text: string,

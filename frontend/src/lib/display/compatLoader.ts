@@ -1,3 +1,5 @@
+import type { MvuData } from '../../compat/mvu.ts';
+
 export interface ScriptButtonView {
 	name: string;
 	visible?: boolean;
@@ -8,6 +10,8 @@ export interface CompatGlobal {
 	setHooks?: (hooks: Record<string, unknown>) => void;
 	refreshCache?: (chatId?: number) => Promise<void>;
 	emitHostEvent?: (event: string, ...args: unknown[]) => Promise<void>;
+	captureMvuData?: (floors: number[]) => Record<number, MvuData>;
+	emitMvuVariableUpdates?: (oldData: Record<number, MvuData>) => Promise<void>;
 	getAllScriptButtons?: () => Array<{ scriptId: string; buttons: ScriptButtonView[] }>;
 	triggerScriptButton?: (ownerId: string, buttonName: string) => Promise<void>;
 	unregisterIframe?: (iframeId: string) => void;
@@ -36,6 +40,17 @@ export function getLoadedCompat(): CompatGlobal | null {
 
 export async function emitIfCompatLoaded(event: string, ...args: unknown[]): Promise<void> {
 	await loadedCompat?.emitHostEvent?.(event, ...args);
+}
+
+export function captureMvuDataIfLoaded(floors: number[]): Record<number, MvuData> | null {
+	return loadedCompat?.captureMvuData?.(floors) ?? null;
+}
+
+export async function emitMvuVariableUpdatesIfLoaded(
+	oldData: Record<number, MvuData> | null
+): Promise<void> {
+	if (oldData === null) return;
+	await loadedCompat?.emitMvuVariableUpdates?.(oldData);
 }
 
 export async function refreshCompatIfLoaded(chatId?: number): Promise<void> {

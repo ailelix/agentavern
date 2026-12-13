@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { RegexScript } from '../types.ts';
-import { applyDisplayRegexes, applySingleRegex, stripEJSTags } from './regex.ts';
+import {
+	applyDisplayRegexes,
+	applyFooterWidgetRegexes,
+	applySingleRegex,
+	stripEJSTags
+} from './regex.ts';
 import { extractIframeBlocks } from './split.ts';
 
 function makeRule(overrides: Partial<RegexScript>): RegexScript {
@@ -154,4 +159,19 @@ test('extractIframeBlocks: an inner fenced HTML document becomes a nested frame'
 	assert.equal(decoded, panel);
 	assert.ok(frames[0].code.includes('</iframe></div>'));
 	assert.ok(!frames[0].code.includes('```'));
+});
+
+test('footer widget: both-side rules render it, display- and prompt-only rules do not', () => {
+	const widget = '<StatusPlaceHolderImpl/>';
+	const both = makeRule({
+		find_regex: '/<StatusPlaceHolderImpl\\/>/g',
+		replace_string: '<div class="bar">HP 10</div>',
+		display_only: false,
+		prompt_only: false
+	});
+	assert.equal(applyFooterWidgetRegexes([both], widget, 0, macros), '<div class="bar">HP 10</div>');
+
+	const displayOnly = makeRule({ ...both, display_only: true });
+	const promptOnly = makeRule({ ...both, prompt_only: true });
+	assert.equal(applyFooterWidgetRegexes([displayOnly, promptOnly], widget, 0, macros), widget);
 });

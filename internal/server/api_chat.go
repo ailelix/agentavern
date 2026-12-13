@@ -977,7 +977,9 @@ func (s *Server) buildChatDisplay(ctx context.Context, char *model.Character, ch
 	var combined []model.RegexScript
 	for _, list := range [][]model.RegexScript{globalRx, presetRx, charRx} {
 		for _, r := range list {
-			if !r.Disabled && r.DisplayOnly {
+			// Both-side rules (neither display- nor prompt-only) were applied to the stored
+			// reply already; the frontend still needs them for the display-time footer widget.
+			if !r.Disabled && !r.PromptOnly {
 				combined = append(combined, r)
 			}
 		}

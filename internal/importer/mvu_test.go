@@ -182,3 +182,240 @@ func TestLooksLikeRuleIsConservative(t *testing.T) {
 		}
 	}
 }
+
+func TestDetectFooterWidget(t *testing.T) {
+	rule := func(find string) model.RegexScript {
+		return model.RegexScript{FindRegex: find, Placement: []int{2}}
+	}
+	standard := rule(`/<StatusPlaceHolderImpl\s*\/>/g`)
+	panel := rule(`/<MxUserSetupPanel\s*\/>/g`)
+
+	tests := []struct {
+		name    string
+		card    *st.Card
+		regexes []model.RegexScript
+		want    string
+	}{
+		{
+			name:    "standard tag need not occur in card text",
+			card:    &st.Card{SystemPrompt: "使用 stat_data 输出状态"},
+			regexes: []model.RegexScript{standard},
+			want:    "<StatusPlaceHolderImpl/>",
+		},
+		{
+			name:    "ordinary tag in model instructions",
+			card:    &st.Card{Description: "stat_data", PostHistoryInstructions: "结尾输出 <PartyStatus/>"},
+			regexes: []model.RegexScript{rule(`/<PartyStatus\s*\/>/g`)},
+			want:    "<PartyStatus/>",
+		},
+		{
+			name:    "greeting-only setup panel is excluded",
+			card:    &st.Card{SystemPrompt: "stat_data", FirstMes: "<MxUserSetupPanel/>"},
+			regexes: []model.RegexScript{panel},
+		},
+		{
+			name:    "standard tag wins over earlier candidates",
+			card:    &st.Card{SystemPrompt: "stat_data", FirstMes: "<MxUserSetupPanel/>"},
+			regexes: []model.RegexScript{panel, standard},
+			want:    "<StatusPlaceHolderImpl/>",
+		},
+		{
+			name:    "non-MVU card keeps a tag the model is told to output",
+			card:    &st.Card{SystemPrompt: "output <StatusPlaceHolderImpl/>"},
+			regexes: []model.RegexScript{standard},
+			want:    "<StatusPlaceHolderImpl/>",
+		},
+		{
+			name:    "non-MVU card needs the standard tag in its text",
+			card:    &st.Card{Description: "plain card"},
+			regexes: []model.RegexScript{standard},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := processCardMVU(tt.card, nil, tt.regexes).FooterWidget; got != tt.want {
+				t.Fatalf("FooterWidget = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMVUGreetingJSONPatch(t *testing.T) {
+	entries := []model.LoreEntry{{Title: "[InitVar]", Content: `{
+		"计数": [1, "counter"],
+		"列表": ["a", "b", "c", "$__META_EXTENSIBLE__$"],
+		"容器": {
+			"$meta": {"extensible": true},
+			"源/项~旧": 7,
+			"废弃": "x",
+			"待删": true
+		}
+	}`}}
+	card := &st.Card{FirstMes: `补丁开局
+<UpdateVariable>
+<Analysis>
+这些说明不参与解析：_.set(残缺
+</Analysis>
+<JSONPatch>[
+  {"op":"replace","path":"/计数","value":3},
+  {"op":"delta","path":"/计数","value":2},
+  {"op":"add","path":"/列表/1","value":"X"},
+  {"op":"insert","path":"/列表/-","value":"Y"},
+  {"op":"remove","path":"/容器/废弃"},
+  {"op":"move","from":"/容器/源~1项~0旧","path":"/容器/目标~1项~0新"}
+]</JSONPatch>
+_.insert('列表', 'Z');
+_.delete('容器', '待删');
+_.move('容器["目标/项~新"]', '容器.终值');
+</UpdateVariable>`}
+
+	res := processCardMVU(card, entries, nil)
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	data, schema := applyImportedGreeting(t, res, 0)
+
+	count, _, err := state.GetAt(data, schema, "计数")
+	if err != nil || count.Kind != state.KindNumber || count.Number != "5" {
+		t.Fatalf("count = %+v, err = %v; want 5", count, err)
+	}
+	rawCount, _ := data.Get("计数")
+	if len(rawCount.Array) != 2 || rawCount.Array[1].Str != "counter" {
+		t.Fatalf("described tuple was not preserved: %+v", rawCount)
+	}
+	list, _, err := state.GetAt(data, schema, "列表")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []string
+	for _, item := range list.Array {
+		items = append(items, item.Str)
+	}
+	if want := []string{"a", "X", "b", "c", "Y", "Z"}; !slices.Equal(items, want) {
+		t.Fatalf("list = %v, want %v", items, want)
+	}
+	container, _, err := state.GetAt(data, schema, "容器")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []string{"源/项~旧", "目标/项~新", "废弃", "待删"} {
+		if _, exists := container.Get(removed); exists {
+			t.Errorf("key %q should have been removed", removed)
+		}
+	}
+	moved, ok := container.Get("终值")
+	if !ok || moved.Kind != state.KindNumber || moved.Number != "7" {
+		t.Fatalf("moved value = %+v, present = %v; want 7", moved, ok)
+	}
+	if card.FirstMes != "补丁开局" {
+		t.Fatalf("greeting = %q, want only narrative", card.FirstMes)
+	}
+}
+
+func TestMVUGreetingCommandStringsPreserveTagText(t *testing.T) {
+	const value = `<Analysis>分析文字</Analysis> <JSONPatch>[{"op":"replace","path":"/文本","value":"错误"}]</JSONPatch> <initvar>文本: 错误</initvar>`
+	entries := []model.LoreEntry{{Title: "[InitVar]", Content: `{"文本":"原值"}`}}
+	card := &st.Card{FirstMes: `<UpdateVariable>
+_.set('文本', '` + value + `');
+</UpdateVariable>`}
+
+	res := processCardMVU(card, entries, nil)
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	data, schema := applyImportedGreeting(t, res, 0)
+	text, _, err := state.GetAt(data, schema, "文本")
+	if err != nil || text.Kind != state.KindString || text.Str != value {
+		t.Fatalf("text = %+v, err = %v; want literal %q", text, err, value)
+	}
+}
+
+func TestMVUGreetingInitVar(t *testing.T) {
+	entries := []model.LoreEntry{{Title: "[InitVar]", Content: `角色:
+  状态:
+    生命: [10, "health"]
+    心情: 平静
+  背包: [地图, 水壶, 绳索]
+不变: true
+`}}
+	card := &st.Card{
+		FirstMes: `YAML 开局
+<initvar>
+角色:
+  状态:
+    生命: 20
+  称号: 新手
+资料:
+  启用: true
+</initvar>`,
+		AltGreetings: []string{`JSON 开局
+<initvar>{"角色":{"状态":{"心情":"振奋"}},"计数":2}</initvar>`},
+	}
+
+	res := processCardMVU(card, entries, nil)
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	for _, greeting := range []int{0, 1} {
+		data, schema := applyImportedGreeting(t, res, greeting)
+		hp, _, err := state.GetAt(data, schema, "角色.状态.生命")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mood, _, err := state.GetAt(data, schema, "角色.状态.心情")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if greeting == 0 {
+			if hp.Number != "20" || mood.Str != "平静" {
+				t.Fatalf("YAML override left hp=%v mood=%q", hp.Number, mood.Str)
+			}
+			if _, exists := data.Get("不变"); !exists {
+				t.Fatal("deep merge removed an unrelated root key")
+			}
+			if inventory, _, err := state.GetAt(data, schema, "角色.背包"); err != nil || len(inventory.Array) != 3 {
+				t.Fatalf("inventory was not preserved: %+v, %v", inventory, err)
+			}
+			title, _, err := state.GetAt(data, schema, "角色.称号")
+			if err != nil || title.Str != "新手" {
+				t.Fatalf("new nested title = %+v, %v", title, err)
+			}
+			enabled, _, err := state.GetAt(data, schema, "资料.启用")
+			if err != nil || !enabled.Bool {
+				t.Fatalf("new object was not merged: %+v, %v", enabled, err)
+			}
+		} else {
+			if hp.Number != "10" || mood.Str != "振奋" {
+				t.Fatalf("JSON override left hp=%v mood=%q", hp.Number, mood.Str)
+			}
+			count, _, err := state.GetAt(data, schema, "计数")
+			if err != nil || count.Number != "2" {
+				t.Fatalf("new JSON count = %+v, %v", count, err)
+			}
+			if _, _, err := state.GetAt(data, schema, "角色.称号"); err == nil {
+				t.Fatal("one greeting's initvar leaked into another greeting")
+			}
+		}
+	}
+	if card.FirstMes != "YAML 开局" || card.AltGreetings[0] != "JSON 开局" {
+		t.Fatalf("initvar blocks not stripped: %q / %q", card.FirstMes, card.AltGreetings[0])
+	}
+}
+
+func applyImportedGreeting(t *testing.T, res mvuResult, greeting int) (*state.OrderedValue, state.Schema) {
+	t.Helper()
+	if res.StateTemplate == nil {
+		t.Fatal("StateTemplate is nil")
+	}
+	data, err := state.ParseJSON([]byte(res.StateTemplate.Initial))
+	if err != nil {
+		t.Fatalf("parse initial state: %v", err)
+	}
+	data, schema, results := state.Apply(data, res.StateTemplate.Schema, res.StateTemplate.GreetingOverrides[greeting])
+	for _, result := range results {
+		if !result.OK {
+			t.Fatalf("greeting %d override %+v failed: %s", greeting, result.Op, result.Message)
+		}
+	}
+	return data, schema
+}

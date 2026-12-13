@@ -8,6 +8,7 @@ function makeHarness() {
 	const msgVars: Record<string, unknown> = {};
 	const echoed: string[] = [];
 	const sent: string[] = [];
+	const sentAs: Array<{ name: string; text: string }> = [];
 	const unknowns: string[] = [];
 	let triggers = 0;
 
@@ -35,9 +36,24 @@ function makeHarness() {
 			}
 			cur[parts[parts.length - 1]] = value;
 		},
+		deleteMessageVar: (path) => {
+			const parts = path.split('.');
+			const leaf = parts.pop();
+			let cur: unknown = msgVars;
+			for (const part of parts) {
+				if (!cur || typeof cur !== 'object') return;
+				cur = (cur as Record<string, unknown>)[part];
+			}
+			if (leaf && cur && typeof cur === 'object' && !Array.isArray(cur)) {
+				delete (cur as Record<string, unknown>)[leaf];
+			}
+		},
 		echo: (text) => echoed.push(text),
 		send: async (text) => {
 			sent.push(text);
+		},
+		sendAs: async (name, text) => {
+			sentAs.push({ name, text });
 		},
 		trigger: async () => {
 			triggers++;
@@ -56,6 +72,7 @@ function makeHarness() {
 		msgVars,
 		echoed,
 		sent,
+		sentAs,
 		unknowns,
 		getTriggers: () => triggers
 	};
@@ -114,6 +131,21 @@ describe('executeSlashCommand', () => {
 		assert.equal(rawOut, 'raw:Alice');
 		assert.deepEqual(h.sent, ['raw:Alice']);
 		assert.equal(h.getTriggers(), 1);
+	});
+
+	it('supports sendas and deletes or pushes message variable paths', async () => {
+		const h = makeHarness();
+		h.msgVars.player = { inventory: ['药水'], obsolete: true };
+
+		const sent = await executeSlashCommand('/sendas name=记录者 "体力 已恢复"', h.ctx);
+		assert.equal(sent, '体力 已恢复');
+		assert.deepEqual(h.sentAs, [{ name: '记录者', text: '体力 已恢复' }]);
+		assert.deepEqual(h.sent, []);
+
+		const pushed = await executeSlashCommand('/xbpushvar player.inventory "钥匙"', h.ctx);
+		assert.equal(pushed, '["药水","钥匙"]');
+		await executeSlashCommand('/xbdelvar player.obsolete', h.ctx);
+		assert.deepEqual(h.msgVars, { player: { inventory: ['药水', '钥匙'] } });
 	});
 
 	it('reports unknown commands and preserves pipe', async () => {

@@ -1,7 +1,13 @@
 import DOMPurify from 'dompurify';
 import { escapeHtml } from '../markdown.ts';
 import type { RegexScript } from '../types.ts';
-import { applyDisplayMacros, applyDisplayRegexes, stripEJSTags, type DisplayMacros } from './regex.ts';
+import {
+	applyDisplayMacros,
+	applyDisplayRegexes,
+	applyFooterWidgetRegexes,
+	stripEJSTags,
+	type DisplayMacros
+} from './regex.ts';
 import { extractIframeBlocks, type ExtractedFrame } from './split.ts';
 
 export type DisplaySegment =
@@ -163,7 +169,13 @@ export function runDisplayPipeline(
 	// 2. Append footer_widget on completed AI messages
 	if (opts.role === 'assistant' && !opts.isStreaming && opts.footerWidget) {
 		if (!text.includes(opts.footerWidget)) {
-			text = text ? `${text}\n${opts.footerWidget}` : opts.footerWidget;
+			const widget = applyFooterWidgetRegexes(
+				opts.regexes,
+				opts.footerWidget,
+				opts.depth,
+				opts.macros
+			);
+			text = text ? `${text}\n${widget}` : widget;
 		}
 	}
 

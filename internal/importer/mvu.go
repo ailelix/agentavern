@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ailelix/AgenTavern/internal/importer/st"
@@ -15,6 +16,9 @@ import (
 
 var (
 	reUpdateVarBlock = regexp.MustCompile(`(?is)<UpdateVariable>([\s\S]*?)</UpdateVariable>`)
+	reJSONPatchBlock = regexp.MustCompile(`(?is)<JSONPatch>([\s\S]*?)</JSONPatch>`)
+	reInitVarBlock   = regexp.MustCompile(`(?is)<initvar>([\s\S]*?)</initvar>`)
+	reMVUCommand     = regexp.MustCompile(`(?s)^_\s*\.\s*(?:set|add|assign|remove|insert|delete|move|unset)\s*\(`)
 	reSelfClosingTag = regexp.MustCompile(`^<([A-Za-z][A-Za-z0-9_:-]*)(?:\\s\*|\s*)\\?/>$`)
 	rePairedTagEnds  = regexp.MustCompile(`^<([A-Za-z][A-Za-z0-9_:-]*)>[\s\S]*?<\\?/([A-Za-z][A-Za-z0-9_:-]*)>$`)
 	reJSRegexLiteral = regexp.MustCompile(`(?s)^/(.*)/([a-zA-Z]*)$`)
@@ -46,8 +50,7 @@ func processCardMVU(card *st.Card, entries []model.LoreEntry, regexes []model.Re
 	res.CardScripts = extractCardScripts(card.Extensions)
 
 	signals := detectMVUSignals(card, entries, res.CardScripts)
-	res.FooterWidget = detectFooterWidget(card, entries, regexes)
-
+	res.FooterWidget = detectFooterWidget(card, entries, regexes, len(signals) > 0)
 	if len(signals) == 0 {
 		return res
 	}
@@ -97,12 +100,14 @@ func processCardMVU(card *st.Card, entries []model.LoreEntry, regexes []model.Re
 
 	var schema state.Schema
 	var initialJSON string
+	greetingBase := state.NewObject()
 	if merged != nil {
 		clean, s, err := state.FromMVU(merged)
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("转换 MVU 状态失败: %v", err))
 		} else {
 			schema = s
+			greetingBase = clean
 			b, err := json.Marshal(clean)
 			if err != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("序列化 MVU 初始数据失败: %v", err))
@@ -154,10 +159,10 @@ func processCardMVU(card *st.Card, entries []model.LoreEntry, regexes []model.Re
 	// Step 3: Extract greeting <UpdateVariable> blocks into GreetingOverrides and strip them.
 	overrides := make(map[int][]state.PatchOp)
 	var warn []string
-	card.FirstMes, warn = extractGreetingOverrides(0, card.FirstMes, overrides)
+	card.FirstMes, warn = extractGreetingOverrides(0, card.FirstMes, overrides, greetingBase, &schema)
 	res.Warnings = append(res.Warnings, warn...)
 	for i := range card.AltGreetings {
-		card.AltGreetings[i], warn = extractGreetingOverrides(i+1, card.AltGreetings[i], overrides)
+		card.AltGreetings[i], warn = extractGreetingOverrides(i+1, card.AltGreetings[i], overrides, greetingBase, &schema)
 		res.Warnings = append(res.Warnings, warn...)
 	}
 
@@ -249,10 +254,14 @@ func detectMVUSignals(card *st.Card, entries []model.LoreEntry, scripts []model.
 	checkUpdateText := func(txt string) bool {
 		return strings.Contains(txt, "<UpdateVariable>") ||
 			strings.Contains(txt, "<JSONPatch>") ||
+			strings.Contains(txt, "<initvar>") ||
 			strings.Contains(txt, "_.set(") ||
 			strings.Contains(txt, "_.add(") ||
 			strings.Contains(txt, "_.assign(") ||
-			strings.Contains(txt, "_.remove(")
+			strings.Contains(txt, "_.remove(") ||
+			strings.Contains(txt, "_.insert(") ||
+			strings.Contains(txt, "_.delete(") ||
+			strings.Contains(txt, "_.move(")
 	}
 	if checkUpdateText(card.FirstMes) {
 		addSignal("update_variable_syntax")
@@ -317,13 +326,38 @@ func cardContainsText(card *st.Card, entries []model.LoreEntry, needle string) b
 	return false
 }
 
+func cardContainsModelOutputText(card *st.Card, entries []model.LoreEntry, needle string) bool {
+	texts := []string{
+		card.Description,
+		card.Personality,
+		card.Scenario,
+		card.MesExample,
+		card.SystemPrompt,
+		card.PostHistoryInstructions,
+	}
+	for _, text := range texts {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Title, needle) || strings.Contains(entry.Content, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func looksLikeOutputFormat(content string) bool {
 	return strings.Contains(content, "<UpdateVariable>") ||
 		strings.Contains(content, "<JSONPatch>") ||
 		strings.Contains(content, "_.set(") ||
 		strings.Contains(content, "_.add(") ||
 		strings.Contains(content, "_.assign(") ||
-		strings.Contains(content, "_.remove(")
+		strings.Contains(content, "_.remove(") ||
+		strings.Contains(content, "_.insert(") ||
+		strings.Contains(content, "_.delete(") ||
+		strings.Contains(content, "_.move(")
 }
 
 // looksLikeRule is deliberately conservative: a rule entry gets disabled, so a
@@ -433,50 +467,484 @@ func applyRuleToMatchingNodes(n *state.Node, prefix string, content string) {
 	}
 }
 
-func extractGreetingOverrides(idx int, text string, overrides map[int][]state.PatchOp) (string, []string) {
-	var warnings []string
-	var ops []state.PatchOp
+type greetingOverrideBuilder struct {
+	idx      int
+	data     *state.OrderedValue
+	schema   state.Schema
+	ops      []state.PatchOp
+	warnings []string
+}
 
+func (b *greetingOverrideBuilder) warn(format string, args ...any) {
+	b.warnings = append(b.warnings, fmt.Sprintf("开场白[%d]: %s", b.idx, fmt.Sprintf(format, args...)))
+}
+
+func (b *greetingOverrideBuilder) appendOne(op state.PatchOp) bool {
+	b.ops = append(b.ops, op)
+	data, schema, results := state.Apply(b.data, b.schema, []state.PatchOp{op})
+	b.data, b.schema = data, schema
+	return results[0].OK
+}
+
+func (b *greetingOverrideBuilder) addParsed(ops []state.PatchOp, warnings []string) {
+	for _, warning := range warnings {
+		b.warn("%s", warning)
+	}
+	for _, op := range ops {
+		if op.Op != "move" {
+			b.appendOne(op)
+			continue
+		}
+
+		var to string
+		if err := json.Unmarshal(op.Key, &to); err != nil {
+			b.warn("无法解析 _.move 的目标路径: %v", err)
+			continue
+		}
+		moved, _, err := state.GetAt(b.data, b.schema, op.Path)
+		if err != nil {
+			b.warn("无法转换 _.move(%q, %q): %v", op.Path, to, err)
+			continue
+		}
+		raw, err := moved.MarshalJSON()
+		if err != nil {
+			b.warn("无法转换 _.move(%q, %q): %v", op.Path, to, err)
+			continue
+		}
+		insert, err := makeInsertPatch(to, raw)
+		if err != nil {
+			b.warn("无法转换 _.move(%q, %q): %v", op.Path, to, err)
+			continue
+		}
+		if b.appendOne(state.PatchOp{Op: "remove", Path: op.Path}) {
+			b.appendOne(insert)
+		}
+	}
+}
+
+func (b *greetingOverrideBuilder) addInitVar(body string) error {
+	raw, err := state.ParseMVUData(body)
+	if err != nil {
+		return err
+	}
+	clean, overrideSchema, err := state.FromMVU(raw)
+	if err != nil {
+		return err
+	}
+	if clean.Kind != state.KindObject || overrideSchema.Root == nil {
+		return fmt.Errorf("initvar 根节点必须是对象")
+	}
+
+	var mergeValue func(path string, value *state.OrderedValue, valueNode *state.Node) error
+	mergeValue = func(path string, value *state.OrderedValue, valueNode *state.Node) error {
+		current, currentNode, err := state.GetAt(b.data, b.schema, path)
+		if err == nil && value.Kind == state.KindObject && current.Kind == state.KindObject {
+			// Mark all missing children before the first Apply clones the schema;
+			// otherwise a later sibling would mutate a stale node pointer.
+			if currentNode != nil {
+				for _, field := range value.Fields {
+					if _, exists := current.Get(field.Key); !exists {
+						currentNode.Extensible = true
+					}
+				}
+			}
+			for _, field := range value.Fields {
+				childNode := (*state.Node)(nil)
+				if valueNode != nil && valueNode.Properties != nil {
+					childNode = valueNode.Properties[field.Key]
+				}
+				if err := mergeValue(appendStatePath(path, field.Key), field.Value, childNode); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		// Replacing a described value follows _.set: update the value, not its
+		// description tuple. New described values retain their tuple verbatim.
+		if currentNode != nil && currentNode.Described && valueNode != nil && valueNode.Described && value.Kind == state.KindArray && len(value.Array) == 2 {
+			value = value.Array[0]
+		}
+		encoded, err := value.MarshalJSON()
+		if err != nil {
+			return err
+		}
+		b.appendOne(state.PatchOp{Op: "set", Path: path, Value: encoded})
+		return nil
+	}
+	return mergeValue("", clean, overrideSchema.Root)
+}
+
+func extractGreetingOverrides(idx int, text string, overrides map[int][]state.PatchOp, initial *state.OrderedValue, schema *state.Schema) (string, []string) {
+	builder := greetingOverrideBuilder{idx: idx, data: initial.Clone(), schema: schema.Clone()}
+	if builder.data == nil {
+		builder.data = state.NewObject()
+	}
+	if builder.schema.Root == nil {
+		builder.schema = state.Infer(builder.data)
+	}
+
+	// Mask update blocks before looking for standalone initvar blocks so tag
+	// text inside JS string literals is never mistaken for an initvar block.
+	var updateBodies []string
 	cleaned := reUpdateVarBlock.ReplaceAllStringFunc(text, func(block string) string {
 		sub := reUpdateVarBlock.FindStringSubmatch(block)
-		if len(sub) != 2 {
-			return ""
+		if len(sub) == 2 {
+			updateBodies = append(updateBodies, sub[1])
 		}
-		blockOps, blockWarns := parseUpdateVarStatements(sub[1])
-		ops = append(ops, blockOps...)
-		for _, w := range blockWarns {
-			warnings = append(warnings, fmt.Sprintf("开场白[%d]: %s", idx, w))
+		return ""
+	})
+	cleaned = reInitVarBlock.ReplaceAllStringFunc(cleaned, func(block string) string {
+		sub := reInitVarBlock.FindStringSubmatch(block)
+		if len(sub) == 2 {
+			if err := builder.addInitVar(sub[1]); err != nil {
+				builder.warn("无法解析 <initvar>: %v", err)
+			}
 		}
 		return ""
 	})
 
-	if len(ops) > 0 {
-		overrides[idx] = ops
+	// All initvar overlays precede all update commands, including overlays
+	// nested in an UpdateVariable block. This scan is JS-string/comment aware.
+	for i, body := range updateBodies {
+		updateBodies[i] = transformMVUBlocks(body, func(name, body string) (string, bool) {
+			if name != "initvar" {
+				return "", false
+			}
+			if err := builder.addInitVar(body); err != nil {
+				builder.warn("无法解析 <initvar>: %v", err)
+			}
+			return "", true
+		})
+	}
+	for _, body := range updateBodies {
+		builder.addParsed(parseUpdateVarStatements(body))
+	}
+
+	// Accept a patch block without an UpdateVariable wrapper as well.
+	cleaned = reJSONPatchBlock.ReplaceAllStringFunc(cleaned, func(block string) string {
+		builder.addParsed(parseUpdateVarStatements(block))
+		return ""
+	})
+
+	*schema = builder.schema
+	if len(builder.ops) > 0 {
+		overrides[idx] = builder.ops
 	}
 	if cleaned != text {
 		cleaned = strings.TrimRight(cleaned, "\r\n \t")
 	}
-	return cleaned, warnings
+	return cleaned, builder.warnings
+}
+
+// transformMVUBlocks replaces recognized tags only outside JS strings and
+// comments. Returning handled=false preserves the complete block verbatim.
+func transformMVUBlocks(src string, transform func(name, body string) (replacement string, handled bool)) string {
+	var out strings.Builder
+	last := 0
+	changed := false
+
+	for i := 0; i < len(src); {
+		switch src[i] {
+		case '\'', '"', '`':
+			quote := src[i]
+			i++
+			for i < len(src) {
+				if src[i] == '\\' {
+					i += 2
+					continue
+				}
+				if src[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		case '/':
+			if i+1 < len(src) && src[i+1] == '/' {
+				if end := strings.IndexByte(src[i+2:], '\n'); end >= 0 {
+					i += 2 + end
+				} else {
+					i = len(src)
+				}
+				continue
+			}
+			if i+1 < len(src) && src[i+1] == '*' {
+				if end := strings.Index(src[i+2:], "*/"); end >= 0 {
+					i += 2 + end + 2
+				} else {
+					i = len(src)
+				}
+				continue
+			}
+		case '<':
+			if name, bodyStart, ok := mvuBlockStart(src, i); ok {
+				if bodyEnd, blockEnd, ok := mvuBlockEnd(src, bodyStart, name); ok {
+					replacement, handled := transform(name, src[bodyStart:bodyEnd])
+					if handled {
+						if !changed {
+							out.Grow(len(src))
+							changed = true
+						}
+						out.WriteString(src[last:i])
+						out.WriteString(replacement)
+						last = blockEnd
+					}
+					i = blockEnd
+					continue
+				}
+			}
+		}
+		i++
+	}
+
+	if !changed {
+		return src
+	}
+	out.WriteString(src[last:])
+	return out.String()
+}
+
+func mvuBlockStart(src string, start int) (name string, bodyStart int, ok bool) {
+	for _, candidate := range [...]string{"Analysis", "Thinking", "Think", "JSONPatch", "initvar"} {
+		nameStart := start + 1
+		nameEnd := nameStart + len(candidate)
+		if nameEnd > len(src) || !strings.EqualFold(src[nameStart:nameEnd], candidate) {
+			continue
+		}
+		if nameEnd < len(src) && src[nameEnd] != '>' && !mvuTagSpace(src[nameEnd]) {
+			continue
+		}
+		end := strings.IndexByte(src[nameEnd:], '>')
+		if end < 0 {
+			return "", 0, false
+		}
+		return candidate, nameEnd + end + 1, true
+	}
+	return "", 0, false
+}
+
+func mvuBlockEnd(src string, bodyStart int, name string) (bodyEnd, blockEnd int, ok bool) {
+	for search := bodyStart; search < len(src); {
+		rel := strings.IndexByte(src[search:], '<')
+		if rel < 0 {
+			return 0, 0, false
+		}
+		start := search + rel
+		closeName := start + 2
+		nameEnd := closeName + len(name)
+		if nameEnd <= len(src) && start+1 < len(src) && src[start+1] == '/' && strings.EqualFold(src[closeName:nameEnd], name) {
+			end := nameEnd
+			for end < len(src) && mvuTagSpace(src[end]) {
+				end++
+			}
+			if end < len(src) && src[end] == '>' {
+				return start, end + 1, true
+			}
+		}
+		search = start + 1
+	}
+	return 0, 0, false
+}
+
+func mvuTagSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
 func parseUpdateVarStatements(body string) ([]state.PatchOp, []string) {
+	var patchBodies []string
+	body = transformMVUBlocks(body, func(name, body string) (string, bool) {
+		switch name {
+		case "Analysis", "Think", "Thinking":
+			return "", true
+		case "JSONPatch":
+			patchBodies = append(patchBodies, body)
+			return fmt.Sprintf("\n__agentavern_json_patch_%d__\n", len(patchBodies)-1), true
+		default:
+			return "", false
+		}
+	})
+
 	stmts := splitJSStatements(body)
 	var ops []state.PatchOp
 	var warnings []string
-
 	for _, stmt := range stmts {
 		stmt = strings.TrimSpace(stmt)
 		if stmt == "" {
 			continue
 		}
+		if strings.HasPrefix(stmt, "__agentavern_json_patch_") && strings.HasSuffix(stmt, "__") {
+			indexText := strings.TrimSuffix(strings.TrimPrefix(stmt, "__agentavern_json_patch_"), "__")
+			index, err := strconv.Atoi(indexText)
+			if err == nil && index >= 0 && index < len(patchBodies) {
+				patchOps, err := parseJSONPatch(patchBodies[index])
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("无法解析 <JSONPatch>: %v", err))
+				} else {
+					ops = append(ops, patchOps...)
+				}
+				continue
+			}
+		}
+
 		op, err := parseOneMVUCall(stmt)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("无法解析语句 %q: %v", stmt, err))
+			if reMVUCommand.MatchString(stmt) {
+				warnings = append(warnings, fmt.Sprintf("无法解析语句 %q: %v", stmt, err))
+			}
 			continue
 		}
 		ops = append(ops, op)
 	}
 	return ops, warnings
+}
+
+func parseJSONPatch(body string) ([]state.PatchOp, error) {
+	var rawOps []struct {
+		Op    string          `json:"op"`
+		Path  string          `json:"path"`
+		From  string          `json:"from"`
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(body), &rawOps); err != nil {
+		return nil, err
+	}
+
+	ops := make([]state.PatchOp, 0, len(rawOps))
+	for i, raw := range rawOps {
+		path, segments, err := parseJSONPointer(raw.Path)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 项 path: %w", i+1, err)
+		}
+		requireValue := func() error {
+			if len(raw.Value) == 0 {
+				return fmt.Errorf("第 %d 项 %q 缺少 value", i+1, raw.Op)
+			}
+			return nil
+		}
+
+		switch raw.Op {
+		case "replace":
+			if err := requireValue(); err != nil {
+				return nil, err
+			}
+			ops = append(ops, state.PatchOp{Op: "set", Path: path, Value: raw.Value})
+		case "delta":
+			if err := requireValue(); err != nil {
+				return nil, err
+			}
+			ops = append(ops, state.PatchOp{Op: "add", Path: path, Value: raw.Value})
+		case "add", "insert":
+			if err := requireValue(); err != nil {
+				return nil, err
+			}
+			op, err := insertPatchFromSegments(segments, raw.Value)
+			if err != nil {
+				return nil, fmt.Errorf("第 %d 项: %w", i+1, err)
+			}
+			ops = append(ops, op)
+		case "remove":
+			ops = append(ops, state.PatchOp{Op: "remove", Path: path})
+		case "move":
+			from, _, err := parseJSONPointer(raw.From)
+			if err != nil {
+				return nil, fmt.Errorf("第 %d 项 from: %w", i+1, err)
+			}
+			encodedTo, _ := json.Marshal(path)
+			ops = append(ops, state.PatchOp{Op: "move", Path: from, Key: encodedTo})
+		default:
+			return nil, fmt.Errorf("第 %d 项不支持操作 %q", i+1, raw.Op)
+		}
+	}
+	return ops, nil
+}
+
+func parseJSONPointer(path string) (string, []string, error) {
+	if path == "" {
+		return "", nil, nil
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "", nil, fmt.Errorf("JSON Pointer %q 必须为空或以 / 开头", path)
+	}
+	segments := strings.Split(path[1:], "/")
+	for i, segment := range segments {
+		segments[i] = strings.ReplaceAll(strings.ReplaceAll(segment, "~1", "/"), "~0", "~")
+	}
+	return statePathFromSegments(segments), segments, nil
+}
+
+func statePathFromSegments(segments []string) string {
+	var path strings.Builder
+	for _, segment := range segments {
+		path.WriteByte('[')
+		path.WriteString(strconv.Quote(segment))
+		path.WriteByte(']')
+	}
+	return path.String()
+}
+
+func appendStatePath(path, key string) string {
+	return path + "[" + strconv.Quote(key) + "]"
+}
+
+func insertPatchFromSegments(segments []string, value json.RawMessage) (state.PatchOp, error) {
+	if len(segments) == 0 {
+		return state.PatchOp{}, fmt.Errorf("add/insert 不支持根路径")
+	}
+	parent := statePathFromSegments(segments[:len(segments)-1])
+	if segments[len(segments)-1] == "-" {
+		return state.PatchOp{Op: "assign", Path: parent, Value: value}, nil
+	}
+	key, err := pointerKeyJSON(segments[len(segments)-1])
+	if err != nil {
+		return state.PatchOp{}, err
+	}
+	return state.PatchOp{Op: "assign", Path: parent, Key: key, Value: value}, nil
+}
+
+func pointerKeyJSON(key string) (json.RawMessage, error) {
+	if key != "-" && key != "" {
+		if index, err := strconv.Atoi(key); err == nil && strconv.Itoa(index) == key {
+			return json.RawMessage(key), nil
+		}
+	}
+	return json.Marshal(key)
+}
+
+func makeInsertPatch(path string, value json.RawMessage) (state.PatchOp, error) {
+	parent, key, err := splitMVUPath(path)
+	if err != nil {
+		return state.PatchOp{}, err
+	}
+	if string(key) == `"-"` {
+		key = nil
+	}
+	return state.PatchOp{Op: "assign", Path: parent, Key: key, Value: value}, nil
+}
+
+func splitMVUPath(path string) (string, json.RawMessage, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", nil, fmt.Errorf("目标路径不能为空")
+	}
+	if strings.HasSuffix(path, "]") {
+		open := strings.LastIndex(path, "[")
+		if open < 0 {
+			return "", nil, fmt.Errorf("目标路径 %q 缺少 '['", path)
+		}
+		key, err := argToRawJSON(path[open+1 : len(path)-1])
+		if err != nil {
+			return "", nil, err
+		}
+		return path[:open], key, nil
+	}
+	if dot := strings.LastIndex(path, "."); dot >= 0 {
+		key, _ := json.Marshal(path[dot+1:])
+		return path[:dot], key, nil
+	}
+	key, _ := json.Marshal(path)
+	return "", key, nil
 }
 
 func splitJSStatements(src string) []string {
@@ -559,7 +1027,7 @@ func splitJSStatements(src string) []string {
 
 func parseOneMVUCall(stmt string) (state.PatchOp, error) {
 	var opName string
-	for _, candidate := range []string{"set", "add", "assign", "remove"} {
+	for _, candidate := range []string{"set", "add", "assign", "remove", "insert", "delete", "move"} {
 		prefix := "_." + candidate + "("
 		if strings.HasPrefix(stmt, prefix) && strings.HasSuffix(stmt, ")") {
 			opName = candidate
@@ -613,7 +1081,8 @@ func parseOneMVUCall(stmt string) (state.PatchOp, error) {
 		}
 		op.Value = raw
 
-	case "assign":
+	case "assign", "insert":
+		op.Op = "assign"
 		switch len(args) {
 		case 2:
 			raw, err := argToRawJSON(args[1])
@@ -633,17 +1102,31 @@ func parseOneMVUCall(stmt string) (state.PatchOp, error) {
 			op.Key = keyRaw
 			op.Value = valRaw
 		default:
-			return state.PatchOp{}, fmt.Errorf("_.assign expects 2 or 3 args, got %d", len(args))
+			return state.PatchOp{}, fmt.Errorf("_.%s expects 2 or 3 args, got %d", opName, len(args))
 		}
 
-	case "remove":
-		if len(args) >= 2 {
+	case "remove", "delete":
+		op.Op = "remove"
+		if len(args) > 2 {
+			return state.PatchOp{}, fmt.Errorf("_.%s expects 1 or 2 args, got %d", opName, len(args))
+		}
+		if len(args) == 2 {
 			keyRaw, err := argToRawJSON(args[1])
 			if err != nil {
 				return state.PatchOp{}, err
 			}
 			op.Key = keyRaw
 		}
+
+	case "move":
+		if len(args) != 2 {
+			return state.PatchOp{}, fmt.Errorf("_.move expects 2 args, got %d", len(args))
+		}
+		to, err := state.ParseLoose(args[1])
+		if err != nil || to.Kind != state.KindString {
+			return state.PatchOp{}, fmt.Errorf("invalid destination path argument %q", args[1])
+		}
+		op.Key, _ = json.Marshal(to.Str)
 	}
 	return op, nil
 }
@@ -711,20 +1194,30 @@ func argToRawJSON(arg string) (json.RawMessage, error) {
 	return json.RawMessage(b), nil
 }
 
-func detectFooterWidget(card *st.Card, entries []model.LoreEntry, regexes []model.RegexScript) string {
+const standardFooterWidget = "<StatusPlaceHolderImpl/>"
+
+// detectFooterWidget finds the per-floor widget tag: a display regex on AI output whose find is a
+// literal tag. MVU appends <StatusPlaceHolderImpl/> to AI floors itself, so on MVU cards that tag
+// needs no mention in the card; any other tag must appear where the model is told to output it
+// (not only in greetings, which are one-off UI).
+func detectFooterWidget(card *st.Card, entries []model.LoreEntry, regexes []model.RegexScript, isMVU bool) string {
+	var fallback string
 	for _, r := range regexes {
-		if r.Disabled || !r.DisplayOnly || !slices.Contains(r.Placement, 2) {
+		if r.Disabled || r.PromptOnly || !slices.Contains(r.Placement, 2) {
 			continue
 		}
 		tag := extractLiteralTagFromRegex(r.FindRegex)
 		if tag == "" {
 			continue
 		}
-		if cardContainsText(card, entries, tag) {
+		if isMVU && tag == standardFooterWidget {
 			return tag
 		}
+		if fallback == "" && cardContainsModelOutputText(card, entries, tag) {
+			fallback = tag
+		}
 	}
-	return ""
+	return fallback
 }
 
 func extractLiteralTagFromRegex(findRegex string) string {

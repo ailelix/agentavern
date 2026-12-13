@@ -117,6 +117,71 @@ func TestParseCardFormats(t *testing.T) {
 	}
 }
 
+func TestParseBookStandaloneFlexibleStrings(t *testing.T) {
+	data := []byte(`{
+		"name":"Neutral book",
+		"entries":{
+			"10":{
+				"uid":10,
+				"comment":["", " \t ", "First title", "Ignored title"],
+				"key":"alpha",
+				"keysecondary":"beta",
+				"content":"First content",
+				"order":1
+			},
+			"20":{
+				"uid":20,
+				"comment":"Plain title",
+				"key":["gamma", "delta"],
+				"keysecondary":["epsilon"],
+				"content":"Second content",
+				"order":2
+			}
+		}
+	}`)
+
+	book, err := ParseBook(data)
+	if err != nil {
+		t.Fatalf("ParseBook: %v", err)
+	}
+	if book.Name != "Neutral book" {
+		t.Fatalf("Name = %q, want Neutral book", book.Name)
+	}
+	want := []struct {
+		title     string
+		keys      []string
+		secondary []string
+	}{
+		{title: "First title", keys: []string{"alpha"}, secondary: []string{"beta"}},
+		{title: "Plain title", keys: []string{"gamma", "delta"}, secondary: []string{"epsilon"}},
+	}
+	if len(book.Entries) != len(want) {
+		t.Fatalf("len(Entries) = %d, want %d", len(book.Entries), len(want))
+	}
+	for i, w := range want {
+		entry := book.Entries[i]
+		if entry.Title != w.title || !slices.Equal(entry.Keys, w.keys) || !slices.Equal(entry.SecondaryKeys, w.secondary) {
+			t.Errorf("Entries[%d] = title %q, keys %v, secondary %v; want %q, %v, %v", i, entry.Title, entry.Keys, entry.SecondaryKeys, w.title, w.keys, w.secondary)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		field string
+	}{
+		{name: "comment", field: `"comment":42`},
+		{name: "key", field: `"key":42`},
+		{name: "keysecondary", field: `"keysecondary":false`},
+	} {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			invalid := []byte(`{"entries":[{` + tc.field + `}]}`)
+			if _, err := ParseBook(invalid); err == nil {
+				t.Fatalf("ParseBook accepted non-string %s", tc.name)
+			}
+		})
+	}
+}
+
 func TestZoneOf(t *testing.T) {
 	cases := []struct {
 		name     string

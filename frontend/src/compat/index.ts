@@ -11,7 +11,7 @@ import {
 	setByPath
 } from './cache.ts';
 import { CompatEventBus, iframe_events, tavern_events, type EventListenerFn } from './events.ts';
-import { createMvuGlobal } from './mvu.ts';
+import { createMvuGlobal, MVU_EVENTS, type MvuData } from './mvu.ts';
 import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 import { wrapWithCompatProxy } from './proxy.ts';
 import { executeSlashCommand, type SlashExecContext } from './slash.ts';
@@ -105,6 +105,31 @@ class CompatHostRuntime implements CompatGlobal {
 
 	async emitHostEvent(event: string, ...args: unknown[]): Promise<void> {
 		await this.bus.emit(event, ...args);
+	}
+
+	private mvuDataAtFloor(floor: number): MvuData {
+		const stat = this.cache.getMessageStateData(floor);
+		return {
+			initialized_lorebooks: {},
+			stat_data: stat,
+			display_data: deepClone(stat),
+			delta_data: {}
+		};
+	}
+
+	captureMvuData(floors: number[]): Record<number, MvuData> {
+		const snapshots: Record<number, MvuData> = {};
+		for (const floor of floors) {
+			snapshots[floor] = this.mvuDataAtFloor(floor);
+		}
+		return snapshots;
+	}
+
+	async emitMvuVariableUpdates(oldData: Record<number, MvuData>): Promise<void> {
+		for (const [rawFloor, previous] of Object.entries(oldData)) {
+			const updated = this.mvuDataAtFloor(Number(rawFloor));
+			await this.bus.emit(MVU_EVENTS.VARIABLE_UPDATE_ENDED, updated, previous);
+		}
 	}
 
 	unregisterIframe = (iframeId: string): void => {
@@ -587,11 +612,20 @@ class CompatHostRuntime implements CompatGlobal {
 				setByPath(stat, path, value);
 				this.cache.setMessageStateData(targetFloor, stat);
 			},
+			deleteMessageVar: (path) => {
+				const targetFloor = boundFloor !== undefined ? boundFloor : 'latest';
+				const stat = this.cache.getMessageStateData(targetFloor);
+				deleteByPath(stat, path);
+				this.cache.setMessageStateData(targetFloor, stat);
+			},
 			echo: (text) => {
 				this.hooks.onToast?.('info', text);
 			},
 			send: async (text) => {
 				await this.createChatMessages([{ role: 'user', message: text }], { refresh: 'all' });
+			},
+			sendAs: async (_name, text) => {
+				await this.createChatMessages([{ role: 'assistant', message: text }], { refresh: 'all' });
 			},
 			trigger: async () => {
 				if (this.hooks.onTriggerTurn) {

@@ -8,6 +8,7 @@ export const tavern_events = {
 	MESSAGE_UPDATED: 'message_updated',
 	CHAT_CHANGED: 'chat_id_changed',
 	GENERATION_STARTED: 'generation_started',
+	GENERATION_AFTER_COMMANDS: 'generation_after_commands',
 	GENERATION_STOPPED: 'generation_stopped',
 	GENERATION_ENDED: 'generation_ended',
 	USER_MESSAGE_RENDERED: 'user_message_rendered',
