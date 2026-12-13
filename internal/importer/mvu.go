@@ -742,3 +742,9 @@ func extractLiteralTagFromRegex(findRegex string) string {
 	}
 	return ""
 }
+
+// ExtractScripts returns the 酒馆助手 scripts stored in a card's or preset's `extensions`
+// (`tavern_helper.scripts`, or the legacy `TavernHelper_scripts` array).
+func ExtractScripts(exts map[string]json.RawMessage) []model.CardScript {
+	return extractCardScripts(exts)
+}

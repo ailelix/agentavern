@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import EmptyState from '../components/EmptyState.svelte';
 	import Field from '../components/Field.svelte';
 	import Icon from '../components/Icon.svelte';
@@ -73,7 +74,7 @@
 		const targetId = id;
 		expandedId = null;
 		creatingEntry = false;
-		void load(targetId);
+		untrack(() => void load(targetId));
 	});
 
 	async function saveTitle() {
@@ -223,7 +224,9 @@
 				{:else}
 					<div class="title-block">
 						<h1>{lorebook.name}</h1>
-						<span class="muted usage">{t('lorebook.usedByChats', { count: lorebook.chat_count })}</span>
+						<span class="muted usage">
+							{t('lorebook.usedByChats', { count: lorebook.chat_count })}
+						</span>
 					</div>
 				{/if}
 			</div>

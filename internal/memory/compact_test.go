@@ -107,9 +107,7 @@ func TestCompactionHistoryReadAndBranchIsolation(t *testing.T) {
 	st, db, chatObj := setupMemoryTest(t)
 
 	// Tiny thresholds so compaction triggers cleanly on the first chunk (greet+u1+a1 = ~47),
-	// leaving Turn 2 + Turn 3 (~61 <= 50+15) in the raw window.
-	_ = st.PutSetting(ctx, store.SettingRawWindowTokens, "50")
-	_ = st.PutSetting(ctx, store.SettingCompactionChunkTokens, "15")
+	// leaving Turn 2 + Turn 3 (~61 <= 50+15) in the raw window (thresholds set on the compactor below).
 
 	// Append 3 full turns onto branch after greeting (#0 assistant).
 	appendTurn := func(userText, asstText string) (*model.Message, *model.Message) {
@@ -135,6 +133,7 @@ func TestCompactionHistoryReadAndBranchIsolation(t *testing.T) {
 		}
 		return streamTextOnce(fixedMemoryJSON("压缩摘要：在旧图书馆开启了密室探索。", 0, 2))
 	})
+	comp.KeepTokens, comp.ChunkTokens = 50, 15
 	if err := comp.MaybeCompact(ctx, chatObj.ID); err != nil {
 		t.Fatalf("MaybeCompact: %v", err)
 	}
@@ -214,8 +213,6 @@ func TestCompactionHistoryReadAndBranchIsolation(t *testing.T) {
 func TestCompactionJSONRetryAndDoubleFailure(t *testing.T) {
 	ctx := context.Background()
 	st, db, chatObj := setupMemoryTest(t)
-	_ = st.PutSetting(ctx, store.SettingRawWindowTokens, "12")
-	_ = st.PutSetting(ctx, store.SettingCompactionChunkTokens, "12")
 
 	ch, _ := st.GetChat(ctx, chatObj.ID)
 	u1 := &model.Message{ChatID: chatObj.ID, ParentID: ch.CurrentLeafID, Role: "user", Content: "一二三四五六七八九十", Status: "committed"}
@@ -233,6 +230,7 @@ func TestCompactionJSONRetryAndDoubleFailure(t *testing.T) {
 		failCalls.Add(1)
 		return streamTextOnce("NOT_JSON_AT_ALL")
 	})
+	failComp.KeepTokens, failComp.ChunkTokens = 12, 12
 	if err := failComp.MaybeCompact(ctx, chatObj.ID); err == nil {
 		t.Fatalf("expected error after double JSON parse failure")
 	}
@@ -263,6 +261,7 @@ func TestCompactionJSONRetryAndDoubleFailure(t *testing.T) {
 		}
 		return streamTextOnce(fixedMemoryJSON("重试成功摘要", 0, 2))
 	})
+	retryComp.KeepTokens, retryComp.ChunkTokens = 12, 12
 	if err := retryComp.MaybeCompact(ctx, chatObj.ID); err != nil {
 		t.Fatalf("MaybeCompact retry should succeed: %v", err)
 	}
@@ -277,14 +276,13 @@ func TestEveryReplyModePromotesPendingWithoutExtraLLM(t *testing.T) {
 	st, db, chatObj := setupMemoryTest(t)
 
 	_ = st.PutSetting(ctx, store.SettingMemoryUpdateMode, "every_reply")
-	_ = st.PutSetting(ctx, store.SettingRawWindowTokens, "18")
-	_ = st.PutSetting(ctx, store.SettingCompactionChunkTokens, "10")
 
 	var llmCalls atomic.Int32
 	comp := memory.NewCompactor(st, nil, func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		n := int(llmCalls.Add(1))
 		return streamTextOnce(fixedMemoryJSON("增量摘要 v"+strconv.Itoa(n), 0, n*2))
 	})
+	comp.KeepTokens, comp.ChunkTokens = 18, 10
 
 	// Turn 1: still below compaction threshold -> Pending created, active non-Pending memory absent.
 	ch, _ := st.GetChat(ctx, chatObj.ID)
@@ -345,9 +343,6 @@ func TestCompactionUsesProvidedPrompt(t *testing.T) {
 	ctx := context.Background()
 	st, _, chatObj := setupMemoryTest(t)
 
-	_ = st.PutSetting(ctx, store.SettingRawWindowTokens, "20")
-	_ = st.PutSetting(ctx, store.SettingCompactionChunkTokens, "10")
-
 	cur, _ := st.GetChat(ctx, chatObj.ID)
 	u1 := &model.Message{ChatID: chatObj.ID, ParentID: cur.CurrentLeafID, Role: "user", Content: model.LongText(strings.Repeat("对话内容", 20)), Status: "committed"}
 	_ = st.AppendMessage(ctx, u1)
@@ -366,6 +361,7 @@ func TestCompactionUsesProvidedPrompt(t *testing.T) {
 		}
 		return streamTextOnce(fixedMemoryJSON("custom", 0, 1))
 	})
+	comp.KeepTokens, comp.ChunkTokens = 20, 10
 	comp.SystemPrompt = customPrompt
 
 	if err := comp.MaybeCompact(ctx, chatObj.ID); err != nil {

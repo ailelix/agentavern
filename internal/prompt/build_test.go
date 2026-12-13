@@ -826,3 +826,13 @@ func TestPTTier4PlanBStripsEJSFromHistoryAndExcludesRenderEntries(t *testing.T) 
 		t.Fatalf("expected assistant EJS never executed, got %q err=%v", val, err)
 	}
 }
+
+func TestStripPresetDirectives(t *testing.T) {
+	in := "<<<|catgodml|menu:角色控制:😸情绪别太激烈>>>\n情绪不要太激烈 <<<| catgodml |enableMenu>>>"
+	if got, want := prompt.StripPresetDirectives(in), "\n情绪不要太激烈 "; got != want {
+		t.Fatalf("StripPresetDirectives = %q, want %q", got, want)
+	}
+	if got := prompt.StripPresetDirectives("a <<<|other|x>>> b"); got != "a <<<|other|x>>> b" {
+		t.Fatalf("non-catgodml markers must be kept, got %q", got)
+	}
+}

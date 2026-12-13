@@ -4,10 +4,11 @@
 	import Icon from '../components/Icon.svelte';
 	import Tabs from '../components/Tabs.svelte';
 	import ProfileSheet from './models/ProfileSheet.svelte';
+	import ProviderModels from './models/ProviderModels.svelte';
 	import ProviderSheet from './models/ProviderSheet.svelte';
 	import { t } from '../i18n/index.ts';
 	import { api, ApiError } from '../lib/api.ts';
-	import type { ModelProfile, PresetItem, Provider, ProviderTestResult } from '../lib/types.ts';
+	import type { ModelProfile, PresetItem, Provider, ProviderModelItem } from '../lib/types.ts';
 	import { loadSettings, settingsStore } from '../stores/settings.svelte.ts';
 	import { toast } from '../stores/toast.svelte.ts';
 
@@ -24,8 +25,9 @@
 	let providerSheetOpen = $state(false);
 	let editingProvider = $state<Provider | null>(null);
 
-	let testingIds = $state<Record<number, boolean>>({});
-	let testResults = $state<Record<number, ProviderTestResult>>({});
+	let refreshingIds = $state<Record<number, boolean>>({});
+	let providerModels = $state<Record<number, ProviderModelItem[]>>({});
+	let expandedProv = $state<number | null>(null);
 
 	const tabItems = $derived([
 		{ id: 'profiles', label: t('models.tabProfiles'), count: profiles.length },
@@ -70,23 +72,38 @@
 		}
 	}
 
-	async function testProvider(prov: Provider) {
-		testingIds = { ...testingIds, [prov.id]: true };
+	async function loadProviderModels(provId: number) {
 		try {
-			const res = await api.testProvider(prov.id);
-			testResults = { ...testResults, [prov.id]: res };
+			providerModels = { ...providerModels, [provId]: await api.listProviderModels(provId) };
 		} catch (err) {
-			testResults = {
-				...testResults,
-				[prov.id]: {
-					ok: false,
-					latency_ms: 0,
-					error: err instanceof ApiError ? err.message : t('common.loadFailed')
-				}
-			};
-		} finally {
-			testingIds = { ...testingIds, [prov.id]: false };
+			toast('error', err instanceof ApiError ? err.message : t('common.loadFailed'));
 		}
+	}
+
+	function toggleProvider(provId: number) {
+		expandedProv = expandedProv === provId ? null : provId;
+		if (expandedProv !== null && !providerModels[provId]) void loadProviderModels(provId);
+	}
+
+	async function refreshModels(prov: Provider) {
+		refreshingIds = { ...refreshingIds, [prov.id]: true };
+		try {
+			const list = await api.refreshProviderModels(prov.id);
+			providerModels = { ...providerModels, [prov.id]: list };
+			toast('ok', t('models.refreshedModels', { count: list.length }));
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.loadFailed'));
+		} finally {
+			refreshingIds = { ...refreshingIds, [prov.id]: false };
+		}
+	}
+
+	function updateModel(provId: number, next: ProviderModelItem) {
+		const list = providerModels[provId] ?? [];
+		providerModels = {
+			...providerModels,
+			[provId]: list.map((m) => (m.id === next.id ? next : m))
+		};
 	}
 </script>
 
@@ -168,38 +185,66 @@
 	{:else}
 		<div class="list">
 			{#each providers as prov (prov.id)}
-				{@const tr = testResults[prov.id]}
-				<div class="prov-row">
-					<button
-						type="button"
-						class="prov-main"
-						onclick={() => {
-							editingProvider = prov;
-							providerSheetOpen = true;
-						}}
-					>
-						<div class="row-title">
-							<span class="name">{prov.name}</span>
-							<span class="badge">{prov.type}</span>
-							<span class="badge">{prov.source || t('models.sourceCustom')}</span>
-							<span class="badge" class:ok-badge={prov.has_key}>
-								{prov.has_key ? t('models.keySet') : t('models.keyUnset')}
-							</span>
-						</div>
-						<div class="row-sub muted">{prov.base_url || '—'}</div>
-						{#if tr}
-							<div class="test-res" class:ok={tr.ok} class:err={!tr.ok}>
-								{tr.ok ? t('models.testOk', { ms: tr.latency_ms }) : tr.error}
+				{@const models = providerModels[prov.id]}
+				<div class="prov-block">
+					<div class="prov-row">
+						<button
+							type="button"
+							class="expand-btn"
+							aria-expanded={expandedProv === prov.id}
+							aria-label={prov.name}
+							onclick={() => toggleProvider(prov.id)}
+						>
+							<Icon name={expandedProv === prov.id ? 'chevron-down' : 'chevron-right'} size={14} />
+						</button>
+						<button type="button" class="prov-main" onclick={() => toggleProvider(prov.id)}>
+							<div class="row-title">
+								<span class="name">{prov.name}</span>
+								<span class="badge">{prov.type}</span>
+								<span class="badge">{prov.source || t('models.sourceCustom')}</span>
+								<span class="badge" class:ok-badge={prov.has_key}>
+									{prov.has_key ? t('models.keySet') : t('models.keyUnset')}
+								</span>
+								{#if models}
+									<span class="muted count">
+										{t('models.modelCount', { count: models.length })}
+									</span>
+								{/if}
 							</div>
+							<div class="row-sub muted">{prov.base_url || '—'}</div>
+						</button>
+						<button
+							type="button"
+							class="icon-btn"
+							title={t('models.refreshModels')}
+							disabled={refreshingIds[prov.id]}
+							onclick={() => refreshModels(prov)}
+						>
+							<span class:spin={refreshingIds[prov.id]}><Icon name="regenerate" size={15} /></span>
+						</button>
+						<button
+							type="button"
+							class="icon-btn"
+							title={t('models.editProvider')}
+							onclick={() => {
+								editingProvider = prov;
+								providerSheetOpen = true;
+							}}
+						>
+							<Icon name="edit" size={15} />
+						</button>
+					</div>
+					{#if expandedProv === prov.id}
+						{#if models}
+							<ProviderModels
+								providerId={prov.id}
+								{models}
+								onchange={(next) => updateModel(prov.id, next)}
+							/>
+						{:else}
+							<p class="muted loading-models">{t('common.loading')}</p>
 						{/if}
-					</button>
-					<button
-						type="button"
-						disabled={testingIds[prov.id]}
-						onclick={() => testProvider(prov)}
-					>
-						{testingIds[prov.id] ? t('models.testing') : t('models.test')}
-					</button>
+					{/if}
 				</div>
 			{/each}
 		</div>
@@ -237,6 +282,8 @@
 			providers = providers.map((p) => (p.id === saved.id ? saved : p));
 		} else {
 			providers = [...providers, saved];
+			expandedProv = saved.id;
+			void refreshModels(saved);
 		}
 	}}
 	ondeleted={(id) => {
@@ -280,12 +327,49 @@
 		background: var(--surface);
 	}
 
+	.prov-block {
+		border-bottom: 1px solid var(--line);
+	}
+
 	.prov-row {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		border-bottom: 1px solid var(--line);
+		gap: 4px;
 		padding: 4px 0;
+	}
+
+	.expand-btn,
+	.icon-btn {
+		border-color: transparent;
+		background: transparent;
+		color: var(--muted);
+		padding: 5px;
+		flex-shrink: 0;
+	}
+
+	.icon-btn:hover,
+	.expand-btn:hover {
+		color: var(--text);
+	}
+
+	.spin {
+		display: inline-flex;
+		animation: spin 0.9s linear infinite;
+	}
+
+	@keyframes spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+
+	.count {
+		font-size: 12px;
+	}
+
+	.loading-models {
+		margin: 0 0 10px 30px;
+		font-size: 12.5px;
 	}
 
 	.prov-main {
@@ -346,17 +430,5 @@
 	.badge.ok-badge {
 		border-color: var(--ok);
 		color: var(--ok);
-	}
-
-	.test-res {
-		font-size: 12px;
-	}
-
-	.test-res.ok {
-		color: var(--ok);
-	}
-
-	.test-res.err {
-		color: var(--danger);
 	}
 </style>

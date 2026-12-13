@@ -10,9 +10,11 @@
 		onclose: () => void;
 		children: Snippet;
 		footer?: Snippet;
+		/** Wider dialog for dense content such as run details. */
+		wide?: boolean;
 	}
 
-	let { open, title, onclose, children, footer }: Props = $props();
+	let { open, title, onclose, children, footer, wide = false }: Props = $props();
 	let dialogEl: HTMLElement | undefined = $state();
 
 	$effect(() => {
@@ -44,6 +46,7 @@
 		<div
 			bind:this={dialogEl}
 			class="modal"
+			class:wide
 			role="dialog"
 			aria-modal="true"
 			aria-label={title}
@@ -89,6 +92,10 @@
 		display: flex;
 		flex-direction: column;
 		outline: none;
+	}
+
+	.modal.wide {
+		max-width: 860px;
 	}
 
 	.modal-head {

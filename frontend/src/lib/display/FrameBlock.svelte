@@ -127,32 +127,57 @@ window.addEventListener('unhandledrejection', function(e) {
 	);
 
 	let resizeObs: ResizeObserver | null = null;
+	let observedDoc: Document | null = null;
+	// The iframe element must use the same color-scheme as the card's document, otherwise the
+	// browser paints an opaque (white) canvas behind it instead of letting the chat show through.
+	let frameScheme = $state('normal');
 
+	function syncHeight() {
+		const doc = iframeEl?.contentDocument;
+		if (!doc) return;
+		const next = Math.max(
+			50,
+			Math.ceil(Math.max(doc.body?.scrollHeight ?? 0, doc.documentElement?.offsetHeight ?? 0))
+		);
+		if (next !== heightPx) heightPx = next;
+	}
+
+	// Sizes the frame to the card's document and follows its changes. Runs once the card's DOM
+	// is parsed, not on `load`: `load` waits for every image, font and CDN script (and nested
+	// frame), and one blocked host would leave the card squashed at the minimum height.
 	function attachResizeObserver() {
 		if (!iframeEl) return;
-		if (resizeObs) {
-			resizeObs.disconnect();
-			resizeObs = null;
-		}
 		try {
 			const doc = iframeEl.contentDocument;
-			if (!doc || !doc.body) return;
-			const syncHeight = () => {
-				if (!iframeEl || !iframeEl.contentDocument) return;
-				const b = iframeEl.contentDocument.body;
-				const d = iframeEl.contentDocument.documentElement;
-				const next = Math.max(50, Math.ceil(Math.max(b?.scrollHeight ?? 0, d?.offsetHeight ?? 0)));
-				if (next !== heightPx) {
-					heightPx = next;
-				}
-			};
+			if (!doc || !doc.body || doc.URL !== 'about:srcdoc') return;
+			if (doc !== observedDoc) {
+				resizeObs?.disconnect();
+				observedDoc = doc;
+				frameScheme =
+					iframeEl.contentWindow?.getComputedStyle(doc.documentElement).colorScheme || 'normal';
+				resizeObs = new ResizeObserver(() => syncHeight());
+				resizeObs.observe(doc.body);
+			}
 			syncHeight();
-			resizeObs = new ResizeObserver(() => syncHeight());
-			resizeObs.observe(doc.body);
 		} catch {
 			// Cross-origin URL iframe cannot access contentDocument.
 		}
 	}
+
+	$effect(() => {
+		if (!iframeEl || !srcdocValue) return;
+		const started = Date.now();
+		const timer = setInterval(() => {
+			const doc = iframeEl?.contentDocument;
+			if (doc && doc.URL === 'about:srcdoc' && doc.readyState !== 'loading') {
+				attachResizeObserver();
+				clearInterval(timer);
+			} else if (Date.now() - started > 30000) {
+				clearInterval(timer);
+			}
+		}, 100);
+		return () => clearInterval(timer);
+	});
 
 	onMount(() => {
 		if (frame.kind === 'html') {
@@ -163,10 +188,9 @@ window.addEventListener('unhandledrejection', function(e) {
 	});
 
 	onDestroy(() => {
-		if (resizeObs) {
-			resizeObs.disconnect();
-			resizeObs = null;
-		}
+		resizeObs?.disconnect();
+		resizeObs = null;
+		observedDoc = null;
 	});
 
 	$effect(() => {
@@ -204,7 +228,7 @@ window.addEventListener('unhandledrejection', function(e) {
 		srcdoc={srcdocValue}
 		title={`楼层 #${floor} 前端卡片`}
 		class="card-frame"
-		style={`height: ${heightPx}px;`}
+		style={`height: ${heightPx}px; color-scheme: ${frameScheme};`}
 		onload={attachResizeObserver}
 	></iframe>
 {:else}

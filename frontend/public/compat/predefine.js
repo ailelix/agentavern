@@ -251,7 +251,105 @@
 		}
 	}
 
+	/*
+	 * A card can embed another complete HTML document (e.g. a preset's option panel inside a
+	 * character's message skin). The display pipeline turns such inner documents into
+	 * <iframe data-at-nested="<base64>">; fill them in here — including copies the card makes
+	 * by cloning innerHTML — size them to their content, and let them reach the app's composer
+	 * through `window.parent.document.getElementById('send_textarea')` as they would in a
+	 * top-level card frame.
+	 */
+	function installNestedFrames() {
+		var HOST_IDS = { send_textarea: 1, send_but: 1, send_form: 1 };
+		var nativeGetById = document.getElementById;
+		document.getElementById = function (id) {
+			var el = nativeGetById.call(document, id);
+			if (el || !HOST_IDS[id]) return el;
+			try {
+				return window.top.document.getElementById(id);
+			} catch (_) {
+				return el;
+			}
+		};
+
+		function decode(b64) {
+			var bin = atob(b64);
+			var bytes = new Uint8Array(bin.length);
+			for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+			return new TextDecoder().decode(bytes);
+		}
+
+		function fit(frame) {
+			try {
+				var d = frame.contentDocument;
+				if (!d || !d.body) return;
+				var h = Math.ceil(Math.max(d.body.scrollHeight, d.documentElement.offsetHeight));
+				if (h > 0) frame.style.height = h + 'px';
+			} catch (_) {}
+		}
+
+		function hydrate(frame) {
+			if (frame.__atNested) return;
+			var src = frame.getAttribute('data-at-nested');
+			if (!src) return;
+			frame.__atNested = true;
+			try {
+				var doc = frame.contentDocument;
+				doc.open();
+				doc.write(decode(src));
+				doc.close();
+				// Same rule as the app's card frames: matching color-scheme keeps the frame transparent.
+				var scheme = frame.contentWindow.getComputedStyle(doc.documentElement).colorScheme;
+				frame.style.colorScheme = scheme || 'normal';
+				fit(frame);
+				if (typeof ResizeObserver === 'function' && doc.body) {
+					new ResizeObserver(function () {
+						fit(frame);
+					}).observe(doc.body);
+				}
+			} catch (err) {
+				frame.__atNested = false;
+				console.warn('[AgenTavern] nested frame failed', err);
+			}
+		}
+
+		function scan(root) {
+			if (!root || root.nodeType !== 1) return;
+			if (root.tagName === 'IFRAME') {
+				hydrate(root);
+				return;
+			}
+			var list = root.querySelectorAll('iframe[data-at-nested]');
+			for (var i = 0; i < list.length; i++) hydrate(list[i]);
+		}
+
+		new MutationObserver(function (records) {
+			for (var r = 0; r < records.length; r++) {
+				var added = records[r].addedNodes;
+				for (var n = 0; n < added.length; n++) scan(added[n]);
+			}
+		}).observe(document.documentElement, { childList: true, subtree: true });
+		if (document.readyState === 'loading') {
+			document.addEventListener('DOMContentLoaded', function () {
+				scan(document.documentElement);
+			});
+		} else {
+			scan(document.documentElement);
+		}
+
+		// Inner documents written for a top-level card frame report their height this way.
+		window.addEventListener('message', function (e) {
+			var data = e.data;
+			if (!data || data.type !== 'resizeIframe' || typeof data.height !== 'number') return;
+			var list = document.querySelectorAll('iframe[data-at-nested]');
+			for (var i = 0; i < list.length; i++) {
+				if (list[i].contentWindow === e.source) list[i].style.height = Math.ceil(data.height) + 'px';
+			}
+		});
+	}
+
 	installFixedViewportAdapter();
+	installNestedFrames();
 
 	if (typeof parentCompat.createIframeBindings === 'function') {
 		var bindings = parentCompat.createIframeBindings({

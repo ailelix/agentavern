@@ -427,9 +427,15 @@ func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {
 	a1 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: model.LongText(strings.Repeat("早", 120)), Status: "committed"}
 	_ = st.AppendMessage(ctx, a1)
 
-	// Measure base context size (prefix + greeting + current turn) by setting max_context_tokens
-	// tighter than total with u1+a1, forcing u1+a1 to be dropped temporarily from ③.
-	_ = st.PutSetting(ctx, store.SettingMaxContextTokens, "300")
+	// Measure base context size (prefix + greeting + current turn) by overriding the chat model's
+	// context window tighter than total with u1+a1, forcing u1+a1 to be dropped temporarily from ③.
+	profs, _ := st.ListProfiles(ctx)
+	ctxWindow := 300
+	for _, p := range profs {
+		if _, err := st.PatchProviderModel(ctx, p.ProviderID, p.ModelID, store.ProviderModelPatch{Context: &ctxWindow}); err != nil {
+			t.Fatalf("PatchProviderModel: %v", err)
+		}
+	}
 
 	var capturedMsgs []llm.Message
 	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {

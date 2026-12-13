@@ -11,14 +11,11 @@ import (
 )
 
 const (
-	SettingDefaultProfile        = "default_profile_id"
-	SettingBackgroundProfile     = "background_profile_id"
-	SettingAppearance            = "appearance"
-	SettingRawWindowTokens       = "raw_window_tokens"
-	SettingCompactionChunkTokens = "compaction_chunk_tokens"
-	SettingMemoryUpdateMode      = "memory_update_mode"
-	SettingMaxContextTokens      = "max_context_tokens"
-	SettingRenderDepth           = "render_depth"
+	SettingDefaultProfile    = "default_profile_id"
+	SettingBackgroundProfile = "background_profile_id"
+	SettingAppearance        = "appearance"
+	SettingMemoryUpdateMode  = "memory_update_mode"
+	SettingRenderDepth       = "render_depth"
 )
 
 // CreateAgentRun creates a new AgentRun record.

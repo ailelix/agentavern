@@ -141,6 +141,9 @@ func (s *Store) DeleteProvider(ctx context.Context, id uint64) error {
 		if count > 0 {
 			return ErrProviderInUse
 		}
+		if err := tx.Where("provider_id = ?", id).Delete(&model.ProviderModel{}).Error; err != nil {
+			return err
+		}
 		return tx.Delete(&model.Provider{}, id).Error
 	})
 }

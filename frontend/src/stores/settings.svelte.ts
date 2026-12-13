@@ -2,11 +2,15 @@ import { api } from '../lib/api.ts';
 import type { Appearance, AppearanceStats, Settings } from '../lib/types.ts';
 import { applyTheme } from '../theme.ts';
 
+/** Max width of the chat column in px; 0 = fill the available width. */
+export const CHAT_WIDTHS = [720, 900, 1200, 0];
+
 export const DEFAULT_APPEARANCE: Appearance = {
 	accent: '#D9A25B',
 	fontSize: 14,
 	avatarShape: 'circle',
 	processDisplay: 'compact',
+	chatWidth: 900,
 	stats: {
 		profile: false,
 		chars: true,
@@ -33,10 +37,7 @@ export const settingsStore: {
 	data: {
 		default_profile_id: null,
 		background_profile_id: null,
-		raw_window_tokens: 16000,
-		compaction_chunk_tokens: 6000,
 		memory_update_mode: 'compaction',
-		max_context_tokens: null,
 		render_depth: 5,
 		appearance: {}
 	}
@@ -62,6 +63,10 @@ function mergeAppearance(raw?: Partial<Appearance> | null): Appearance {
 			src.processDisplay === 'compact' || src.processDisplay === 'detailed'
 				? src.processDisplay
 				: DEFAULT_APPEARANCE.processDisplay,
+		chatWidth:
+			typeof src.chatWidth === 'number' && CHAT_WIDTHS.includes(src.chatWidth)
+				? src.chatWidth
+				: DEFAULT_APPEARANCE.chatWidth,
 		stats
 	};
 }
@@ -71,6 +76,7 @@ function syncAppearanceState(next: Appearance) {
 	appearance.fontSize = next.fontSize;
 	appearance.avatarShape = next.avatarShape;
 	appearance.processDisplay = next.processDisplay;
+	appearance.chatWidth = next.chatWidth;
 	appearance.stats.profile = next.stats.profile;
 	appearance.stats.chars = next.stats.chars;
 	appearance.stats.duration = next.stats.duration;
@@ -99,6 +105,7 @@ export interface AppearancePatch {
 	fontSize?: number;
 	avatarShape?: Appearance['avatarShape'];
 	processDisplay?: Appearance['processDisplay'];
+	chatWidth?: number;
 	stats?: Partial<AppearanceStats>;
 }
 
@@ -108,6 +115,7 @@ export function saveAppearance(patch: AppearancePatch) {
 		fontSize: patch.fontSize ?? appearance.fontSize,
 		avatarShape: patch.avatarShape ?? appearance.avatarShape,
 		processDisplay: patch.processDisplay ?? appearance.processDisplay,
+		chatWidth: patch.chatWidth ?? appearance.chatWidth,
 		stats: {
 			...appearance.stats,
 			...(patch.stats ?? {})
@@ -125,6 +133,7 @@ export function saveAppearance(patch: AppearancePatch) {
 			fontSize: appearance.fontSize,
 			avatarShape: appearance.avatarShape,
 			processDisplay: appearance.processDisplay,
+			chatWidth: appearance.chatWidth,
 			stats: { ...appearance.stats }
 		};
 		void api.putSettings({ appearance: snapshot }).then((updated) => {

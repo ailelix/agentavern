@@ -52,14 +52,13 @@
 </script>
 
 {#if items.length > 0}
-	<div class="stats-line muted">{items.join(' · ')}</div>
+	<span class="stats-line muted">{items.join(' · ')}</span>
 {/if}
 
 <style>
 	.stats-line {
 		font-size: 11.5px;
 		line-height: 1.4;
-		margin-top: 6px;
 		word-break: break-word;
 	}
 </style>

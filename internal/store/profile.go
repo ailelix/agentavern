@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -30,30 +31,33 @@ type ProfilePatch struct {
 	StateExtractorEnabled *bool
 }
 
-// CreateProfile persists a new ModelProfile.
-// If default_profile_id is unset, the newly created profile automatically becomes the default.
+// CreateProfile persists a new ModelProfile. A profile with a background preset becomes the
+// background profile if none is set; any other profile becomes the default if none is set.
 func (s *Store) CreateProfile(ctx context.Context, p *model.ModelProfile) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(p).Error; err != nil {
 			return err
 		}
-		var defSetting model.Setting
-		err := tx.Where("key = ?", SettingDefaultProfile).First(&defSetting).Error
-		if err == gorm.ErrRecordNotFound || (err == nil && strings.TrimSpace(defSetting.Value) == "") {
-			st := model.Setting{
-				Key:   SettingDefaultProfile,
-				Value: strconv.FormatUint(p.ID, 10),
+		key := SettingDefaultProfile
+		if p.PresetID != nil {
+			var pr model.Preset
+			if err := tx.Select("kind").First(&pr, *p.PresetID).Error; err == nil && pr.Kind == "background" {
+				key = SettingBackgroundProfile
 			}
-			if err := tx.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "key"}},
-				DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
-			}).Create(&st).Error; err != nil {
-				return err
-			}
-		} else if err != nil {
+		}
+		var cur model.Setting
+		err := tx.Where("key = ?", key).First(&cur).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		return nil
+		if err == nil && strings.TrimSpace(cur.Value) != "" {
+			return nil
+		}
+		st := model.Setting{Key: key, Value: strconv.FormatUint(p.ID, 10)}
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "key"}},
+			DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+		}).Create(&st).Error
 	})
 }
 

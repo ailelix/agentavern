@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import RegexList from '../../components/RegexList.svelte';
 	import Toggle from '../../components/Toggle.svelte';
 	import { t } from '../../i18n/index.ts';
@@ -49,15 +50,13 @@
 	$effect(() => {
 		const charId = character.id;
 		const hasTpl = character.state_template !== null;
-		void loadTemplate(charId, hasTpl);
+		untrack(() => void loadTemplate(charId, hasTpl));
 	});
 
 	async function toggleScript(sc: CardScriptSummary) {
 		try {
 			const updated = await api.patchCardScript(sc.id, !sc.enabled);
-			character.card_scripts = character.card_scripts.map((x) =>
-				x.id === sc.id ? updated : x
-			);
+			character.card_scripts = character.card_scripts.map((x) => (x.id === sc.id ? updated : x));
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
 		}

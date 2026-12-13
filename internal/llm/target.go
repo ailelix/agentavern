@@ -72,6 +72,36 @@ func Resolve(p *model.Provider, prof *model.ModelProfile, cm *model.CatalogModel
 	return t
 }
 
+// ResolveModel is Resolve with the user's per-model overrides (pm, may be nil) applied over the
+// catalog entry (cm, may be nil). Without a catalog entry only the output cap and prices
+// are taken from pm, so capability checks (temperature, reasoning effort) stay permissive.
+func ResolveModel(p *model.Provider, prof *model.ModelProfile, cm *model.CatalogModel, pm *model.ProviderModel) *Target {
+	if p == nil || prof == nil {
+		return nil
+	}
+	if cm != nil {
+		return Resolve(p, prof, pm.Effective(cm, prof.ModelID))
+	}
+	t := Resolve(p, prof, nil)
+	if pm == nil {
+		return t
+	}
+	eff := pm.Effective(nil, prof.ModelID)
+	if eff.Output > 0 && t.MaxOutputTokens != nil && *t.MaxOutputTokens > eff.Output {
+		capped := eff.Output
+		t.MaxOutputTokens = &capped
+	}
+	if eff.CostInput != nil || eff.CostOutput != nil || eff.CostCacheRead != nil || eff.CostCacheWrite != nil {
+		t.Pricing = &Pricing{
+			Input:      copyFloatPtr(eff.CostInput),
+			Output:     copyFloatPtr(eff.CostOutput),
+			CacheRead:  copyFloatPtr(eff.CostCacheRead),
+			CacheWrite: copyFloatPtr(eff.CostCacheWrite),
+		}
+	}
+	return t
+}
+
 func copyFloatPtr(v *float64) *float64 {
 	if v == nil {
 		return nil

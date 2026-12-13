@@ -8,6 +8,7 @@
 		ChatListItem,
 		ChatLorebook,
 		LorebookItem,
+		ModelProfile,
 		Persona
 	} from '../../../lib/types.ts';
 	import { navigate } from '../../../router.svelte.ts';
@@ -15,6 +16,7 @@
 
 	interface Props {
 		chat: ChatDetail;
+		profiles: ModelProfile[];
 		personas: Persona[];
 		allLorebooks: LorebookItem[];
 		chatLorebooks: ChatLorebook[];
@@ -26,6 +28,7 @@
 
 	let {
 		chat,
+		profiles,
 		personas,
 		allLorebooks,
 		chatLorebooks,
@@ -47,15 +50,29 @@
 		allLorebooks.filter((lb) => !chatLorebooks.some((bound) => bound.id === lb.id))
 	);
 
-	async function saveTitle(e: SubmitEvent) {
-		e.preventDefault();
+	async function saveTitle() {
 		const trimmed = titleDraft.trim();
-		if (!trimmed || trimmed === chat.title) return;
+		if (!trimmed || trimmed === chat.title) {
+			titleDraft = chat.title;
+			return;
+		}
 		busy = true;
 		try {
 			await api.patchChat(chat.id, { title: trimmed });
 			onchatUpdated(await api.getChat(chat.id));
 			toast('ok', t('common.saved'));
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function changeProfile(raw: string) {
+		busy = true;
+		try {
+			await api.patchChat(chat.id, { profile_id: raw ? Number(raw) : null });
+			onchatUpdated(await api.getChat(chat.id));
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
 		} finally {
@@ -124,16 +141,33 @@
 </script>
 
 <div class="panel-inner">
-	<form class="sec" onsubmit={saveTitle}>
+	<section class="sec">
 		<Field label={t('panel.chatTitleLabel')}>
-			<div class="inline-row">
-				<input type="text" bind:value={titleDraft} required />
-				<button type="submit" disabled={busy || titleDraft.trim() === chat.title}>
-					{t('common.save')}
-				</button>
-			</div>
+			<input
+				type="text"
+				bind:value={titleDraft}
+				onchange={saveTitle}
+				onkeydown={(e) => {
+					if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+				}}
+			/>
 		</Field>
-	</form>
+	</section>
+
+	<section class="sec">
+		<Field label={t('panel.profileLabel')}>
+			<select
+				value={chat.profile_id ? String(chat.profile_id) : ''}
+				disabled={busy}
+				onchange={(e) => changeProfile((e.currentTarget as HTMLSelectElement).value)}
+			>
+				<option value="">{t('panel.followDefaultProfile')}</option>
+				{#each profiles as p (p.id)}
+					<option value={String(p.id)}>{p.name}</option>
+				{/each}
+			</select>
+		</Field>
+	</section>
 
 	<section class="sec">
 		<Field label={t('panel.personaLabel')}>
@@ -263,7 +297,6 @@
 		align-items: center;
 	}
 
-	.inline-row input,
 	.inline-row select {
 		flex: 1;
 		min-width: 0;

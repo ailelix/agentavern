@@ -126,6 +126,8 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 
 	api.GET("/presets", s.listPresets)
 	api.GET("/presets/:id/entries", s.listPresetEntries)
+	api.GET("/presets/:id/scripts", s.listPresetScripts)
+	api.GET("/presets/:id/st-settings", s.presetSTSettings)
 	api.POST("/presets/:id/entries", s.createPresetEntry)
 	api.PATCH("/preset-entries/:id", s.patchPresetEntry)
 	api.DELETE("/preset-entries/:id", s.deletePresetEntry)
@@ -148,8 +150,9 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.POST("/providers", s.createProvider)
 	api.PATCH("/providers/:id", s.patchProvider)
 	api.DELETE("/providers/:id", s.deleteProvider)
-	api.POST("/providers/:id/test", s.testProvider)
 	api.GET("/providers/:id/models", s.listProviderModels)
+	api.POST("/providers/:id/models/refresh", s.refreshProviderModels)
+	api.PATCH("/providers/:id/models", s.patchProviderModel)
 
 	api.GET("/profiles", s.listProfiles)
 	api.POST("/profiles", s.createProfile)

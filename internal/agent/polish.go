@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
@@ -19,8 +20,14 @@ import (
 
 const (
 	polishMaxSteps    = 8
-	defaultPolishInst = "请润色上面这条回复的文笔、节奏和细节描写，保持原本人设、事实与剧情走向不变。请用 read_draft / edit_draft 修改后调用 commit_draft 提交。"
+	defaultPolishInst = "请润色上面这条回复的文笔、节奏和细节描写，保持原本人设、事实与剧情走向不变。"
+	fixInstPrefix     = "请按下面的修改意见修改上面这条回复，只改需要改的部分，其余内容保持不变。"
+	draftToolsHint    = "局部修改请用 edit_draft 逐处替换，改完调用 commit_draft；如果需要大段重写，不要调用工具，直接输出完整的新正文，它会整体替换原文。"
 )
+
+// rewriteMinRatio is how long (relative to the original) a tool-free final answer must be
+// to count as a full rewrite rather than a stray remark like "好的，已修改".
+const rewriteMinRatio = 0.3
 
 // PolishInput supplies the context needed to run /polish or /fix on an existing assistant message.
 type PolishInput struct {
@@ -89,7 +96,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	var inst string
 	if mode == "fix" {
 		kind = "fix"
-		inst = rawInst
+		inst = fixInstPrefix + "\n\n修改意见：" + rawInst
 	} else {
 		inst = defaultPolishInst
 		if rawInst != "" {
@@ -100,7 +107,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	original := string(in.TargetMsg.Content)
 	draft := original
 
-	userPrompt := fmt.Sprintf("%s\n\n当前正文：\n%s", inst, original)
+	userPrompt := fmt.Sprintf("%s\n%s\n\n当前正文：\n%s", inst, draftToolsHint, original)
 	promptBase := in.Branch
 	if in.PromptBranch != nil {
 		promptBase = in.PromptBranch
@@ -159,7 +166,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	}
 
 	res, err := consumeLoopEvents(evCh, emit, consumeOpts{
-		forwardText: false,
+		forwardText: true,
 		forwardTool: true,
 	})
 	if err != nil {
@@ -169,6 +176,11 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	if ctx.Err() != nil {
 		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, res.reasoning, ctx.Err(), emit)
 		return
+	}
+
+	if len(edits) == 0 && isFullRewrite(res.finalDraft, original) {
+		draft = strings.TrimSpace(res.finalDraft)
+		edits = append(edits, polishEdit{Old: original, New: draft})
 	}
 
 	aiRules := prompt.Select(in.Regex, 2, false)
@@ -195,6 +207,15 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		Message: &updated,
 		Usage:   res.usage,
 	})
+}
+
+// isFullRewrite reports whether a tool-free final answer is a replacement body for original.
+func isFullRewrite(final, original string) bool {
+	final = strings.TrimSpace(final)
+	if final == "" {
+		return false
+	}
+	return float64(utf8.RuneCountInString(final)) >= rewriteMinRatio*float64(utf8.RuneCountInString(original))
 }
 
 func finishFailedPolish(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, apiKey, original string, edits []polishEdit, reasoning string, err error, emit func(Event)) {

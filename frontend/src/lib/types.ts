@@ -68,6 +68,36 @@ export interface CardScriptFull extends CardScriptSummary {
 	buttons: Array<{ name: string; visible?: boolean }>;
 }
 
+export interface PresetScript {
+	key: string;
+	name: string;
+	content: string;
+	enabled: boolean;
+	buttons: Array<{ name: string; visible?: boolean }>;
+}
+
+export interface STPrompt {
+	identifier: string;
+	name: string;
+	content: string;
+	role: string;
+	system_prompt: boolean;
+	marker: boolean;
+	injection_position: number;
+	injection_depth: number;
+	/** Our PresetEntry ID, used to save toggles made by scripts. */
+	at_entry_id: number;
+}
+
+export interface STChatCompletionSettings {
+	preset_settings_openai: string;
+	prompts: STPrompt[];
+	prompt_order: Array<{
+		character_id: number;
+		order: Array<{ identifier: string; enabled: boolean }>;
+	}>;
+}
+
 export interface RawStatePayload {
 	data: Record<string, unknown>;
 	schema: unknown;
@@ -264,12 +294,6 @@ export interface Provider {
 	has_key: boolean;
 }
 
-export interface ProviderTestResult {
-	ok: boolean;
-	latency_ms: number;
-	error: string;
-}
-
 export interface CatalogModel {
 	provider_id: string;
 	model_id: string;
@@ -288,9 +312,21 @@ export interface CatalogModel {
 	cost_cache_write: number | null;
 }
 
+export interface ProviderModelOverrides {
+	context: number | null;
+	output: number | null;
+	cost_input: number | null;
+	cost_output: number | null;
+	cost_cache_read: number | null;
+	cost_cache_write: number | null;
+}
+
 export interface ProviderModelItem {
 	id: string;
+	/** Catalog entry merged with the user's overrides. */
 	catalog: CatalogModel | null;
+	/** Only present for cached provider models. */
+	overrides?: ProviderModelOverrides;
 }
 
 export interface CatalogStatus {
@@ -335,16 +371,15 @@ export interface Appearance {
 	fontSize: number;
 	avatarShape: 'circle' | 'square' | 'hidden';
 	processDisplay: 'compact' | 'detailed';
+	/** Max width of the chat column in px; 0 = fill the available width. */
+	chatWidth: number;
 	stats: AppearanceStats;
 }
 
 export interface Settings {
 	default_profile_id: number | null;
 	background_profile_id: number | null;
-	raw_window_tokens: number;
-	compaction_chunk_tokens: number;
 	memory_update_mode: 'compaction' | 'every_reply';
-	max_context_tokens: number | null;
 	render_depth: number;
 	appearance: Partial<Appearance>;
 }

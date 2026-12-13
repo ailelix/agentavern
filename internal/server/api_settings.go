@@ -17,43 +17,30 @@ import (
 var allowedSettingsKeys = []string{
 	store.SettingDefaultProfile,
 	store.SettingBackgroundProfile,
-	store.SettingRawWindowTokens,
-	store.SettingCompactionChunkTokens,
 	store.SettingMemoryUpdateMode,
-	store.SettingMaxContextTokens,
 	store.SettingRenderDepth,
 	store.SettingAppearance,
 }
 
 type settingsDTO struct {
-	DefaultProfileID      *uint64         `json:"default_profile_id"`
-	BackgroundProfileID   *uint64         `json:"background_profile_id"`
-	RawWindowTokens       int             `json:"raw_window_tokens"`
-	CompactionChunkTokens int             `json:"compaction_chunk_tokens"`
-	MemoryUpdateMode      string          `json:"memory_update_mode"`
-	MaxContextTokens      *int            `json:"max_context_tokens"`
-	RenderDepth           int             `json:"render_depth"`
-	Appearance            json.RawMessage `json:"appearance"`
+	DefaultProfileID    *uint64         `json:"default_profile_id"`
+	BackgroundProfileID *uint64         `json:"background_profile_id"`
+	MemoryUpdateMode    string          `json:"memory_update_mode"`
+	RenderDepth         int             `json:"render_depth"`
+	Appearance          json.RawMessage `json:"appearance"`
 }
 
 func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
-	var maxCtx *int
-	if v := parsePositiveIntOr(m[store.SettingMaxContextTokens], 0); v > 0 {
-		maxCtx = &v
-	}
 	appearance := json.RawMessage(`{}`)
 	if raw := strings.TrimSpace(m[store.SettingAppearance]); raw != "" && json.Valid([]byte(raw)) {
 		appearance = json.RawMessage(raw)
 	}
 	dto := settingsDTO{
-		DefaultProfileID:      parseOptionalUint(m[store.SettingDefaultProfile]),
-		BackgroundProfileID:   parseOptionalUint(m[store.SettingBackgroundProfile]),
-		RawWindowTokens:       parsePositiveIntOr(m[store.SettingRawWindowTokens], memory.DefaultRawWindowTokens),
-		CompactionChunkTokens: parsePositiveIntOr(m[store.SettingCompactionChunkTokens], memory.DefaultCompactionChunkTokens),
-		MemoryUpdateMode:      memory.DefaultMemoryUpdateMode,
-		MaxContextTokens:      maxCtx,
-		RenderDepth:           parsePositiveIntOr(m[store.SettingRenderDepth], 5),
-		Appearance:            appearance,
+		DefaultProfileID:    parseOptionalUint(m[store.SettingDefaultProfile]),
+		BackgroundProfileID: parseOptionalUint(m[store.SettingBackgroundProfile]),
+		MemoryUpdateMode:    memory.DefaultMemoryUpdateMode,
+		RenderDepth:         parsePositiveIntOr(m[store.SettingRenderDepth], 5),
+		Appearance:          appearance,
 	}
 	if strings.TrimSpace(m[store.SettingMemoryUpdateMode]) == "every_reply" {
 		dto.MemoryUpdateMode = "every_reply"
@@ -148,15 +135,6 @@ func (s *Server) validateSettingValue(ctx context.Context, key string, val any) 
 		}
 		return strconv.FormatUint(id, 10), nil
 
-	case store.SettingRawWindowTokens:
-		return validateIntSetting(key, val, 1000, 500000)
-	case store.SettingCompactionChunkTokens:
-		return validateIntSetting(key, val, 500, 200000)
-	case store.SettingMaxContextTokens:
-		if val == nil || val == "" {
-			return "", nil
-		}
-		return validateIntSetting(key, val, 2000, 2000000)
 	case store.SettingRenderDepth:
 		return validateIntSetting(key, val, 1, 9999)
 

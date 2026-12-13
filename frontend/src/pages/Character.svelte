@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import Icon from '../components/Icon.svelte';
 	import Tabs from '../components/Tabs.svelte';
 	import NotFound from './NotFound.svelte';
@@ -8,12 +9,7 @@
 	import RegexStateTab from './character/RegexStateTab.svelte';
 	import { t } from '../i18n/index.ts';
 	import { api, ApiError } from '../lib/api.ts';
-	import type {
-		CharacterDetail,
-		ChatListItem,
-		LorebookItem,
-		RegexScript
-	} from '../lib/types.ts';
+	import type { CharacterDetail, ChatListItem, LorebookItem, RegexScript } from '../lib/types.ts';
 	import { navigate } from '../router.svelte.ts';
 	import { toast } from '../stores/toast.svelte.ts';
 
@@ -83,7 +79,7 @@
 	$effect(() => {
 		const charId = id;
 		activeTab = 'chats';
-		void loadAll(charId);
+		untrack(() => void loadAll(charId));
 	});
 
 	async function startNewChat() {
@@ -147,17 +143,12 @@
 		<Tabs
 			items={tabItems}
 			active={activeTab}
-			onchange={(tabId) =>
-				(activeTab = tabId as 'chats' | 'profile' | 'lorebook' | 'regex')}
+			onchange={(tabId) => (activeTab = tabId as 'chats' | 'profile' | 'lorebook' | 'regex')}
 		/>
 
 		<div class="tab-body">
 			{#if activeTab === 'chats'}
-				<ChatsTab
-					{chats}
-					onchange={(next) => (chats = next)}
-					onstart={startNewChat}
-				/>
+				<ChatsTab {chats} onchange={(next) => (chats = next)} onstart={startNewChat} />
 			{:else if activeTab === 'profile'}
 				<ProfileTab {character} onupdate={(next) => (character = next)} />
 			{:else if activeTab === 'lorebook'}

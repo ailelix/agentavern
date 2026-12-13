@@ -9,10 +9,10 @@ import (
 )
 
 const (
-	DefaultRawWindowTokens       = 30000
-	DefaultCompactionChunkTokens = 8000
-	DefaultMemoryUpdateMode      = "compaction"
-	DefaultMaxContextTokens      = 120000
+	DefaultMemoryUpdateMode = "compaction"
+	// DefaultMaxContextTokens is the context window assumed when neither the user nor the
+	// models.dev catalog knows the chat model's.
+	DefaultMaxContextTokens = 120000
 )
 
 // EstimateTokens estimates token count without a tokenizer:

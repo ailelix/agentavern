@@ -285,6 +285,56 @@ type Provider struct {
 	Source    string `gorm:"size:128"` // models.dev provider ID, "" means custom
 }
 
+// ProviderModel is one model a provider lists (cached by "refresh"), plus the user's per-model
+// overrides. A nil override means "use the models.dev catalog value".
+type ProviderModel struct {
+	ID             uint64 `gorm:"primaryKey"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	ProviderID     uint64 `gorm:"uniqueIndex:idx_provider_model"`
+	ModelID        string `gorm:"size:255;uniqueIndex:idx_provider_model"`
+	Context        *int
+	Output         *int
+	CostInput      *float64
+	CostOutput     *float64
+	CostCacheRead  *float64
+	CostCacheWrite *float64
+}
+
+// Effective merges pm's overrides over the catalog entry cm (either may be nil) into a new
+// CatalogModel for display and context sizing. Without a catalog entry the capability flags
+// default to permissive values (temperature and tools allowed).
+func (pm *ProviderModel) Effective(cm *CatalogModel, modelID string) *CatalogModel {
+	var out CatalogModel
+	if cm != nil {
+		out = *cm
+	} else {
+		out = CatalogModel{ModelID: modelID, Temperature: true, ToolCall: true}
+	}
+	if pm == nil {
+		return &out
+	}
+	if pm.Context != nil {
+		out.Context = *pm.Context
+	}
+	if pm.Output != nil {
+		out.Output = *pm.Output
+	}
+	if pm.CostInput != nil {
+		out.CostInput = pm.CostInput
+	}
+	if pm.CostOutput != nil {
+		out.CostOutput = pm.CostOutput
+	}
+	if pm.CostCacheRead != nil {
+		out.CostCacheRead = pm.CostCacheRead
+	}
+	if pm.CostCacheWrite != nil {
+		out.CostCacheWrite = pm.CostCacheWrite
+	}
+	return &out
+}
+
 type ModelProfile struct {
 	ID                    uint64 `gorm:"primaryKey"`
 	CreatedAt             time.Time

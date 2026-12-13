@@ -30,6 +30,36 @@ type Compactor struct {
 	run          RunFunc
 	Target       *llm.Target
 	SystemPrompt string
+	// KeepTokens is how much raw history stays verbatim after compaction; ChunkTokens is how
+	// much may pile up on top of it before the oldest part is compacted (see Thresholds).
+	KeepTokens  int
+	ChunkTokens int
+}
+
+// Compaction thresholds as fractions of the chat model's context window. Raw history is
+// compacted once it exceeds triggerRatio of the window, down to keepRatio. Windows larger
+// than maxCompactionWindow are treated as that size so huge-context models don't resend
+// hundreds of thousands of tokens every turn.
+const (
+	keepRatio           = 0.45
+	triggerRatio        = 0.60
+	maxCompactionWindow = 128000
+)
+
+// Thresholds derives (keep, chunk) token counts from a context window size.
+func Thresholds(contextTokens int) (keep, chunk int) {
+	if contextTokens <= 0 {
+		contextTokens = DefaultMaxContextTokens
+	}
+	contextTokens = min(contextTokens, maxCompactionWindow)
+	keep = int(float64(contextTokens) * keepRatio)
+	chunk = int(float64(contextTokens)*triggerRatio) - keep
+	return keep, chunk
+}
+
+// SetContextWindow sets KeepTokens/ChunkTokens from the chat model's context window.
+func (c *Compactor) SetContextWindow(contextTokens int) {
+	c.KeepTokens, c.ChunkTokens = Thresholds(contextTokens)
 }
 
 // NewCompactor creates a Compactor backed by st. If run is nil, llm.Run is used.
@@ -40,10 +70,13 @@ func NewCompactor(st *store.Store, log *slog.Logger, run RunFunc) *Compactor {
 	if run == nil {
 		run = llm.Run
 	}
+	keep, chunk := Thresholds(0)
 	return &Compactor{
-		store: st,
-		log:   log,
-		run:   run,
+		store:       st,
+		log:         log,
+		KeepTokens:  keep,
+		ChunkTokens: chunk,
+		run:         run,
 	}
 }
 
@@ -57,7 +90,7 @@ func (c *Compactor) SetRunFunc(run RunFunc) {
 }
 
 // MaybeCompact evaluates the active branch's raw window and compacts chunks whenever
-// raw window tokens exceed raw_window_tokens + compaction_chunk_tokens.
+// raw window tokens exceed KeepTokens + ChunkTokens.
 func MaybeCompact(ctx context.Context, st *store.Store, run RunFunc, chatID uint64) error {
 	return NewCompactor(st, nil, run).MaybeCompact(ctx, chatID)
 }
@@ -85,8 +118,7 @@ func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
 		return nil
 	}
 
-	rawLimit := c.loadIntSetting(ctx, store.SettingRawWindowTokens, DefaultRawWindowTokens)
-	chunkTokens := c.loadIntSetting(ctx, store.SettingCompactionChunkTokens, DefaultCompactionChunkTokens)
+	rawLimit, chunkTokens := c.KeepTokens, c.ChunkTokens
 	mode := c.loadMemoryMode(ctx)
 
 	branch, err := c.store.Branch(ctx, *ch.CurrentLeafID)
@@ -374,18 +406,6 @@ func (c *Compactor) loadMemoryMode(ctx context.Context) string {
 		return "every_reply"
 	}
 	return DefaultMemoryUpdateMode
-}
-
-func (c *Compactor) loadIntSetting(ctx context.Context, key string, def int) int {
-	val, err := c.store.GetSetting(ctx, key)
-	if err != nil || strings.TrimSpace(val) == "" {
-		return def
-	}
-	parsed, err := strconv.Atoi(strings.TrimSpace(val))
-	if err != nil || parsed <= 0 {
-		return def
-	}
-	return parsed
 }
 
 func (c *Compactor) loadTarget(ctx context.Context) (*llm.Target, error) {

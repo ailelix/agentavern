@@ -12,7 +12,8 @@
 
 	let summaryText = $derived.by(() => {
 		if (toolSteps.length > 0) {
-			return toolSteps.map((s) => s.summary || s.name).join(' · ');
+			const head = t('chat.toolCallsCount', { count: toolSteps.length });
+			return [head, ...toolSteps.map((s) => s.summary || s.name)].join(' · ');
 		}
 		return t('chat.processLabel');
 	});

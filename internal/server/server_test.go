@@ -303,23 +303,31 @@ func TestProviderAPIKeyRules(t *testing.T) {
 		t.Fatalf("PATCH base_url without key status = %d, want 400: %s", code, patchRaw)
 	}
 
-	// Test endpoint must redact the API key from upstream 401 error messages.
-	code, testRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/providers/%d/test", env.ts.URL, created.ID), nil)
-	if code != http.StatusOK {
-		t.Fatalf("POST /test status = %d: %s", code, testRaw)
+	// Model refresh must redact the API key from upstream 401 error messages.
+	code, refreshRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/providers/%d/models/refresh", env.ts.URL, created.ID), nil)
+	if code != http.StatusBadGateway {
+		t.Fatalf("POST /models/refresh status = %d, want 502: %s", code, refreshRaw)
 	}
-	if strings.Contains(string(testRaw), secretKey) {
-		t.Fatalf("API key leaked in provider test error: %s", testRaw)
+	if strings.Contains(string(refreshRaw), secretKey) {
+		t.Fatalf("API key leaked in model refresh error: %s", refreshRaw)
 	}
-	var testRes struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
+
+	// Per-model overrides: set, read back through the cached list, clear with null.
+	code, pmRaw := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d/models", env.ts.URL, created.ID), map[string]any{
+		"model_id": "gpt-test", "context": 64000, "cost_input": 1.5,
+	})
+	if code != http.StatusOK || !strings.Contains(string(pmRaw), `"context":64000`) {
+		t.Fatalf("PATCH model override status = %d: %s", code, pmRaw)
 	}
-	if err := json.Unmarshal(testRaw, &testRes); err != nil {
-		t.Fatalf("unmarshal test response: %v", err)
+	code, listModelsRaw := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/providers/%d/models", env.ts.URL, created.ID), nil)
+	if code != http.StatusOK || !strings.Contains(string(listModelsRaw), `"id":"gpt-test"`) || !strings.Contains(string(listModelsRaw), `"cost_input":1.5`) {
+		t.Fatalf("GET models after override = %d: %s", code, listModelsRaw)
 	}
-	if testRes.OK || testRes.Error == "" {
-		t.Fatalf("expected ok=false with sanitized error, got %s", testRaw)
+	code, pmRaw = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d/models", env.ts.URL, created.ID), map[string]any{
+		"model_id": "gpt-test", "context": nil,
+	})
+	if code != http.StatusOK || !strings.Contains(string(pmRaw), `"overrides":{"context":null`) {
+		t.Fatalf("PATCH clear override status = %d: %s", code, pmRaw)
 	}
 
 	// Create a ModelProfile referencing this provider -> DELETE provider must return 409.
@@ -368,16 +376,21 @@ func TestFirstProfileBecomesDefault(t *testing.T) {
 		t.Fatalf("CreateProvider: %v", err)
 	}
 
-	// Cannot create a writing profile using a background preset.
-	code, badRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
-		"name":        "BadWriting",
+	// A profile with a background preset is allowed and fills the empty background slot,
+	// not the default (writing) slot.
+	code, bgRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
+		"name":        "BgProfile",
 		"provider_id": prov.ID,
 		"model_id":    "gpt-4o",
 		"preset_id":   bgPreset.ID,
 	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("create profile with bg preset status = %d, want 400: %s", code, badRaw)
+	if code != http.StatusCreated {
+		t.Fatalf("create profile with bg preset status = %d: %s", code, bgRaw)
 	}
+	var bgProf struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(bgRaw, &bgProf)
 
 	// Create first valid profile -> default_profile_id automatically points to it.
 	code, p1Raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
@@ -405,6 +418,9 @@ func TestFirstProfileBecomesDefault(t *testing.T) {
 	_ = json.Unmarshal(setRaw, &settings)
 	if settings.DefaultProfileID == nil || *settings.DefaultProfileID != p1.ID {
 		t.Fatalf("expected default_profile_id = %d, got %v", p1.ID, settings.DefaultProfileID)
+	}
+	if settings.BackgroundProfileID == nil || *settings.BackgroundProfileID != bgProf.ID {
+		t.Fatalf("expected background_profile_id = %d, got %v", bgProf.ID, settings.BackgroundProfileID)
 	}
 
 	// Setting background_profile_id to a profile with a writing preset must return 400.
@@ -1251,10 +1267,10 @@ func TestEditFieldsForNewFrontend(t *testing.T) {
 
 	// 3. Regex: PATCH all editable fields, invalid regex -> 400, scope/owner_id change -> 400.
 	code, body = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/regex", map[string]any{
-		"scope":       "global",
-		"name":        "rx1",
-		"find_regex":  "/foo/g",
-		"min_depth":   1,
+		"scope":        "global",
+		"name":         "rx1",
+		"find_regex":   "/foo/g",
+		"min_depth":    1,
 		"display_only": true,
 	})
 	if code != http.StatusCreated {

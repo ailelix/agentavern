@@ -54,12 +54,7 @@ func (s *Server) buildProfileDTO(ctx context.Context, prof model.ModelProfile, p
 		}
 	}
 
-	var cm *model.CatalogModel
-	if s.catalog != nil {
-		if found, ok := s.catalog.Lookup(prof.ModelID, provSource); ok {
-			cm = found
-		}
-	}
+	cm := s.effectiveModel(ctx, prof.ProviderID, provSource, prof.ModelID)
 
 	return profileDTO{
 		ID:                    prof.ID,
@@ -153,13 +148,8 @@ func (s *Server) createProfile(c *gin.Context) {
 		if *req.PresetID == 0 {
 			req.PresetID = nil
 		} else {
-			pr, err := s.store.GetPreset(ctx, *req.PresetID)
-			if err != nil {
+			if _, err := s.store.GetPreset(ctx, *req.PresetID); err != nil {
 				s.mapAndWriteErr(c, err)
-				return
-			}
-			if pr.Kind == "background" {
-				writeErr(c, http.StatusBadRequest, CodeBadRequest, "写作方案不能使用后台预设")
 				return
 			}
 		}
@@ -260,18 +250,22 @@ func (s *Server) patchProfile(c *gin.Context) {
 			s.mapAndWriteErr(c, err)
 			return
 		}
-		isBG := false
-		if bgStr, gErr := s.store.GetSetting(ctx, store.SettingBackgroundProfile); gErr == nil {
-			if bgID, pErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); pErr == nil && bgID == id {
-				isBG = true
+		// A profile's kind follows its preset; only the profiles currently set as the default
+		// (writing) or background profile are held to their role.
+		hasRole := func(key string) bool {
+			v, gErr := s.store.GetSetting(ctx, key)
+			if gErr != nil {
+				return false
 			}
+			n, pErr := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+			return pErr == nil && n == id
 		}
-		if isBG && pr.Kind != "background" {
+		if pr.Kind != "background" && hasRole(store.SettingBackgroundProfile) {
 			writeErr(c, http.StatusBadRequest, CodeBadRequest, "后台方案只能使用后台预设")
 			return
 		}
-		if !isBG && pr.Kind == "background" {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, "写作方案不能使用后台预设")
+		if pr.Kind == "background" && hasRole(store.SettingDefaultProfile) {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "默认写作方案不能使用后台预设")
 			return
 		}
 	}

@@ -2,8 +2,7 @@ package server
 
 import (
 	"context"
-	"errors"
-	"io"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -21,17 +20,6 @@ func isValidProviderType(p string) bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func defaultTestModelForType(t string) string {
-	switch t {
-	case "anthropic":
-		return "claude-haiku-4-5-20251001"
-	case "gemini":
-		return "gemini-2.5-flash"
-	default:
-		return "gpt-4o-mini"
 	}
 }
 
@@ -161,144 +149,173 @@ func (s *Server) deleteProvider(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-func (s *Server) testProvider(c *gin.Context) {
-	id, ok := parseUintParam(c, "id")
-	if !ok {
-		return
+type providerModelDTO struct {
+	ID        string                `json:"id"`
+	Catalog   *model.CatalogModel   `json:"catalog"`
+	Overrides providerModelOverride `json:"overrides"`
+}
+
+type providerModelOverride struct {
+	Context        *int     `json:"context"`
+	Output         *int     `json:"output"`
+	CostInput      *float64 `json:"cost_input"`
+	CostOutput     *float64 `json:"cost_output"`
+	CostCacheRead  *float64 `json:"cost_cache_read"`
+	CostCacheWrite *float64 `json:"cost_cache_write"`
+}
+
+// effectiveModel returns the catalog entry for modelID merged with the user's overrides
+// for it on prov; nil only when neither exists.
+func (s *Server) effectiveModel(ctx context.Context, provID uint64, source, modelID string) *model.CatalogModel {
+	var cm *model.CatalogModel
+	if s.catalog != nil {
+		if found, ok := s.catalog.Lookup(modelID, source); ok {
+			cm = found
+		}
 	}
-	ctx := c.Request.Context()
-	prov, err := s.store.ProviderWithKey(ctx, id)
+	pm, _ := s.store.GetProviderModel(ctx, provID, modelID)
+	if cm == nil && pm == nil {
+		return nil
+	}
+	return pm.Effective(cm, modelID)
+}
+
+func (s *Server) providerModelDTO(pm *model.ProviderModel, source string) providerModelDTO {
+	var cm *model.CatalogModel
+	if s.catalog != nil {
+		if found, ok := s.catalog.Lookup(pm.ModelID, source); ok {
+			cm = found
+		}
+	}
+	return providerModelDTO{
+		ID:      pm.ModelID,
+		Catalog: pm.Effective(cm, pm.ModelID),
+		Overrides: providerModelOverride{
+			Context:        pm.Context,
+			Output:         pm.Output,
+			CostInput:      pm.CostInput,
+			CostOutput:     pm.CostOutput,
+			CostCacheRead:  pm.CostCacheRead,
+			CostCacheWrite: pm.CostCacheWrite,
+		},
+	}
+}
+
+func (s *Server) writeProviderModels(c *gin.Context, prov *model.Provider) {
+	rows, err := s.store.ListProviderModels(c.Request.Context(), prov.ID)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-
-	var reqBody struct {
-		Model string `json:"model"`
+	out := make([]providerModelDTO, len(rows))
+	for i := range rows {
+		out[i] = s.providerModelDTO(&rows[i], prov.Source)
 	}
-	if err := c.ShouldBindJSON(&reqBody); err != nil && !errors.Is(err, io.EOF) {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
-		return
-	}
-
-	testModel := strings.TrimSpace(reqBody.Model)
-	if testModel == "" {
-		if profiles, err := s.store.ListProfiles(ctx); err == nil {
-			for _, prof := range profiles {
-				if prof.ProviderID == prov.ID && prof.ModelID != "" {
-					testModel = prof.ModelID
-					break
-				}
-			}
-		}
-	}
-	if testModel == "" {
-		testModel = defaultTestModelForType(prov.Type)
-	}
-
-	maxOut := 8
-	var cm *model.CatalogModel
-	if s.catalog != nil {
-		cm, _ = s.catalog.Lookup(testModel, prov.Source)
-	}
-	target := llm.Resolve(prov, &model.ModelProfile{
-		ModelID:         testModel,
-		MaxOutputTokens: &maxOut,
-	}, cm)
-	target.MaxOutputTokens = &maxOut
-
-	testCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	start := time.Now()
-	req := llm.Request{
-		Messages: []llm.Message{
-			{Role: "user", Parts: []llm.Part{{Text: "回复 OK"}}},
-		},
-	}
-	ch, err := llm.Stream(testCtx, target, req)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"ok":         false,
-			"latency_ms": time.Since(start).Milliseconds(),
-			"error":      sanitizeSecretText(err.Error(), prov.APIKey),
-		})
-		return
-	}
-
-	var streamErr error
-	gotDone := false
-	for ev := range ch {
-		switch ev.Kind {
-		case llm.EventDone:
-			gotDone = true
-		case llm.EventError:
-			streamErr = ev.Err
-		}
-	}
-	latency := time.Since(start).Milliseconds()
-	if streamErr != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"ok":         false,
-			"latency_ms": latency,
-			"error":      sanitizeSecretText(streamErr.Error(), prov.APIKey),
-		})
-		return
-	}
-	if !gotDone {
-		c.JSON(http.StatusOK, gin.H{
-			"ok":         false,
-			"latency_ms": latency,
-			"error":      "供应商测试未收到完整响应",
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"ok":         true,
-		"latency_ms": latency,
-		"error":      "",
-	})
+	c.JSON(http.StatusOK, out)
 }
 
-type providerModelDTO struct {
-	ID      string              `json:"id"`
-	Catalog *model.CatalogModel `json:"catalog"`
-}
-
+// listProviderModels returns the locally cached model list (no upstream request).
 func (s *Server) listProviderModels(c *gin.Context) {
 	id, ok := parseUintParam(c, "id")
 	if !ok {
 		return
 	}
+	prov, err := s.store.ProviderWithKey(c.Request.Context(), id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	s.writeProviderModels(c, prov)
+}
+
+// refreshProviderModels fetches the provider's model list upstream, replaces the local cache
+// (keeping overrides of models that are still listed) and returns the new list.
+func (s *Server) refreshProviderModels(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
 	ctx := c.Request.Context()
 	prov, err := s.store.ProviderWithKey(ctx, id)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-
 	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-
 	ids, err := llm.ListModels(listCtx, prov)
 	if err != nil {
 		writeErr(c, http.StatusBadGateway, "provider_models_failed", sanitizeSecretText(err.Error(), prov.APIKey))
 		return
 	}
-	out := make([]providerModelDTO, len(ids))
-	for i, mid := range ids {
-		var cm *model.CatalogModel
-		if s.catalog != nil {
-			if found, ok := s.catalog.Lookup(mid, prov.Source); ok {
-				cm = found
-			}
+	if err := s.store.SyncProviderModels(ctx, prov.ID, ids); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	s.writeProviderModels(c, prov)
+}
+
+// patchProviderModel sets or clears (JSON null) per-model overrides. Omitted fields are unchanged.
+func (s *Server) patchProviderModel(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err := c.ShouldBindJSON(&raw); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	var modelID string
+	if err := json.Unmarshal(raw["model_id"], &modelID); err != nil || strings.TrimSpace(modelID) == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "缺少 model_id")
+		return
+	}
+	var patch store.ProviderModelPatch
+	ints := map[string]**int{"context": &patch.Context, "output": &patch.Output}
+	floats := map[string]**float64{
+		"cost_input": &patch.CostInput, "cost_output": &patch.CostOutput,
+		"cost_cache_read": &patch.CostCacheRead, "cost_cache_write": &patch.CostCacheWrite,
+	}
+	for key, val := range raw {
+		if key == "model_id" {
+			continue
 		}
-		out[i] = providerModelDTO{
-			ID:      mid,
-			Catalog: cm,
+		if string(val) == "null" {
+			patch.Clear = append(patch.Clear, key)
+			continue
+		}
+		if dst, ok := ints[key]; ok {
+			var n int
+			if err := json.Unmarshal(val, &n); err != nil || n <= 0 {
+				writeErr(c, http.StatusBadRequest, CodeBadRequest, key+" 必须为正整数")
+				return
+			}
+			*dst = &n
+		} else if dst, ok := floats[key]; ok {
+			var f float64
+			if err := json.Unmarshal(val, &f); err != nil || f < 0 {
+				writeErr(c, http.StatusBadRequest, CodeBadRequest, key+" 必须为非负数")
+				return
+			}
+			*dst = &f
+		} else {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "未知字段 "+key)
+			return
 		}
 	}
-	c.JSON(http.StatusOK, out)
+	ctx := c.Request.Context()
+	prov, err := s.store.ProviderWithKey(ctx, id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	pm, err := s.store.PatchProviderModel(ctx, prov.ID, strings.TrimSpace(modelID), patch)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, s.providerModelDTO(pm, prov.Source))
 }
 
 func sanitizeSecretText(msg, secret string) string {

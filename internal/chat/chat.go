@@ -108,7 +108,11 @@ func (s *Service) ScheduleCompaction(chatID uint64) {
 	s.jobs.Submit(chatID, "memory_compaction", func(jobCtx context.Context) error {
 		compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
 		if ch, err := s.store.GetChat(jobCtx, chatID); err == nil {
-			if _, bg, err := s.resolveProfiles(jobCtx, ch); err == nil && bg != nil {
+			main, bg, err := s.resolveProfiles(jobCtx, ch)
+			if err == nil && main != nil {
+				compactor.SetContextWindow(main.contextTokens())
+			}
+			if err == nil && bg != nil {
 				compactor.Target = bg.Target
 				var bgPresetID *uint64
 				if bg.Profile != nil {
@@ -657,6 +661,15 @@ type resolvedProfile struct {
 	Catalog *model.CatalogModel
 }
 
+// contextTokens is the model's context window (user override, else catalog), or the default
+// when neither knows it.
+func (r *resolvedProfile) contextTokens() int {
+	if r != nil && r.Catalog != nil && r.Catalog.Context > 0 {
+		return r.Catalog.Context
+	}
+	return memory.DefaultMaxContextTokens
+}
+
 type turnContext struct {
 	chat             *model.Chat
 	char             *model.Character
@@ -729,14 +742,7 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		maxSteps = 6
 	}
 
-	maxContextTokens := memory.DefaultMaxContextTokens
-	if mcStr, err := s.store.GetSetting(ctx, store.SettingMaxContextTokens); err == nil && strings.TrimSpace(mcStr) != "" {
-		if v, convErr := strconv.Atoi(strings.TrimSpace(mcStr)); convErr == nil && v > 0 {
-			maxContextTokens = v
-		}
-	} else if mainProf.Catalog != nil && mainProf.Catalog.Context > 0 {
-		maxContextTokens = mainProf.Catalog.Context
-	}
+	maxContextTokens := mainProf.contextTokens()
 
 	var bgPresetID *uint64
 	if bgProf.Profile != nil {
@@ -796,10 +802,14 @@ func (s *Service) resolveOneProfile(ctx context.Context, profileID uint64) (*res
 			cm = found
 		}
 	}
+	pm, err := s.store.GetProviderModel(ctx, prov.ID, prof.ModelID)
+	if err != nil {
+		return nil, fmt.Errorf("load provider model: %w", err)
+	}
 	res := &resolvedProfile{
 		Profile: prof,
-		Target:  llm.Resolve(prov, prof, cm),
-		Catalog: cm,
+		Target:  llm.ResolveModel(prov, prof, cm, pm),
+		Catalog: pm.Effective(cm, prof.ModelID),
 	}
 	if prof.PresetID != nil && *prof.PresetID > 0 {
 		entries, err := s.store.ListPresetEntries(ctx, *prof.PresetID)
@@ -979,6 +989,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 					}
 					s.jobs.Submit(tc.chat.ID, jobName, func(jobCtx context.Context) error {
 						compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
+						compactor.SetContextWindow(tc.maxContextTokens)
 						compactor.Target = bgTarget
 						compactor.SystemPrompt = compPrompt
 						return compactor.ProcessAfterTurn(jobCtx, tc.chat.ID, msgID)

@@ -40,12 +40,17 @@
 		void tick().then(autoResize);
 	});
 
+	// Card scripts fill the box and click send in one go (often via `.value = ` with no input
+	// event), so read the textarea itself instead of trusting the bound value or disabled state.
+	function send() {
+		if (textareaEl && textareaEl.value !== value) value = textareaEl.value;
+		if (!noProfile && !generating && value.trim()) onsend();
+	}
+
 	function handleKeydown(e: KeyboardEvent) {
 		if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 			e.preventDefault();
-			if (!noProfile && !generating) {
-				onsend();
-			}
+			send();
 			return;
 		}
 		if (!value && !generating) {
@@ -76,20 +81,13 @@
 			disabled={generating || noProfile}
 			placeholder={t('chat.inputPlaceholder')}
 			oninput={autoResize}
-			onkeydown={handleKeydown}
-		></textarea>
+			onkeydown={handleKeydown}></textarea>
 		{#if generating}
 			<button id="send_but" type="button" class="stop-btn" onclick={onstop}>
 				{t('chat.stop')}
 			</button>
 		{:else}
-			<button
-				id="send_but"
-				type="button"
-				class="primary"
-				disabled={noProfile || !value.trim()}
-				onclick={onsend}
-			>
+			<button id="send_but" type="button" class="primary" disabled={noProfile} onclick={send}>
 				{t('chat.send')}
 			</button>
 		{/if}

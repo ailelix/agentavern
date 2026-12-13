@@ -31,6 +31,7 @@ var allModels = []any{
 	&VariableBag{},
 	&MemoryVersion{},
 	&Provider{},
+	&ProviderModel{},
 	&ModelProfile{},
 	&Setting{},
 	&AgentRun{},

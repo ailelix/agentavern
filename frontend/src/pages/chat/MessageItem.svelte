@@ -1,14 +1,14 @@
 <script lang="ts">
+	import type { Snippet } from 'svelte';
 	import Icon from '../../components/Icon.svelte';
 	import { formatDateTime, t } from '../../i18n/index.ts';
 	import FrameBlock from '../../lib/display/FrameBlock.svelte';
 	import { runDisplayPipeline } from '../../lib/display/pipeline.ts';
 	import { shadowHtml } from '../../lib/display/shadow.ts';
-	import type { AgentRun, ChatDetail, ChatMessage } from '../../lib/types.ts';
+	import type { ChatDetail, ChatMessage } from '../../lib/types.ts';
 	import { appearance, settingsStore } from '../../stores/settings.svelte.ts';
 	import InlinePrompt from './InlinePrompt.svelte';
 	import ProcessFold from './ProcessFold.svelte';
-	import RunDetails from './RunDetails.svelte';
 	import StatsLine from './StatsLine.svelte';
 
 	interface Props {
@@ -19,10 +19,11 @@
 		generating: boolean;
 		isPolishing: boolean;
 		polishDraftText: string;
+		/** While this message is being regenerated in place: replaces the body, keeps header/footer. */
+		live?: Snippet;
 		flashing: boolean;
 		editing: boolean;
 		savingEdit: boolean;
-		runsState: AgentRun[] | 'loading' | undefined;
 		promptMode: 'polish' | 'fix' | null;
 		oncopy: () => void;
 		onstartEdit: () => void;
@@ -34,7 +35,7 @@
 		onopenPrompt: (mode: 'polish' | 'fix') => void;
 		onsubmitPrompt: (mode: 'polish' | 'fix', instruction: string) => void;
 		oncancelPrompt: () => void;
-		ontoggleRuns: () => void;
+		onopenRuns: () => void;
 		onswitchSwipe: (targetId: number) => void;
 	}
 
@@ -46,10 +47,10 @@
 		generating,
 		isPolishing,
 		polishDraftText,
+		live,
 		flashing,
 		editing,
 		savingEdit,
-		runsState,
 		promptMode,
 		oncopy,
 		onstartEdit,
@@ -61,7 +62,7 @@
 		onopenPrompt,
 		onsubmitPrompt,
 		oncancelPrompt,
-		ontoggleRuns,
+		onopenRuns,
 		onswitchSwipe
 	}: Props = $props();
 
@@ -84,9 +85,23 @@
 
 	let renderDepth = $derived(settingsStore.data.render_depth || chat.display?.render_depth || 5);
 
+	// Swipes live on the last reply. Going right past the last swipe regenerates a new one,
+	// which the greeting (#0) can't do, so it only shows arrows when it has alternatives.
+	let canRegenerateSwipe = $derived(msg.floor > 0 && msg.id > 0);
 	let showSwipe = $derived(
-		isLastMessage && msg.role === 'assistant' && msg.swipe.total > 1
+		isLastMessage &&
+			msg.role === 'assistant' &&
+			(msg.swipe.total > 1 || canRegenerateSwipe || Boolean(live))
 	);
+	let atLastSwipe = $derived(msg.swipe.index >= msg.swipe.total);
+
+	function swipeNext() {
+		if (atLastSwipe) {
+			if (canRegenerateSwipe) onregenerate();
+			return;
+		}
+		onswitchSwipe(msg.swipe.siblings[msg.swipe.index]);
+	}
 
 	let showRegenerate = $derived(
 		isLastMessage &&
@@ -96,7 +111,7 @@
 	);
 
 	let segments = $derived(
-		editing || isPolishing
+		editing || isPolishing || live
 			? []
 			: runDisplayPipeline(msg.content, {
 					role: msg.role,
@@ -131,10 +146,7 @@
 	<div class="meta-row">
 		<div class="meta-left">
 			{#if appearance.avatarShape !== 'hidden'}
-				<div
-					class="avatar"
-					class:square={appearance.avatarShape === 'square'}
-				>
+				<div class="avatar" class:square={appearance.avatarShape === 'square'}>
 					{#if msg.role === 'assistant' && chat.character_avatar}
 						<img src={chat.character_avatar} alt={speaker} />
 					{:else}
@@ -149,9 +161,12 @@
 			{#if appearance.stats.timestamp && msg.created_at}
 				<span class="meta-dim muted">{formatDateTime(msg.created_at)}</span>
 			{/if}
+			{#if msg.role === 'assistant' && !editing && !live}
+				<StatsLine metrics={msg.metrics} charCount={msg.content.length} />
+			{/if}
 		</div>
 
-		{#if msg.id > 0 && !generating}
+		{#if msg.id > 0 && !generating && !live}
 			<div class="actions">
 				<button type="button" class="act-btn" title={t('common.copy')} onclick={oncopy}>
 					<Icon name="copy" size={14} />
@@ -182,9 +197,8 @@
 					<button
 						type="button"
 						class="act-btn"
-						class:active={Boolean(runsState)}
 						title={t('chat.actionDetails')}
-						onclick={ontoggleRuns}
+						onclick={onopenRuns}
 					>
 						<Icon name="details" size={14} />
 					</button>
@@ -213,15 +227,17 @@
 		{/if}
 	</div>
 
-	{#if msg.role === 'assistant'}
+	{#if msg.role === 'assistant' && !live}
 		<ProcessFold
 			scratch={msg.scratch}
 			toolSteps={msg.tool_steps}
-			onopenDetails={msg.id > 0 ? ontoggleRuns : undefined}
+			onopenDetails={msg.id > 0 ? onopenRuns : undefined}
 		/>
 	{/if}
 
-	{#if editing}
+	{#if live}
+		{@render live()}
+	{:else if editing}
 		<div class="edit-box">
 			<textarea
 				rows="5"
@@ -231,8 +247,7 @@
 						e.preventDefault();
 						oncancelEdit();
 					}
-				}}
-			></textarea>
+				}}></textarea>
 			<div class="edit-btns">
 				<button type="button" onclick={oncancelEdit}>{t('common.cancel')}</button>
 				<button
@@ -266,32 +281,33 @@
 		</div>
 	{/if}
 
-	{#if msg.role === 'assistant' && !editing && !isPolishing}
+	{#if showSwipe && !editing && !isPolishing}
 		<div class="foot-meta">
-			<StatsLine metrics={msg.metrics} charCount={msg.content.length} />
-			{#if showSwipe}
-				<div class="swipe">
-					<button
-						type="button"
-						class="swipe-btn"
-						disabled={generating || msg.swipe.index <= 1}
-						aria-label={t('chat.prevSwipe')}
-						onclick={() => onswitchSwipe(msg.swipe.siblings[msg.swipe.index - 2])}
-					>
-						‹
-					</button>
+			<div class="swipe">
+				<button
+					type="button"
+					class="swipe-btn"
+					disabled={generating || msg.swipe.index <= 1}
+					aria-label={t('chat.prevSwipe')}
+					onclick={() => onswitchSwipe(msg.swipe.siblings[msg.swipe.index - 2])}
+				>
+					‹
+				</button>
+				{#if live}
+					<span><em class="swipe-cur">{msg.swipe.total + 1}</em>/{msg.swipe.total + 1}</span>
+				{:else}
 					<span><em class="swipe-cur">{msg.swipe.index}</em>/{msg.swipe.total}</span>
-					<button
-						type="button"
-						class="swipe-btn"
-						disabled={generating || msg.swipe.index >= msg.swipe.total}
-						aria-label={t('chat.nextSwipe')}
-						onclick={() => onswitchSwipe(msg.swipe.siblings[msg.swipe.index])}
-					>
-						›
-					</button>
-				</div>
-			{/if}
+				{/if}
+				<button
+					type="button"
+					class="swipe-btn"
+					disabled={generating || (atLastSwipe && !canRegenerateSwipe)}
+					aria-label={atLastSwipe ? t('chat.actionRegenerate') : t('chat.nextSwipe')}
+					onclick={swipeNext}
+				>
+					›
+				</button>
+			</div>
 		</div>
 	{/if}
 
@@ -302,52 +318,12 @@
 			oncancel={oncancelPrompt}
 		/>
 	{/if}
-
-	{#if runsState}
-		<div class="runs-panel">
-			<div class="runs-head">
-				<span class="muted">{t('chat.actionDetails')}</span>
-				<button type="button" class="mini" onclick={ontoggleRuns}>
-					{t('chat.hideRunDetails')}
-				</button>
-			</div>
-			{#if runsState === 'loading'}
-				<p class="muted">{t('common.loading')}</p>
-			{:else if runsState.length === 0}
-				<p class="muted">{t('chat.noRuns')}</p>
-			{:else}
-				<div class="runs-list">
-					{#each runsState as run (run.id)}
-						<div class="run-card">
-							<div class="run-top">
-								<span class="badge">{run.kind}</span>
-								<span class="badge">{run.status}</span>
-								{#if run.profile_name}
-									<span class="muted">{run.profile_name}</span>
-								{/if}
-							</div>
-							{#if run.error}
-								<div class="run-err">{run.error}</div>
-							{/if}
-							{#if run.steps}
-								<RunDetails {run} />
-							{/if}
-						</div>
-					{/each}
-				</div>
-			{/if}
-		</div>
-	{/if}
 </article>
 
 <style>
 	.msg {
 		padding: 12px 16px;
 		border-bottom: 1px solid var(--line);
-	}
-
-	.msg.user {
-		background: var(--surface);
 	}
 
 	.msg.flash-updated {
@@ -451,10 +427,6 @@
 		border-color: var(--line);
 	}
 
-	.act-btn.active {
-		color: var(--accent);
-	}
-
 	.act-btn.danger:hover {
 		color: var(--danger);
 	}
@@ -489,9 +461,7 @@
 
 	.foot-meta {
 		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
+		justify-content: flex-end;
 		margin-top: 4px;
 	}
 
@@ -513,62 +483,5 @@
 	.swipe-cur {
 		font-style: normal;
 		color: var(--accent);
-	}
-
-	.runs-panel {
-		margin-top: 10px;
-		border: 1px solid var(--line);
-		border-radius: var(--radius);
-		background: var(--surface);
-		padding: 10px 12px;
-		font-size: 12.5px;
-	}
-
-	.runs-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		margin-bottom: 8px;
-	}
-
-	.mini {
-		padding: 2px 8px;
-		font-size: 11.5px;
-	}
-
-	.runs-list {
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-	}
-
-	.run-card {
-		border-top: 1px solid var(--line);
-		padding-top: 8px;
-	}
-
-	.run-card:first-child {
-		border-top: none;
-		padding-top: 0;
-	}
-
-	.run-top {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		flex-wrap: wrap;
-	}
-
-	.badge {
-		font-size: 11px;
-		padding: 0 5px;
-		border: 1px solid var(--line);
-		border-radius: var(--radius);
-		color: var(--muted);
-	}
-
-	.run-err {
-		margin-top: 4px;
-		color: var(--danger);
 	}
 </style>

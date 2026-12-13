@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -277,6 +278,18 @@ func classifyLore(in Input, rt *PTRuntime) loreBuckets {
 	return b
 }
 
+// presetDirectiveRe matches control markers that presets embed for their front-end scripts, such
+// as the 小猫之神 console's <<<|catgodml|menu:分组:名称>>>. They are UI metadata, never prompt text.
+var presetDirectiveRe = regexp.MustCompile(`<<<\|\s*catgodml\s*\|[^>]*>>>`)
+
+// StripPresetDirectives removes front-end script markers from preset entry content.
+func StripPresetDirectives(s string) string {
+	if !strings.Contains(s, "<<<|") {
+		return s
+	}
+	return presetDirectiveRe.ReplaceAllString(s, "")
+}
+
 func presetSource(e model.PresetEntry) string {
 	if e.ID > 0 {
 		return fmt.Sprintf("preset:%d", e.ID)
@@ -374,7 +387,7 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros) (string
 				}
 				continue
 			}
-			appendSeg(e.Content, presetSource(e), e.HasEJS)
+			appendSeg(StripPresetDirectives(e.Content), presetSource(e), e.HasEJS)
 		}
 	} else {
 		appendSeg(baseMacros.Persona, "persona:description", false)
@@ -597,7 +610,7 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 			if e.Zone != "after" || !e.Enabled || e.Marker {
 				continue
 			}
-			appendSeg(e.Content, presetSource(e), e.HasEJS)
+			appendSeg(StripPresetDirectives(e.Content), presetSource(e), e.HasEJS)
 		}
 	}
 

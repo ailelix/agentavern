@@ -11,6 +11,7 @@ export interface CompatGlobal {
 	getAllScriptButtons?: () => Array<{ scriptId: string; buttons: ScriptButtonView[] }>;
 	triggerScriptButton?: (ownerId: string, buttonName: string) => Promise<void>;
 	unregisterIframe?: (iframeId: string) => void;
+	setActivePreset?: (presetId: number | null) => Promise<void>;
 	reportIframeError?: (info: {
 		iframeId: string;
 		floor?: number;

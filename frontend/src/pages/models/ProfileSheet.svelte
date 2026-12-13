@@ -54,9 +54,16 @@
 		profile !== null && settingsStore.data.default_profile_id === profile.id
 	);
 
-	let availablePresets = $derived(
-		presets.filter((p) => (isBackground ? p.kind === 'background' : p.kind !== 'background'))
+	// Role buttons follow the saved preset, since the server checks the stored profile.
+	let usesBackgroundPreset = $derived(
+		profile?.preset_id != null &&
+			presets.find((p) => p.id === profile?.preset_id)?.kind === 'background'
 	);
+
+	// A profile's kind follows its preset; the profiles holding the default / background role
+	// are limited to presets of that kind.
+	let writingPresets = $derived(isBackground ? [] : presets.filter((p) => p.kind !== 'background'));
+	let backgroundPresets = $derived(isDefault ? [] : presets.filter((p) => p.kind === 'background'));
 
 	$effect(() => {
 		if (!open) return;
@@ -100,7 +107,13 @@
 		loadingModels = true;
 		fallbackCatalog = false;
 		try {
-			providerModels = await api.listProviderModels(pid);
+			let list = await api.listProviderModels(pid);
+			if (list.length === 0) list = await api.refreshProviderModels(pid);
+			providerModels = list;
+			if (list.length === 0) {
+				fallbackCatalog = true;
+				void queryCatalog(modelId);
+			}
 		} catch {
 			providerModels = [];
 			fallbackCatalog = true;
@@ -251,11 +264,7 @@
 	}
 </script>
 
-<Sheet
-	{open}
-	title={profile ? t('models.editProfile') : t('models.newProfile')}
-	{onclose}
->
+<Sheet {open} title={profile ? t('models.editProfile') : t('models.newProfile')} {onclose}>
 	<form id="profile-sheet-form" onsubmit={handleSave}>
 		<Field label={t('models.profileName')}>
 			<input type="text" bind:value={name} required />
@@ -357,9 +366,20 @@
 				}}
 			>
 				<option value="">{t('models.noPreset')}</option>
-				{#each availablePresets as pr (pr.id)}
-					<option value={String(pr.id)}>{pr.name}</option>
-				{/each}
+				{#if writingPresets.length > 0}
+					<optgroup label={t('models.writingPresets')}>
+						{#each writingPresets as pr (pr.id)}
+							<option value={String(pr.id)}>{pr.name}</option>
+						{/each}
+					</optgroup>
+				{/if}
+				{#if backgroundPresets.length > 0}
+					<optgroup label={t('models.backgroundPresets')}>
+						{#each backgroundPresets as pr (pr.id)}
+							<option value={String(pr.id)}>{pr.name}</option>
+						{/each}
+					</optgroup>
+				{/if}
 			</select>
 		</Field>
 
@@ -428,12 +448,15 @@
 
 		{#if profile}
 			<div class="role-actions">
-				<button type="button" disabled={isDefault} onclick={() => setRole('default')}>
-					{isDefault ? t('models.isDefault') : t('models.setDefault')}
-				</button>
-				<button type="button" disabled={isBackground} onclick={() => setRole('background')}>
-					{isBackground ? t('models.isBackground') : t('models.setBackground')}
-				</button>
+				{#if !usesBackgroundPreset}
+					<button type="button" disabled={isDefault} onclick={() => setRole('default')}>
+						{isDefault ? t('models.isDefault') : t('models.setDefault')}
+					</button>
+				{:else}
+					<button type="button" disabled={isBackground} onclick={() => setRole('background')}>
+						{isBackground ? t('models.isBackground') : t('models.setBackground')}
+					</button>
+				{/if}
 			</div>
 		{/if}
 	</form>
@@ -445,7 +468,12 @@
 			</button>
 		{/if}
 		<button type="button" onclick={onclose}>{t('common.cancel')}</button>
-		<button type="submit" form="profile-sheet-form" class="primary" disabled={saving || !!maxOutError}>
+		<button
+			type="submit"
+			form="profile-sheet-form"
+			class="primary"
+			disabled={saving || !!maxOutError}
+		>
 			{saving ? t('common.saving') : t('common.save')}
 		</button>
 	{/snippet}
@@ -461,7 +489,9 @@
 	{/if}
 	{#snippet footer()}
 		<button type="button" onclick={() => (deleteConfirmOpen = false)}>{t('common.cancel')}</button>
-		<button type="button" class="danger" onclick={confirmDelete}>{t('common.confirmDelete')}</button>
+		<button type="button" class="danger" onclick={confirmDelete}>
+			{t('common.confirmDelete')}
+		</button>
 	{/snippet}
 </Modal>
 

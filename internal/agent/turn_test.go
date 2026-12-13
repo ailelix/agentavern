@@ -474,6 +474,51 @@ func TestRunPolishInPlaceAndRecordsOriginal(t *testing.T) {
 	}
 }
 
+// A fix that answers with a whole new body instead of edit_draft calls replaces the message;
+// a short tool-free remark does not.
+func TestRunPolishFixAcceptsFullRewrite(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "Hi.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u)
+	a := &model.Message{ChatID: chat.ID, ParentID: &u.ID, Role: "assistant", Content: "The three women arrive at the ship.", Status: "committed"}
+	_ = st.AppendMessage(ctx, a)
+	branch, _ := st.Branch(ctx, a.ID)
+
+	for _, tc := range []struct{ reply, want string }{
+		{"Only the empty meadow greets you.", "Only the empty meadow greets you."},
+		{"好的", "The three women arrive at the ship."},
+	} {
+		var userPrompt string
+		fakeRun := func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+			last := req.Messages[len(req.Messages)-1]
+			userPrompt = last.Parts[len(last.Parts)-1].Text
+			out := make(chan llm.Event, 4)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: tc.reply}
+			out <- llm.Event{Kind: llm.EventDone}
+			close(out)
+			return out, nil
+		}
+		var doneMsg *model.Message
+		RunPolish(ctx, PolishInput{
+			Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), RunFn: fakeRun,
+			Chat: chat, Character: ch, Lore: lore, Branch: branch, Target: conn, TargetMsg: a,
+			Mode: "fix", Instruction: "nobody has arrived yet",
+		}, func(ev Event) {
+			if ev.Kind == "done" {
+				doneMsg = ev.Message
+			}
+		})
+		if doneMsg == nil || string(doneMsg.Content) != tc.want {
+			t.Fatalf("reply %q: got %+v, want content %q", tc.reply, doneMsg, tc.want)
+		}
+		if !strings.Contains(userPrompt, "修改意见：nobody has arrived yet") || !strings.Contains(userPrompt, "edit_draft") {
+			t.Fatalf("fix prompt missing instruction or tool hint: %q", userPrompt)
+		}
+	}
+}
+
 // Sanity check that prompt.Build accepts keyword placeholder branch directly.
 var _ = prompt.Build
 

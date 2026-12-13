@@ -25,7 +25,9 @@ import type {
 	PresetItem,
 	Provider,
 	ProviderModelItem,
-	ProviderTestResult,
+	ProviderModelOverrides,
+	PresetScript,
+	STChatCompletionSettings,
 	ProviderType,
 	RawStatePayload,
 	RegexPatch,
@@ -55,7 +57,11 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
 	} catch {
 		// ignore non-JSON error body
 	}
-	if (res.status === 401 && typeof window !== 'undefined' && window.location.pathname !== '/login') {
+	if (
+		res.status === 401 &&
+		typeof window !== 'undefined' &&
+		window.location.pathname !== '/login'
+	) {
 		navigate('/login');
 	}
 	return new ApiError(res.status, code, msg);
@@ -308,7 +314,10 @@ export const api = {
 		}),
 	deletePresetEntry: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/preset-entries/${id}`, { method: 'DELETE' }),
-	reorderPresetEntries: (presetId: number, entries: Array<{ id: number; zone: 'before' | 'after' }>) =>
+	reorderPresetEntries: (
+		presetId: number,
+		entries: Array<{ id: number; zone: 'before' | 'after' }>
+	) =>
 		apiFetch<PresetEntry[]>(`/api/presets/${presetId}/order`, {
 			method: 'PUT',
 			body: JSON.stringify({ entries })
@@ -317,8 +326,7 @@ export const api = {
 		apiFetch<{ ok: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
 	resetPreset: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/presets/${id}/reset`, { method: 'POST' }),
-	copyPreset: (id: number) =>
-		apiFetch<PresetItem>(`/api/presets/${id}/copy`, { method: 'POST' }),
+	copyPreset: (id: number) => apiFetch<PresetItem>(`/api/presets/${id}/copy`, { method: 'POST' }),
 
 	listRegex: (scope?: string, owner?: number) => {
 		const q = new URLSearchParams();
@@ -337,8 +345,7 @@ export const api = {
 			method: 'PATCH',
 			body: JSON.stringify(typeof patch === 'boolean' ? { disabled: patch } : patch)
 		}),
-	deleteRegex: (id: number) =>
-		apiFetch<{ ok: boolean }>(`/api/regex/${id}`, { method: 'DELETE' }),
+	deleteRegex: (id: number) => apiFetch<{ ok: boolean }>(`/api/regex/${id}`, { method: 'DELETE' }),
 
 	listPersonas: () => apiFetch<Persona[]>('/api/personas'),
 	createPersona: (data: { name: string; description: string; is_default: boolean }) =>
@@ -378,13 +385,17 @@ export const api = {
 		}),
 	deleteProvider: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/providers/${id}`, { method: 'DELETE' }),
-	testProvider: (id: number, model?: string) =>
-		apiFetch<ProviderTestResult>(`/api/providers/${id}/test`, {
-			method: 'POST',
-			body: model ? JSON.stringify({ model }) : undefined
+	/** Locally cached model list (no upstream request). */
+	listProviderModels: (id: number) => apiFetch<ProviderModelItem[]>(`/api/providers/${id}/models`),
+	/** Fetch the model list upstream and replace the local cache. */
+	refreshProviderModels: (id: number) =>
+		apiFetch<ProviderModelItem[]>(`/api/providers/${id}/models/refresh`, { method: 'POST' }),
+	/** Set overrides; a null value resets that field to the catalog value. */
+	patchProviderModel: (id: number, modelId: string, patch: Partial<ProviderModelOverrides>) =>
+		apiFetch<ProviderModelItem>(`/api/providers/${id}/models`, {
+			method: 'PATCH',
+			body: JSON.stringify({ model_id: modelId, ...patch })
 		}),
-	listProviderModels: (id: number) =>
-		apiFetch<ProviderModelItem[]>(`/api/providers/${id}/models`),
 
 	listProfiles: () => apiFetch<ModelProfile[]>('/api/profiles'),
 	createProfile: (data: {
@@ -463,8 +474,7 @@ export const api = {
 	deleteChat: (chatId: number) =>
 		apiFetch<{ ok: boolean }>(`/api/chats/${chatId}`, { method: 'DELETE' }),
 	getChatMemory: (chatId: number) => apiFetch<ChatMemoryResponse>(`/api/chats/${chatId}/memory`),
-	getChatLorebooks: (chatId: number) =>
-		apiFetch<ChatLorebook[]>(`/api/chats/${chatId}/lorebooks`),
+	getChatLorebooks: (chatId: number) => apiFetch<ChatLorebook[]>(`/api/chats/${chatId}/lorebooks`),
 	setChatLorebooks: (chatId: number, ids: number[]) =>
 		apiFetch<ChatLorebook[]>(`/api/chats/${chatId}/lorebooks`, {
 			method: 'PUT',
@@ -534,6 +544,14 @@ export const api = {
 	listCharacterScripts: (charId: number) =>
 		apiFetch<CardScriptFull[]>(`/api/characters/${charId}/scripts`),
 
+	/** 酒馆助手 scripts carried by a preset (read from its original JSON). */
+	listPresetScripts: (presetId: number) =>
+		apiFetch<PresetScript[]>(`/api/presets/${presetId}/scripts`),
+
+	/** The preset as SillyTavern's chatCompletionSettings (prompts + prompt_order). */
+	getPresetSTSettings: (presetId: number) =>
+		apiFetch<STChatCompletionSettings>(`/api/presets/${presetId}/st-settings`),
+
 	patchCardScript: (id: number, enabled: boolean) =>
 		apiFetch<CardScriptSummary>(`/api/card-scripts/${id}`, {
 			method: 'PATCH',
@@ -544,11 +562,11 @@ export const api = {
 		apiFetch<CharacterStateTemplate>(`/api/characters/${charId}/state-template`),
 
 	putCharacterStateSchema: (charId: number, jsonSchema: unknown) =>
-		apiFetch<{ character_id: number; state_template: { field_count: number; tuple_count: number } }>(
-			`/api/characters/${charId}/state-schema`,
-			{
-				method: 'PUT',
-				body: JSON.stringify({ json_schema: jsonSchema })
-			}
-		)
+		apiFetch<{
+			character_id: number;
+			state_template: { field_count: number; tuple_count: number };
+		}>(`/api/characters/${charId}/state-schema`, {
+			method: 'PUT',
+			body: JSON.stringify({ json_schema: jsonSchema })
+		})
 };

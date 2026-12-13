@@ -128,5 +128,30 @@ test('stripEJSTags removes <% %> outside code blocks while preserving fenced and
 	);
 
 	const rule = makeRule({ find_regex: '/world/g', replace_string: 'EARTH' });
-	assert.equal(applyDisplayRegexes([rule], stripped, 'assistant', 0, macros).split('\n')[0], 'Hello EARTH !');
+	assert.equal(
+		applyDisplayRegexes([rule], stripped, 'assistant', 0, macros).split('\n')[0],
+		'Hello EARTH !'
+	);
+});
+
+test('extractIframeBlocks: an inner fenced HTML document becomes a nested frame', () => {
+	const panel =
+		'<!DOCTYPE html><html><body><button id="b">选项</button><script>1</script></body></html>';
+	const msg = [
+		'```html',
+		'<html><body><div id="src">',
+		'```html',
+		panel,
+		'```</div>',
+		'</body></html>',
+		'```'
+	].join('\n');
+	const { frames } = extractIframeBlocks(msg);
+	assert.equal(frames.length, 1);
+	const m = /<iframe data-at-nested="([^"]+)"/.exec(frames[0].code);
+	assert.ok(m, frames[0].code);
+	const decoded = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
+	assert.equal(decoded, panel);
+	assert.ok(frames[0].code.includes('</iframe></div>'));
+	assert.ok(!frames[0].code.includes('```'));
 });

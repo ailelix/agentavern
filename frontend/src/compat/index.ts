@@ -15,6 +15,7 @@ import { createMvuGlobal } from './mvu.ts';
 import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 import { wrapWithCompatProxy } from './proxy.ts';
 import { executeSlashCommand, type SlashExecContext } from './slash.ts';
+import { TopSillyTavern } from './stContext.ts';
 import type {
 	CallGenerateOptions,
 	CompatChatMessage,
@@ -43,6 +44,9 @@ class CompatHostRuntime implements CompatGlobal {
 	private scriptButtonsMap = new Map<string, ScriptButton[]>();
 	private initPromise: Promise<void> | null = null;
 	private loadedChatId = 0;
+	readonly topST = new TopSillyTavern(this.bus, this.cache, (prompts) =>
+		this.runGenerateRaw({ ordered_prompts: prompts })
+	);
 
 	[key: string]: unknown;
 
@@ -58,10 +62,16 @@ class CompatHostRuntime implements CompatGlobal {
 			return this.initPromise;
 		}
 		this.loadedChatId = chatId;
+		void this.topST.setChat(chatId);
 		this.initPromise = this.cache.load(chatId).catch((err) => {
 			compatReport.recordWriteFailure('initChat', err instanceof Error ? err.message : String(err));
 		});
 		return this.initPromise;
+	}
+
+	/** Sets the preset that top-level scripts see as SillyTavern's chat-completion preset. */
+	async setActivePreset(presetId: number | null): Promise<void> {
+		await this.topST.setPreset(presetId);
 	}
 
 	async refreshCache(chatId?: number): Promise<void> {
@@ -839,6 +849,7 @@ export function installCompatHost(): CompatHostRuntime {
 	const w = window as unknown as { AgenTavernCompat?: CompatHostRuntime };
 	if (!singleton) {
 		singleton = new CompatHostRuntime();
+		singleton.topST.install();
 	}
 	w.AgenTavernCompat = singleton;
 	return singleton;

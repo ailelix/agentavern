@@ -9,6 +9,7 @@
 	import { api, ApiError } from '../lib/api.ts';
 	import type {
 		AppearanceStats,
+		AppSettings,
 		AuthStatus,
 		CatalogStatus,
 		ModelProfile,
@@ -41,12 +42,9 @@
 	// Agent & Memory form state
 	let defaultProfileId = $state<string>('');
 	let backgroundProfileId = $state<string>('');
-	let rawWindowTokens = $state(16000);
-	let compactionChunkTokens = $state(6000);
 	let memoryUpdateMode = $state<'compaction' | 'every_reply'>('compaction');
-	let maxContextStr = $state('');
 	let renderDepth = $state(5);
-	let savingAgent = $state(false);
+	let presetKinds = $state<Record<number, string>>({});
 	let refreshingCatalog = $state(false);
 
 	// Persona create / edit state
@@ -83,26 +81,25 @@
 		const s = settingsStore.data;
 		defaultProfileId = s.default_profile_id ? String(s.default_profile_id) : '';
 		backgroundProfileId = s.background_profile_id ? String(s.background_profile_id) : '';
-		rawWindowTokens = s.raw_window_tokens;
-		compactionChunkTokens = s.compaction_chunk_tokens;
 		memoryUpdateMode = s.memory_update_mode;
-		maxContextStr = s.max_context_tokens !== null ? String(s.max_context_tokens) : '';
 		renderDepth = s.render_depth;
 	}
 
 	async function loadAll() {
 		loading = true;
 		try {
-			const [, ps, profs, rx, cat, auth] = await Promise.all([
+			const [, ps, profs, rx, cat, auth, presetList] = await Promise.all([
 				loadSettings(),
 				api.listPersonas(),
 				api.listProfiles(),
 				api.listRegex('global', 0),
 				api.getCatalogStatus(),
-				api.authStatus()
+				api.authStatus(),
+				api.listPresets()
 			]);
 			personas = ps;
 			profiles = profs;
+			presetKinds = Object.fromEntries(presetList.map((p) => [p.id, p.kind]));
 			globalRegex = rx;
 			catalogStatus = cat;
 			authStatus = auth;
@@ -118,40 +115,28 @@
 		void loadAll();
 	});
 
-	async function saveRenderDepth() {
-		const depth = Math.max(1, Math.min(9999, Math.round(renderDepth) || 5));
-		renderDepth = depth;
+	let usesBgPreset = (p: ModelProfile) =>
+		p.preset_id !== null && presetKinds[p.preset_id] === 'background';
+	let writingProfiles = $derived(profiles.filter((p) => !usesBgPreset(p)));
+	let backgroundProfiles = $derived(profiles.filter(usesBgPreset));
+
+	// Every setting saves as soon as it changes; on failure the form snaps back to the server value.
+	async function putSettings(patch: Partial<AppSettings>) {
 		try {
-			const updated = await api.putSettings({ render_depth: depth });
-			settingsStore.data = updated;
-			toast('ok', t('common.saved'));
+			settingsStore.data = await api.putSettings(patch);
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
 		}
+		syncSettingsFields();
 	}
 
-	async function saveAgentMemory(e: SubmitEvent) {
-		e.preventDefault();
-		savingAgent = true;
-		try {
-			const parsedMaxCtx = maxContextStr.trim() === '' ? null : Number(maxContextStr);
-			const updated = await api.putSettings({
-				default_profile_id: defaultProfileId ? Number(defaultProfileId) : null,
-				background_profile_id: backgroundProfileId ? Number(backgroundProfileId) : null,
-				raw_window_tokens: Number(rawWindowTokens),
-				compaction_chunk_tokens: Number(compactionChunkTokens),
-				memory_update_mode: memoryUpdateMode,
-				max_context_tokens:
-					parsedMaxCtx !== null && Number.isFinite(parsedMaxCtx) ? parsedMaxCtx : null
-			});
-			settingsStore.data = updated;
-			syncSettingsFields();
-			toast('ok', t('common.saved'));
-		} catch (err) {
-			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
-		} finally {
-			savingAgent = false;
+	function commitRenderDepth() {
+		const depth = Math.max(1, Math.min(9999, Math.round(renderDepth) || 5));
+		if (depth === settingsStore.data.render_depth) {
+			renderDepth = depth;
+			return;
 		}
+		void putSettings({ render_depth: depth });
 	}
 
 	async function createPersona(e: SubmitEvent) {
@@ -175,15 +160,11 @@
 	}
 
 	async function savePersona(p: Persona) {
-		if (!editPersonaName.trim()) return;
+		const name = editPersonaName.trim();
+		if (!name || (name === p.name && editPersonaDesc === p.description)) return;
 		try {
-			await api.patchPersona(p.id, {
-				name: editPersonaName.trim(),
-				description: editPersonaDesc
-			});
+			await api.patchPersona(p.id, { name, description: editPersonaDesc });
 			personas = await api.listPersonas();
-			editingPersonaId = null;
-			toast('ok', t('common.saved'));
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
 		}
@@ -312,9 +293,7 @@
 							onchange={(e) =>
 								saveAppearance({
 									avatarShape: (e.currentTarget as HTMLSelectElement).value as
-										| 'circle'
-										| 'square'
-										| 'hidden'
+										'circle' | 'square' | 'hidden'
 								})}
 						>
 							<option value="circle">{t('settings.avatarCircle')}</option>
@@ -331,8 +310,7 @@
 							onchange={(e) =>
 								saveAppearance({
 									processDisplay: (e.currentTarget as HTMLSelectElement).value as
-										| 'compact'
-										| 'detailed'
+										'compact' | 'detailed'
 								})}
 						>
 							<option value="compact">{t('settings.processCompact')}</option>
@@ -340,11 +318,27 @@
 						</select>
 					</Field>
 
+					<Field label={t('settings.chatWidth')}>
+						<select
+							value={String(appearance.chatWidth)}
+							onchange={(e) =>
+								saveAppearance({ chatWidth: Number((e.currentTarget as HTMLSelectElement).value) })}
+						>
+							<option value="720">{t('settings.chatWidthNarrow')}</option>
+							<option value="900">{t('settings.chatWidthMedium')}</option>
+							<option value="1200">{t('settings.chatWidthWide')}</option>
+							<option value="0">{t('settings.chatWidthFull')}</option>
+						</select>
+					</Field>
+
 					<Field label={t('settings.renderDepth')}>
-						<div class="inline-row">
-							<input type="number" min="1" max="9999" bind:value={renderDepth} />
-							<button type="button" onclick={saveRenderDepth}>{t('common.save')}</button>
-						</div>
+						<input
+							type="number"
+							min="1"
+							max="9999"
+							bind:value={renderDepth}
+							onchange={commitRenderDepth}
+						/>
 					</Field>
 
 					<Field label={t('settings.language')}>
@@ -416,17 +410,21 @@
 								{#if editingPersonaId === p.id}
 									<div class="persona-edit">
 										<Field label={t('settings.personaName')}>
-											<input type="text" bind:value={editPersonaName} />
+											<input
+												type="text"
+												bind:value={editPersonaName}
+												onchange={() => savePersona(p)}
+											/>
 										</Field>
 										<Field label={t('settings.personaDesc')}>
-											<textarea rows="3" bind:value={editPersonaDesc}></textarea>
+											<textarea
+												rows="3"
+												bind:value={editPersonaDesc}
+												onchange={() => savePersona(p)}></textarea>
 										</Field>
 										<div class="btn-group">
 											<button type="button" onclick={() => (editingPersonaId = null)}>
-												{t('common.cancel')}
-											</button>
-											<button type="button" class="primary" onclick={() => savePersona(p)}>
-												{t('common.save')}
+												{t('common.done')}
 											</button>
 										</div>
 									</div>
@@ -471,59 +469,48 @@
 
 			<section id="sec-agent" class="group">
 				<h2>{t('settings.secAgentMemory')}</h2>
-				<form onsubmit={saveAgentMemory}>
-					<div class="grid-two">
-						<Field label={t('settings.defaultProfile')}>
-							<select bind:value={defaultProfileId}>
-								<option value="">{t('common.none')}</option>
-								{#each profiles as prof (prof.id)}
-									<option value={String(prof.id)}>{prof.name}</option>
-								{/each}
-							</select>
-						</Field>
-						<Field label={t('settings.backgroundProfile')}>
-							<select bind:value={backgroundProfileId}>
-								<option value="">{t('settings.noBackgroundProfile')}</option>
-								{#each profiles as prof (prof.id)}
-									<option value={String(prof.id)}>{prof.name}</option>
-								{/each}
-							</select>
-						</Field>
-					</div>
+				<div class="grid-two">
+					<Field label={t('settings.defaultProfile')}>
+						<select
+							bind:value={defaultProfileId}
+							onchange={() =>
+								putSettings({
+									default_profile_id: defaultProfileId ? Number(defaultProfileId) : null
+								})}
+						>
+							<option value="">{t('common.none')}</option>
+							{#each writingProfiles as prof (prof.id)}
+								<option value={String(prof.id)}>{prof.name}</option>
+							{/each}
+						</select>
+					</Field>
+					<Field label={t('settings.backgroundProfile')}>
+						<select
+							bind:value={backgroundProfileId}
+							onchange={() =>
+								putSettings({
+									background_profile_id: backgroundProfileId ? Number(backgroundProfileId) : null
+								})}
+						>
+							<option value="">{t('settings.noBackgroundProfile')}</option>
+							{#each backgroundProfiles as prof (prof.id)}
+								<option value={String(prof.id)}>{prof.name}</option>
+							{/each}
+						</select>
+					</Field>
+				</div>
 
-					<div class="grid-two">
-						<Field label={t('settings.rawWindow')}>
-							<input type="number" min="1000" max="500000" bind:value={rawWindowTokens} />
-						</Field>
-						<Field label={t('settings.compactionChunk')}>
-							<input type="number" min="500" max="200000" bind:value={compactionChunkTokens} />
-						</Field>
-					</div>
-
-					<div class="grid-two">
-						<Field label={t('settings.memoryMode')}>
-							<select bind:value={memoryUpdateMode}>
-								<option value="compaction">{t('settings.memoryModeCompaction')}</option>
-								<option value="every_reply">{t('settings.memoryModeEveryReply')}</option>
-							</select>
-						</Field>
-						<Field label={t('settings.maxContext')}>
-							<input
-								type="number"
-								min="2000"
-								max="2000000"
-								placeholder={t('settings.followModel')}
-								bind:value={maxContextStr}
-							/>
-						</Field>
-					</div>
-
-					<div class="row-end">
-						<button type="submit" class="primary" disabled={savingAgent}>
-							{savingAgent ? t('common.saving') : t('common.save')}
-						</button>
-					</div>
-				</form>
+				<div class="grid-two">
+					<Field label={t('settings.memoryMode')}>
+						<select
+							bind:value={memoryUpdateMode}
+							onchange={() => putSettings({ memory_update_mode: memoryUpdateMode })}
+						>
+							<option value="compaction">{t('settings.memoryModeCompaction')}</option>
+							<option value="every_reply">{t('settings.memoryModeEveryReply')}</option>
+						</select>
+					</Field>
+				</div>
 			</section>
 
 			<section id="sec-regex" class="group">
@@ -564,7 +551,9 @@
 				<div class="catalog-box">
 					<div class="kv">
 						<span class="muted">{t('settings.secAuth')}</span>
-						<span>{authStatus.enabled ? t('settings.authEnabled') : t('settings.authDisabled')}</span>
+						<span>
+							{authStatus.enabled ? t('settings.authEnabled') : t('settings.authDisabled')}
+						</span>
 					</div>
 					<p class="muted note">{t('settings.authHint')}</p>
 					{#if authStatus.enabled}
@@ -695,18 +684,8 @@
 
 	.grid-three {
 		display: grid;
-		grid-template-columns: 1fr 1fr 1fr;
+		grid-template-columns: 1fr 1fr;
 		gap: 12px;
-	}
-
-	.inline-row {
-		display: flex;
-		gap: 6px;
-		align-items: center;
-	}
-
-	.inline-row input {
-		flex: 1;
 	}
 
 	.sub-block {
