@@ -41,6 +41,7 @@ type testEnv struct {
 	store  *store.Store
 	chat   *chat.Service
 	jobs   *jobs.Queue
+	assets *assets.Store
 	db     *gorm.DB
 	ts     *httptest.Server
 	client *http.Client
@@ -93,6 +94,7 @@ func setupTestServer(t *testing.T, password string) *testEnv {
 		store:  st,
 		chat:   chatSvc,
 		jobs:   chatSvc.Jobs(),
+		assets: assetStore,
 		db:     db,
 		ts:     ts,
 		client: client,

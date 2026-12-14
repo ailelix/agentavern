@@ -316,16 +316,9 @@ func (s *Server) putCharacterAvatar(c *gin.Context) {
 	switch ext {
 	case "png", "jpg", "jpeg", "webp", "gif":
 	default:
-		switch http.DetectContentType(data) {
-		case "image/png":
-			ext = "png"
-		case "image/jpeg":
-			ext = "jpg"
-		case "image/webp":
-			ext = "webp"
-		case "image/gif":
-			ext = "gif"
-		default:
+		var ok bool
+		ext, ok = sniffImageExt(data)
+		if !ok {
 			writeErr(c, http.StatusBadRequest, CodeBadRequest, "仅支持 png、jpg、webp 或 gif 格式的图片")
 			return
 		}

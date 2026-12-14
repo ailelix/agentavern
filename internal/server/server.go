@@ -101,6 +101,9 @@ func (s *Server) Handler(debug bool) http.Handler {
 func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.POST("/import", s.importResource)
 	api.GET("/assets/*path", s.getAsset)
+	api.GET("/wallpapers", s.listWallpapers)
+	api.POST("/wallpapers", s.postWallpaper)
+	api.DELETE("/wallpapers/*path", s.deleteWallpaper)
 
 	api.GET("/characters", s.listCharacters)
 	api.GET("/characters/:id", s.getCharacter)
