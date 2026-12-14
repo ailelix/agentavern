@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 )
 
 // ErrInvalidPath is returned when an asset path is empty, absolute, or attempts directory traversal.
@@ -36,10 +39,17 @@ func New(dir string) (*Store, error) {
 	return &Store{dir: abs}, nil
 }
 
+func validateKind(kind string) error {
+	if kind == "" || strings.ContainsAny(kind, `/\`) || kind == "." || kind == ".." {
+		return fmt.Errorf("%w: invalid kind %q", ErrInvalidPath, kind)
+	}
+	return nil
+}
+
 // Save stores data under <kind>/<hash[:2]>/<hash>.<ext> and returns the relative path.
 func (s *Store) Save(kind string, data []byte, ext string) (string, error) {
-	if kind == "" || strings.ContainsAny(kind, `/\`) || kind == "." || kind == ".." {
-		return "", fmt.Errorf("%w: invalid kind %q", ErrInvalidPath, kind)
+	if err := validateKind(kind); err != nil {
+		return "", err
 	}
 	ext = strings.TrimPrefix(ext, ".")
 	if strings.ContainsAny(ext, `/\`) || strings.Contains(ext, "..") {
@@ -89,26 +99,107 @@ func (s *Store) Save(kind string, data []byte, ext string) (string, error) {
 	return relPath, nil
 }
 
-// Open opens a stored asset by relative path, rejecting absolute or escaping paths.
-func (s *Store) Open(relPath string) (io.ReadCloser, error) {
+type listedAsset struct {
+	path    string
+	modTime time.Time
+}
+
+// List returns asset paths under kind, newest first. Temporary upload files are omitted.
+func (s *Store) List(kind string) ([]string, error) {
+	if err := validateKind(kind); err != nil {
+		return nil, err
+	}
+
+	root := filepath.Join(s.dir, kind)
+	files := make([]listedAsset, 0)
+	err := filepath.WalkDir(root, func(fullPath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".tmp-") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, fullPath)
+		if err != nil {
+			return err
+		}
+		files = append(files, listedAsset{
+			path:    path.Join(kind, filepath.ToSlash(rel)),
+			modTime: info.ModTime(),
+		})
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list assets: %w", err)
+	}
+
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].modTime.Equal(files[j].modTime) {
+			return files[i].path < files[j].path
+		}
+		return files[i].modTime.After(files[j].modTime)
+	})
+	result := make([]string, len(files))
+	for i, file := range files {
+		result[i] = file.path
+	}
+	return result, nil
+}
+
+func cleanRelPath(relPath string) (string, error) {
 	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, `\`) || filepath.IsAbs(relPath) {
-		return nil, ErrInvalidPath
+		return "", ErrInvalidPath
 	}
 	normalized := strings.ReplaceAll(relPath, `\`, "/")
 	for _, seg := range strings.Split(normalized, "/") {
 		if seg == ".." {
-			return nil, ErrInvalidPath
+			return "", ErrInvalidPath
 		}
 	}
 	cleaned := path.Clean(normalized)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return nil, ErrInvalidPath
+		return "", ErrInvalidPath
 	}
+	return cleaned, nil
+}
 
+func (s *Store) resolveRelPath(relPath string) (string, error) {
+	cleaned, err := cleanRelPath(relPath)
+	if err != nil {
+		return "", err
+	}
 	fullPath := filepath.Join(s.dir, filepath.FromSlash(cleaned))
 	relCheck, err := filepath.Rel(s.dir, fullPath)
 	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-		return nil, ErrInvalidPath
+		return "", ErrInvalidPath
+	}
+	return fullPath, nil
+}
+
+// Open opens a stored asset by relative path, rejecting absolute or escaping paths.
+func (s *Store) Open(relPath string) (io.ReadCloser, error) {
+	fullPath, err := s.resolveRelPath(relPath)
+	if err != nil {
+		return nil, err
 	}
 	return os.Open(fullPath)
+}
+
+// Delete removes a stored asset by relative path, rejecting absolute or escaping paths.
+func (s *Store) Delete(relPath string) error {
+	fullPath, err := s.resolveRelPath(relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(fullPath); err != nil {
+		return fmt.Errorf("delete asset: %w", err)
+	}
+	return nil
 }
