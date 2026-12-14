@@ -1,4 +1,5 @@
 <script lang="ts">
+	import ExpandableTextarea from '../../components/ExpandableTextarea.svelte';
 	import Field from '../../components/Field.svelte';
 	import Icon from '../../components/Icon.svelte';
 	import ImportReportView from '../../components/ImportReport.svelte';
@@ -143,16 +144,16 @@
 	</div>
 
 	<Field label={t('char.fieldDescription')}>
-		<textarea rows="5" bind:value={description}></textarea>
+		<ExpandableTextarea rows={5} label={t('char.fieldDescription')} bind:value={description} />
 	</Field>
 	<Field label={t('char.fieldPersonality')}>
-		<textarea rows="3" bind:value={personality}></textarea>
+		<ExpandableTextarea rows={3} label={t('char.fieldPersonality')} bind:value={personality} />
 	</Field>
 	<Field label={t('char.fieldScenario')}>
-		<textarea rows="3" bind:value={scenario}></textarea>
+		<ExpandableTextarea rows={3} label={t('char.fieldScenario')} bind:value={scenario} />
 	</Field>
 	<Field label={t('char.fieldFirstMes')}>
-		<textarea rows="5" bind:value={firstMes}></textarea>
+		<ExpandableTextarea rows={5} label={t('char.fieldFirstMes')} bind:value={firstMes} />
 	</Field>
 
 	<div class="alt-section">
@@ -165,7 +166,11 @@
 		</div>
 		{#each altGreetings as _, idx (idx)}
 			<div class="alt-item">
-				<textarea rows="3" bind:value={altGreetings[idx]}></textarea>
+				<ExpandableTextarea
+					rows={3}
+					label={t('char.fieldAltGreetings')}
+					bind:value={altGreetings[idx]}
+				/>
 				<button
 					type="button"
 					class="danger"
@@ -179,16 +184,16 @@
 	</div>
 
 	<Field label={t('char.fieldMesExample')}>
-		<textarea rows="4" bind:value={mesExample}></textarea>
+		<ExpandableTextarea rows={4} label={t('char.fieldMesExample')} bind:value={mesExample} />
 	</Field>
 	<Field label={t('char.fieldSystemPrompt')}>
-		<textarea rows="3" bind:value={systemPrompt}></textarea>
+		<ExpandableTextarea rows={3} label={t('char.fieldSystemPrompt')} bind:value={systemPrompt} />
 	</Field>
 	<Field label={t('char.fieldPostHistory')}>
-		<textarea rows="3" bind:value={postHistory}></textarea>
+		<ExpandableTextarea rows={3} label={t('char.fieldPostHistory')} bind:value={postHistory} />
 	</Field>
 	<Field label={t('char.fieldCreatorNotes')}>
-		<textarea rows="3" bind:value={creatorNotes}></textarea>
+		<ExpandableTextarea rows={3} label={t('char.fieldCreatorNotes')} bind:value={creatorNotes} />
 	</Field>
 
 	<div class="form-foot">
@@ -282,8 +287,9 @@
 		align-items: flex-start;
 	}
 
-	.alt-item textarea {
+	.alt-item > :global(.expandable-textarea) {
 		flex: 1;
+		min-width: 0;
 	}
 
 	.form-foot {
