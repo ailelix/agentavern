@@ -1,7 +1,7 @@
 <script lang="ts">
-	import Field from '../../components/Field.svelte';
 	import Icon from '../../components/Icon.svelte';
 	import Toggle from '../../components/Toggle.svelte';
+	import PresetEntryEditor from './PresetEntryEditor.svelte';
 	import { t } from '../../i18n/index.ts';
 	import { api, ApiError } from '../../lib/api.ts';
 	import type { PresetEntry } from '../../lib/types.ts';
@@ -15,16 +15,9 @@
 
 	let { presetId, entries, onchange }: Props = $props();
 
-	let expandedId = $state<number | null>(null);
-	let editName = $state('');
-	let editContent = $state('');
-	let savingEdit = $state(false);
-
-	let creating = $state(false);
-	let newName = $state('');
-	let newZone = $state<'before' | 'after'>('before');
-	let newRole = $state('system');
-	let newContent = $state('');
+	let editorOpen = $state(false);
+	let editingEntry = $state<PresetEntry | null>(null);
+	let editorZone = $state<'before' | 'after'>('before');
 
 	let draggingId = $state<number | null>(null);
 	let dropZoneHighlight = $state<'before' | 'after' | null>(null);
@@ -32,15 +25,17 @@
 	let beforeEntries = $derived(entries.filter((e) => e.zone !== 'after'));
 	let afterEntries = $derived(entries.filter((e) => e.zone === 'after'));
 
-	function expand(entry: PresetEntry) {
+	function openEntryEditor(entry: PresetEntry) {
 		if (entry.marker) return;
-		if (expandedId === entry.id) {
-			expandedId = null;
-			return;
-		}
-		expandedId = entry.id;
-		editName = entry.name;
-		editContent = entry.content;
+		editingEntry = entry;
+		editorZone = entry.zone === 'after' ? 'after' : 'before';
+		editorOpen = true;
+	}
+
+	function openCreateEditor(zone: 'before' | 'after') {
+		editingEntry = null;
+		editorZone = zone;
+		editorOpen = true;
 	}
 
 	async function toggleEnabled(entry: PresetEntry) {
@@ -52,54 +47,16 @@
 		}
 	}
 
-	async function saveEdit(entry: PresetEntry) {
-		const trimmedName = editName.trim();
-		if (!trimmedName) return;
-		savingEdit = true;
-		try {
-			const updated = await api.patchPresetEntry(entry.id, {
-				name: trimmedName,
-				content: editContent
-			});
-			onchange(entries.map((item) => (item.id === entry.id ? updated : item)));
-			expandedId = null;
-			toast('ok', t('common.saved'));
-		} catch (err) {
-			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
-		} finally {
-			savingEdit = false;
-		}
+	function handleEntrySaved(saved: PresetEntry) {
+		onchange(
+			entries.some((item) => item.id === saved.id)
+				? entries.map((item) => (item.id === saved.id ? saved : item))
+				: [...entries, saved]
+		);
 	}
 
-	async function deleteEntry(entry: PresetEntry) {
-		try {
-			await api.deletePresetEntry(entry.id);
-			onchange(entries.filter((item) => item.id !== entry.id));
-			if (expandedId === entry.id) expandedId = null;
-			toast('ok', t('common.deleted'));
-		} catch (err) {
-			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
-		}
-	}
-
-	async function createEntry(e: SubmitEvent) {
-		e.preventDefault();
-		if (!newName.trim()) return;
-		try {
-			const created = await api.createPresetEntry(presetId, {
-				name: newName.trim(),
-				content: newContent,
-				zone: newZone,
-				original_role: newRole
-			});
-			onchange([...entries, created]);
-			newName = '';
-			newContent = '';
-			creating = false;
-			toast('ok', t('common.saved'));
-		} catch (err) {
-			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
-		}
+	function handleEntryDeleted(entryId: number) {
+		onchange(entries.filter((item) => item.id !== entryId));
 	}
 
 	async function commitOrder(nextBefore: PresetEntry[], nextAfter: PresetEntry[]) {
@@ -187,41 +144,7 @@
 <div class="entries-wrap">
 	<div class="entries-top">
 		<span class="muted hint">{t('presets.dragHint')}</span>
-		<button type="button" onclick={() => (creating = !creating)}>
-			<Icon name="plus" size={14} />
-			<span>{t('presets.newEntry')}</span>
-		</button>
 	</div>
-
-	{#if creating}
-		<form class="editor-box" onsubmit={createEntry}>
-			<div class="grid-three">
-				<Field label={t('presets.entryName')}>
-					<input type="text" bind:value={newName} required />
-				</Field>
-				<Field label={t('presets.entryZone')}>
-					<select bind:value={newZone}>
-						<option value="before">{t('presets.zoneBefore')}</option>
-						<option value="after">{t('presets.zoneAfter')}</option>
-					</select>
-				</Field>
-				<Field label={t('presets.entryRole')}>
-					<select bind:value={newRole}>
-						<option value="system">system</option>
-						<option value="user">user</option>
-						<option value="assistant">assistant</option>
-					</select>
-				</Field>
-			</div>
-			<Field label={t('presets.entryContent')}>
-				<textarea rows="4" bind:value={newContent}></textarea>
-			</Field>
-			<div class="row-end">
-				<button type="button" onclick={() => (creating = false)}>{t('common.cancel')}</button>
-				<button type="submit" class="primary">{t('common.create')}</button>
-			</div>
-		</form>
-	{/if}
 
 	{#each [{ zone: 'before' as const, label: t('presets.zoneBefore'), list: beforeEntries }, { zone: 'after' as const, label: t('presets.zoneAfter'), list: afterEntries }] as group (group.zone)}
 		<div
@@ -240,7 +163,13 @@
 				handleDropOnZoneEnd(group.zone);
 			}}
 		>
-			<div class="zone-label">{group.label}</div>
+			<div class="zone-head">
+				<div class="zone-label">{group.label}</div>
+				<button type="button" class="new-entry-btn" onclick={() => openCreateEditor(group.zone)}>
+					<Icon name="plus" size={13} />
+					<span>{t('presets.newEntry')}</span>
+				</button>
+			</div>
 			{#each group.list as entry, idx (entry.id)}
 				<div
 					class="entry-wrap"
@@ -273,7 +202,7 @@
 							type="button"
 							class="entry-name-btn"
 							disabled={entry.marker}
-							onclick={() => expand(entry)}
+							onclick={() => openEntryEditor(entry)}
 						>
 							<span class="entry-name">
 								{entry.marker ? `‹${entry.name}›` : entry.name}
@@ -321,39 +250,20 @@
 
 						<Toggle checked={entry.enabled} onchange={() => toggleEnabled(entry)} />
 					</div>
-
-					{#if expandedId === entry.id && !entry.marker}
-						<div class="entry-editor">
-							<Field label={t('presets.entryName')}>
-								<input type="text" bind:value={editName} />
-							</Field>
-							<Field label={t('presets.entryContent')}>
-								<textarea rows="6" bind:value={editContent}></textarea>
-							</Field>
-							<div class="row-end">
-								<button type="button" class="danger" onclick={() => deleteEntry(entry)}>
-									{t('common.delete')}
-								</button>
-								<div class="btn-group">
-									<button type="button" onclick={() => (expandedId = null)}>
-										{t('common.cancel')}
-									</button>
-									<button
-										type="button"
-										class="primary"
-										disabled={savingEdit}
-										onclick={() => saveEdit(entry)}
-									>
-										{savingEdit ? t('common.saving') : t('common.save')}
-									</button>
-								</div>
-							</div>
-						</div>
-					{/if}
 				</div>
 			{/each}
 		</div>
 	{/each}
+
+	<PresetEntryEditor
+		open={editorOpen}
+		{presetId}
+		entry={editingEntry}
+		zone={editorZone}
+		onsaved={handleEntrySaved}
+		ondeleted={handleEntryDeleted}
+		onclose={() => (editorOpen = false)}
+	/>
 </div>
 
 <style>
@@ -375,19 +285,6 @@
 		font-size: 12px;
 	}
 
-	.editor-box {
-		border: 1px solid var(--line);
-		border-radius: var(--radius);
-		background: var(--surface);
-		padding: 12px;
-	}
-
-	.grid-three {
-		display: grid;
-		grid-template-columns: 2fr 1fr 1fr;
-		gap: 10px;
-	}
-
 	.zone-block {
 		border: 1px solid var(--line);
 		border-radius: var(--radius);
@@ -399,11 +296,23 @@
 		border-color: var(--accent);
 	}
 
+	.zone-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+
 	.zone-label {
 		font-size: 11.5px;
 		color: var(--muted);
 		padding: 6px 0 4px;
 		letter-spacing: 0.04em;
+	}
+
+	.new-entry-btn {
+		padding: 2px 6px;
+		font-size: 11px;
 	}
 
 	.entry-wrap {
@@ -481,30 +390,7 @@
 		font-size: 11px;
 	}
 
-	.entry-editor {
-		background: var(--surface);
-		border-top: 1px solid var(--line);
-		padding: 12px;
-	}
-
-	.row-end {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-	}
-
-	.btn-group {
-		display: flex;
-		gap: 8px;
-		margin-left: auto;
-	}
-
 	@media (max-width: 767px) {
-		.grid-three {
-			grid-template-columns: 1fr;
-		}
-
 		.drag-handle {
 			display: none;
 		}
