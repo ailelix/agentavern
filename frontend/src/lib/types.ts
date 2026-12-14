@@ -373,7 +373,14 @@ export interface Appearance {
 	processDisplay: 'compact' | 'detailed';
 	/** Max width of the chat column in px; 0 = fill the available width. */
 	chatWidth: number;
+	wallpaper: string;
+	messageOpacity: number;
 	stats: AppearanceStats;
+}
+
+export interface WallpaperItem {
+	path: string;
+	url: string;
 }
 
 export interface Settings {

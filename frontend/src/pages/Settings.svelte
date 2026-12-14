@@ -14,7 +14,8 @@
 		CatalogStatus,
 		ModelProfile,
 		Persona,
-		RegexScript
+		RegexScript,
+		WallpaperItem
 	} from '../lib/types.ts';
 	import { navigate } from '../router.svelte.ts';
 	import {
@@ -37,6 +38,7 @@
 	let globalRegex = $state<RegexScript[]>([]);
 	let catalogStatus = $state<CatalogStatus>({ updated_at: null, count: 0 });
 	let authStatus = $state<AuthStatus>({ enabled: false, authenticated: true });
+	let wallpapers = $state<WallpaperItem[]>([]);
 	let loading = $state(true);
 
 	// Agent & Memory form state
@@ -113,7 +115,44 @@
 
 	onMount(() => {
 		void loadAll();
+		void loadWallpapers();
 	});
+
+	async function loadWallpapers() {
+		try {
+			wallpapers = await api.listWallpapers();
+		} catch (err) {
+			toast('error', err instanceof Error ? err.message : t('common.loadFailed'));
+		}
+	}
+
+	async function uploadWallpaper(e: Event) {
+		const input = e.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		if (!file) return;
+		try {
+			const item = await api.uploadWallpaper(file);
+			wallpapers = [item, ...wallpapers.filter((w) => w.path !== item.path)];
+			saveAppearance({ wallpaper: item.path });
+		} catch (err) {
+			toast('error', err instanceof Error ? err.message : t('common.saveFailed'));
+		} finally {
+			input.value = '';
+		}
+	}
+
+	async function deleteWallpaper(path: string) {
+		if (!window.confirm(t('settings.wallpaperDeleteConfirm'))) return;
+		try {
+			await api.deleteWallpaper(path);
+			wallpapers = wallpapers.filter((item) => item.path !== path);
+			if (appearance.wallpaper === path) {
+				saveAppearance({ wallpaper: '' });
+			}
+		} catch (err) {
+			toast('error', err instanceof Error ? err.message : t('common.saveFailed'));
+		}
+	}
 
 	let usesBgPreset = (p: ModelProfile) =>
 		p.preset_id !== null && presetKinds[p.preset_id] === 'background';
@@ -274,7 +313,7 @@
 					</div>
 				</Field>
 
-				<div class="grid-two">
+				<div class="grid-three">
 					<Field label={`${t('settings.fontSize')} (${appearance.fontSize}px)`}>
 						<input
 							type="range"
@@ -300,6 +339,20 @@
 							<option value="square">{t('settings.avatarSquare')}</option>
 							<option value="hidden">{t('settings.avatarHidden')}</option>
 						</select>
+					</Field>
+
+					<Field label={`${t('settings.messageOpacity')} (${appearance.messageOpacity}%)`}>
+						<input
+							type="range"
+							min="0"
+							max="100"
+							step="5"
+							value={appearance.messageOpacity}
+							oninput={(e) =>
+								saveAppearance({
+									messageOpacity: Number((e.currentTarget as HTMLInputElement).value)
+								})}
+						/>
 					</Field>
 				</div>
 
@@ -347,6 +400,51 @@
 						</select>
 					</Field>
 				</div>
+
+				<Field label={t('settings.wallpaper')}>
+					<div class="wallpaper-gallery">
+						<button
+							type="button"
+							class="wallpaper-tile"
+							class:active={appearance.wallpaper === ''}
+							onclick={() => saveAppearance({ wallpaper: '' })}
+						>
+							{t('settings.wallpaperNone')}
+						</button>
+						{#each wallpapers as item (item.path)}
+							<div class="wallpaper-item">
+								<button
+									type="button"
+									class="wallpaper-tile wallpaper-choice"
+									class:active={appearance.wallpaper === item.path}
+									aria-label={t('settings.wallpaperChoose')}
+									onclick={() => saveAppearance({ wallpaper: item.path })}
+								>
+									<img src={item.url} alt="" />
+								</button>
+								<button
+									type="button"
+									class="wallpaper-delete"
+									aria-label={t('common.delete')}
+									title={t('common.delete')}
+									onclick={() => deleteWallpaper(item.path)}
+								>
+									<Icon name="close" size={12} />
+								</button>
+							</div>
+						{/each}
+						<label class="wallpaper-tile wallpaper-upload">
+							<input
+								hidden
+								type="file"
+								accept="image/png,image/jpeg,image/webp,image/gif"
+								onchange={uploadWallpaper}
+							/>
+							<Icon name="plus" size={16} />
+							<span>{t('settings.wallpaperUpload')}</span>
+						</label>
+					</div>
+				</Field>
 
 				<div class="sub-block">
 					<div class="sub-label muted">{t('settings.statsSwitches')}</div>
@@ -686,6 +784,79 @@
 		display: grid;
 		grid-template-columns: 1fr 1fr;
 		gap: 12px;
+	}
+
+	.wallpaper-gallery {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 10px;
+		padding: 4px 0;
+	}
+
+	.wallpaper-item {
+		position: relative;
+		width: 96px;
+		height: 64px;
+	}
+
+	.wallpaper-tile {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 96px;
+		height: 64px;
+		padding: 0;
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		background: var(--surface);
+		overflow: hidden;
+	}
+
+	.wallpaper-tile.active {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+
+	.wallpaper-choice img {
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+	}
+
+	.wallpaper-upload {
+		flex-direction: column;
+		gap: 3px;
+		border-style: dashed;
+		color: var(--muted);
+		cursor: pointer;
+		font-size: 12px;
+	}
+
+	.wallpaper-delete {
+		position: absolute;
+		top: 4px;
+		right: 4px;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 22px;
+		height: 22px;
+		padding: 0;
+		border: 1px solid var(--line);
+		border-radius: 50%;
+		background: var(--surface);
+		opacity: 0;
+	}
+
+	.wallpaper-item:hover .wallpaper-delete,
+	.wallpaper-delete:focus-visible {
+		opacity: 1;
+	}
+
+	@media (hover: none) {
+		.wallpaper-delete {
+			opacity: 1;
+		}
 	}
 
 	.sub-block {

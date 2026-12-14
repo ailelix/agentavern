@@ -11,6 +11,8 @@ export const DEFAULT_APPEARANCE: Appearance = {
 	avatarShape: 'circle',
 	processDisplay: 'compact',
 	chatWidth: 900,
+	wallpaper: '',
+	messageOpacity: 85,
 	stats: {
 		profile: false,
 		chars: true,
@@ -67,6 +69,11 @@ function mergeAppearance(raw?: Partial<Appearance> | null): Appearance {
 			typeof src.chatWidth === 'number' && CHAT_WIDTHS.includes(src.chatWidth)
 				? src.chatWidth
 				: DEFAULT_APPEARANCE.chatWidth,
+		wallpaper: typeof src.wallpaper === 'string' ? src.wallpaper : DEFAULT_APPEARANCE.wallpaper,
+		messageOpacity:
+			typeof src.messageOpacity === 'number' && Number.isFinite(src.messageOpacity)
+				? Math.max(0, Math.min(100, Math.round(src.messageOpacity)))
+				: DEFAULT_APPEARANCE.messageOpacity,
 		stats
 	};
 }
@@ -77,6 +84,8 @@ function syncAppearanceState(next: Appearance) {
 	appearance.avatarShape = next.avatarShape;
 	appearance.processDisplay = next.processDisplay;
 	appearance.chatWidth = next.chatWidth;
+	appearance.wallpaper = next.wallpaper;
+	appearance.messageOpacity = next.messageOpacity;
 	appearance.stats.profile = next.stats.profile;
 	appearance.stats.chars = next.stats.chars;
 	appearance.stats.duration = next.stats.duration;
@@ -106,6 +115,8 @@ export interface AppearancePatch {
 	avatarShape?: Appearance['avatarShape'];
 	processDisplay?: Appearance['processDisplay'];
 	chatWidth?: number;
+	wallpaper?: string;
+	messageOpacity?: number;
 	stats?: Partial<AppearanceStats>;
 }
 
@@ -116,6 +127,8 @@ export function saveAppearance(patch: AppearancePatch) {
 		avatarShape: patch.avatarShape ?? appearance.avatarShape,
 		processDisplay: patch.processDisplay ?? appearance.processDisplay,
 		chatWidth: patch.chatWidth ?? appearance.chatWidth,
+		wallpaper: patch.wallpaper ?? appearance.wallpaper,
+		messageOpacity: patch.messageOpacity ?? appearance.messageOpacity,
 		stats: {
 			...appearance.stats,
 			...(patch.stats ?? {})
@@ -134,10 +147,16 @@ export function saveAppearance(patch: AppearancePatch) {
 			avatarShape: appearance.avatarShape,
 			processDisplay: appearance.processDisplay,
 			chatWidth: appearance.chatWidth,
+			wallpaper: appearance.wallpaper,
+			messageOpacity: appearance.messageOpacity,
 			stats: { ...appearance.stats }
 		};
 		void api.putSettings({ appearance: snapshot }).then((updated) => {
 			settingsStore.data = updated;
 		});
 	}, 500);
+}
+
+export function wallpaperUrl(path: string): string {
+	return path ? `/api/assets/${path}` : '';
 }

@@ -27,7 +27,9 @@
 		| 'chevron-right'
 		| 'chevron-down'
 		| 'chevron-up'
-		| 'more';
+		| 'more'
+		| 'menu'
+		| 'send';
 
 	interface Props {
 		name: IconName;
@@ -145,5 +147,10 @@
 		<circle cx="6" cy="12" r="1" fill="currentColor" />
 		<circle cx="12" cy="12" r="1" fill="currentColor" />
 		<circle cx="18" cy="12" r="1" fill="currentColor" />
+	{:else if name === 'menu'}
+		<path d="M4 6h16M4 12h16M4 18h16" />
+	{:else if name === 'send'}
+		<path d="m22 2-7 20-4-9-9-4Z" />
+		<path d="M22 2 11 13" />
 	{/if}
 </svg>

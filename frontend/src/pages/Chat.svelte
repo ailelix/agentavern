@@ -6,6 +6,7 @@
 	import Composer from './chat/Composer.svelte';
 	import MessageItem from './chat/MessageItem.svelte';
 	import RunDetails from './chat/RunDetails.svelte';
+	import ToolMenu from './chat/ToolMenu.svelte';
 	import ToolRail, { type ChatToolPanel } from './chat/ToolRail.svelte';
 	import ChatSettingsPanel from './chat/panels/ChatSettingsPanel.svelte';
 	import MemoryPanel from './chat/panels/MemoryPanel.svelte';
@@ -38,7 +39,7 @@
 		Persona
 	} from '../lib/types.ts';
 	import { navigate } from '../router.svelte.ts';
-	import { appearance, settingsStore } from '../stores/settings.svelte.ts';
+	import { appearance, settingsStore, wallpaperUrl } from '../stores/settings.svelte.ts';
 	import { toast } from '../stores/toast.svelte.ts';
 
 	interface Props {
@@ -117,6 +118,13 @@
 	let flashTimer: ReturnType<typeof setTimeout> | null = null;
 
 	let messagesEl: HTMLElement | undefined = $state();
+	let chatMainEl: HTMLElement | undefined = $state();
+	let composerWrapEl: HTMLElement | undefined = $state();
+	let menuAnchorEl: HTMLElement | undefined = $state();
+	let toolMenuOpen = $state(false);
+	let sheetDragOffset = $state(0);
+	let sheetPointerId: number | null = null;
+	let sheetStartY = 0;
 
 	let activeProfile = $derived.by(() => {
 		if (!chat) return null;
@@ -133,6 +141,12 @@
 	let streamText = $derived(stepOrder.map((s) => stepTexts[s] ?? '').join(''));
 	let chatWidthStyle = $derived(
 		appearance.chatWidth > 0 ? `max-width:${appearance.chatWidth}px` : ''
+	);
+	let chatShellStyle = $derived(
+		`--msg-alpha:${appearance.messageOpacity / 100};` +
+			(appearance.wallpaper
+				? `background:var(--bg) url("${wallpaperUrl(appearance.wallpaper)}") center / cover no-repeat`
+				: '')
 	);
 
 	let showScriptsTool = $derived(
@@ -413,6 +427,22 @@
 		untrack(() => void loadChat(target));
 	});
 
+	$effect(() => {
+		const wrap = composerWrapEl;
+		const main = chatMainEl;
+		if (!wrap || !main) return;
+		const observer = new ResizeObserver((entries) => {
+			const box = entries[0]?.borderBoxSize?.[0];
+			const height = box?.blockSize ?? wrap.getBoundingClientRect().height;
+			main.style.setProperty('--composer-h', `${height + 24}px`);
+		});
+		observer.observe(wrap);
+		return () => {
+			observer.disconnect();
+			main.style.removeProperty('--composer-h');
+		};
+	});
+
 	onDestroy(() => {
 		if (unsubCompat) unsubCompat();
 		if (unsubJobs) unsubJobs();
@@ -436,6 +466,36 @@
 				void refreshSettingsPanelData(chat);
 			}
 		}
+	}
+
+	function handleToolPick(panel: ChatToolPanel) {
+		if (panel !== activePanel) togglePanel(panel);
+		toolMenuOpen = false;
+	}
+
+	function startSheetDrag(e: PointerEvent) {
+		if (e.pointerType === 'mouse' && e.button !== 0) return;
+		sheetPointerId = e.pointerId;
+		sheetStartY = e.clientY;
+		sheetDragOffset = 0;
+		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+	}
+
+	function moveSheetDrag(e: PointerEvent) {
+		if (sheetPointerId !== e.pointerId) return;
+		sheetDragOffset = Math.max(0, e.clientY - sheetStartY);
+	}
+
+	function endSheetDrag(e: PointerEvent) {
+		if (sheetPointerId !== e.pointerId) return;
+		if (sheetDragOffset > 80) activePanel = null;
+		sheetPointerId = null;
+		sheetDragOffset = 0;
+	}
+
+	function cancelSheetDrag() {
+		sheetPointerId = null;
+		sheetDragOffset = 0;
 	}
 
 	function resetStreamState() {
@@ -791,7 +851,9 @@
 
 	function handleWindowKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') {
-			if (editingMsgId !== null) {
+			if (toolMenuOpen) {
+				toolMenuOpen = false;
+			} else if (editingMsgId !== null) {
 				editingMsgId = null;
 			} else if (activePanel !== null) {
 				activePanel = null;
@@ -809,20 +871,24 @@
 {:else if loading}
 	<div class="pad muted">{t('common.loading')}</div>
 {:else if chat}
-	<div class="chat-shell">
-		<header class="chat-head">
-			<a href={`/characters/${chat.character_id}`} class="back-btn" aria-label={t('common.back')}>
-				<Icon name="back" size={17} />
-			</a>
-			<div class="head-title">
-				<span class="char-name muted">{chat.character_name}</span>
-				<span class="sep muted">·</span>
-				<strong class="chat-title">{chat.title}</strong>
-			</div>
-		</header>
-
+	<div class="chat-shell" style={chatShellStyle}>
 		<div class="chat-workspace">
-			<div class="chat-main">
+			<div class="chat-main" bind:this={chatMainEl}>
+				<header class="chat-head">
+					<a
+						href={`/characters/${chat.character_id}`}
+						class="back-btn"
+						aria-label={t('common.back')}
+					>
+						<Icon name="back" size={17} />
+					</a>
+					<div class="head-title">
+						<span class="char-name muted">{chat.character_name}</span>
+						<span class="sep muted">·</span>
+						<strong class="chat-title">{chat.title}</strong>
+					</div>
+				</header>
+
 				<div class="messages" bind:this={messagesEl}>
 					<div class="messages-inner" style={chatWidthStyle}>
 						{#each chat.messages as msg, idx (msg.id)}
@@ -927,21 +993,52 @@
 					{/if}
 				{/snippet}
 
-				<div class="composer-wrap" style={chatWidthStyle}>
+				<div class="composer-wrap" style={chatWidthStyle} bind:this={composerWrapEl}>
 					<Composer
 						bind:value={inputText}
+						bind:menuButton={menuAnchorEl}
 						{generating}
 						{noProfile}
 						onsend={handleSend}
 						onstop={() => abortCtrl?.abort()}
+						onmenu={() => (toolMenuOpen = !toolMenuOpen)}
 						onswipePrev={swipePrev}
 						onswipeNext={swipeNext}
 					/>
 				</div>
+
+				<ToolMenu
+					open={toolMenuOpen}
+					anchor={menuAnchorEl}
+					{activePanel}
+					showScripts={showScriptsTool}
+					onpick={handleToolPick}
+					onclose={() => (toolMenuOpen = false)}
+				/>
 			</div>
 
 			{#if activePanel !== null}
-				<aside class="tool-panel" aria-label={panelTitle(activePanel)}>
+				<button
+					type="button"
+					class="panel-backdrop"
+					aria-label={t('common.close')}
+					onclick={() => (activePanel = null)}
+				></button>
+				<aside
+					class="tool-panel"
+					style={`--sheet-drag:${sheetDragOffset}px`}
+					aria-label={panelTitle(activePanel)}
+				>
+					<div
+						class="sheet-handle"
+						aria-hidden="true"
+						onpointerdown={startSheetDrag}
+						onpointermove={moveSheetDrag}
+						onpointerup={endSheetDrag}
+						onpointercancel={cancelSheetDrag}
+					>
+						<span></span>
+					</div>
 					<header class="panel-head">
 						<h3>{panelTitle(activePanel)}</h3>
 						<button
@@ -1062,13 +1159,18 @@
 	}
 
 	.chat-head {
-		height: 44px;
-		flex-shrink: 0;
-		border-bottom: 1px solid var(--line);
-		display: flex;
+		position: absolute;
+		top: 10px;
+		left: 12px;
+		z-index: 20;
+		display: inline-flex;
 		align-items: center;
 		gap: 10px;
-		padding: 0 12px;
+		max-width: min(60%, 520px);
+		padding: 4px 14px 4px 6px;
+		border-radius: var(--radius-pill);
+		background: var(--surface-float);
+		box-shadow: var(--shadow-float);
 		min-width: 0;
 	}
 
@@ -1124,6 +1226,7 @@
 	}
 
 	.chat-main {
+		position: relative;
 		flex: 1;
 		min-width: 0;
 		min-height: 0;
@@ -1141,6 +1244,22 @@
 	.composer-wrap {
 		width: 100%;
 		margin: 0 auto;
+	}
+
+	.messages-inner {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 60px 12px var(--composer-h, 96px);
+	}
+
+	.composer-wrap {
+		position: absolute;
+		left: 50%;
+		bottom: 12px;
+		transform: translateX(-50%);
+		width: calc(100% - 24px);
+		z-index: 20;
 	}
 
 	.runs-list {
@@ -1182,7 +1301,8 @@
 
 	.draft-msg {
 		padding: 12px 16px;
-		border-bottom: 1px solid var(--line);
+		border-radius: var(--radius-float);
+		background: rgba(var(--surface-float-rgb), var(--msg-alpha, 0.85));
 	}
 
 	.draft-head {
@@ -1250,14 +1370,24 @@
 	}
 
 	.tool-panel {
-		width: 320px;
-		flex-shrink: 0;
-		border-left: 1px solid var(--line);
-		background: var(--bg);
+		position: absolute;
+		right: 68px;
+		top: 12px;
+		bottom: 12px;
+		width: 340px;
 		display: flex;
 		flex-direction: column;
 		min-height: 0;
+		border-radius: var(--radius-float);
+		background: var(--surface-float);
+		box-shadow: var(--shadow-float);
+		overflow: hidden;
 		z-index: 25;
+	}
+
+	.panel-backdrop,
+	.sheet-handle {
+		display: none;
 	}
 
 	.panel-head {
@@ -1291,41 +1421,62 @@
 		padding: 12px;
 	}
 
-	@media (min-width: 768px) and (max-width: 1199px) {
-		.tool-panel {
-			position: absolute;
-			top: 0;
-			bottom: 0;
-			right: 40px;
-			width: 320px;
-		}
-	}
-
 	@media (max-width: 767px) {
 		.char-name,
 		.sep {
 			display: none;
 		}
 
-		.chat-workspace {
-			flex-direction: column;
+		.chat-head {
+			max-width: calc(100% - 24px);
 		}
 
-		.chat-workspace > :global(.tool-rail) {
-			order: 1;
+		.panel-backdrop {
+			position: fixed;
+			inset: 0;
+			display: block;
+			width: 100%;
+			height: 100%;
+			padding: 0;
+			border: none;
+			border-radius: 0;
+			background: rgba(0, 0, 0, 0.45);
+			z-index: 29;
+		}
+
+		.panel-backdrop:hover:not(:disabled) {
+			border: none;
+			background: rgba(0, 0, 0, 0.45);
 		}
 
 		.tool-panel {
-			order: 2;
+			position: fixed;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			top: auto;
 			width: 100%;
-			max-height: 70vh;
-			border-left: none;
-			border-bottom: 1px solid var(--accent);
+			max-height: 75vh;
+			border-radius: var(--radius-float) var(--radius-float) 0 0;
+			transform: translateY(var(--sheet-drag, 0px));
+			z-index: 30;
 		}
 
-		.chat-main {
-			order: 3;
-			flex: 1;
+		.sheet-handle {
+			display: flex;
+			align-items: center;
+			justify-content: center;
+			height: 22px;
+			flex-shrink: 0;
+			cursor: grab;
+			touch-action: none;
+		}
+
+		.sheet-handle span {
+			width: 40px;
+			height: 4px;
+			border-radius: var(--radius-pill);
+			background: var(--muted);
 		}
 	}
 </style>

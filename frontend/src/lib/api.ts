@@ -32,7 +32,8 @@ import type {
 	RawStatePayload,
 	RegexPatch,
 	RegexScript,
-	Settings
+	Settings,
+	WallpaperItem
 } from './types.ts';
 import type { CharacterStateTemplate } from './types.ts';
 
@@ -445,6 +446,17 @@ export const api = {
 	getSettings: () => apiFetch<Settings>('/api/settings'),
 	putSettings: (patch: Partial<Settings>) =>
 		apiFetch<Settings>('/api/settings', { method: 'PUT', body: JSON.stringify(patch) }),
+
+	listWallpapers: () => apiFetch<WallpaperItem[]>('/api/wallpapers'),
+	uploadWallpaper: (file: File) => {
+		const fd = new FormData();
+		fd.append('file', file);
+		return apiFetch<WallpaperItem>('/api/wallpapers', { method: 'POST', body: fd });
+	},
+	deleteWallpaper: (path: string) =>
+		apiFetch<{ ok: boolean; cleared: boolean }>(`/api/wallpapers/${path}`, {
+			method: 'DELETE'
+		}),
 
 	listCharacterChats: (charId: number) =>
 		apiFetch<ChatListItem[]>(`/api/characters/${charId}/chats`),

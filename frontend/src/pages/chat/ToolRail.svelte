@@ -1,18 +1,11 @@
-<script lang="ts">
-	import Icon, { type IconName } from '../../components/Icon.svelte';
-	import { t } from '../../i18n/index.ts';
+<script module lang="ts">
+	import type { IconName } from '../../components/Icon.svelte';
 
 	export type ChatToolPanel = 'state' | 'memory' | 'settings' | 'scripts';
 
-	interface Props {
-		activePanel: ChatToolPanel | null;
-		showScripts: boolean;
-		ontoggle: (panel: ChatToolPanel) => void;
-	}
-
-	let { activePanel, showScripts, ontoggle }: Props = $props();
-
-	let tools = $derived.by(() => {
+	export function chatTools(
+		showScripts: boolean
+	): Array<{ id: ChatToolPanel; icon: IconName; labelKey: string }> {
 		const list: Array<{ id: ChatToolPanel; icon: IconName; labelKey: string }> = [
 			{ id: 'state', icon: 'state', labelKey: 'chat.toolState' },
 			{ id: 'memory', icon: 'memory', labelKey: 'chat.toolMemory' },
@@ -22,7 +15,21 @@
 			list.push({ id: 'scripts', icon: 'scripts', labelKey: 'chat.toolScripts' });
 		}
 		return list;
-	});
+	}
+</script>
+
+<script lang="ts">
+	import Icon from '../../components/Icon.svelte';
+	import { t } from '../../i18n/index.ts';
+
+	interface Props {
+		activePanel: ChatToolPanel | null;
+		showScripts: boolean;
+		ontoggle: (panel: ChatToolPanel) => void;
+	}
+
+	let { activePanel, showScripts, ontoggle }: Props = $props();
+	let tools = $derived(chatTools(showScripts));
 </script>
 
 <div class="tool-rail" role="toolbar" aria-label={t('chat.toolSettings')}>
@@ -45,15 +52,19 @@
 
 <style>
 	.tool-rail {
-		width: 40px;
-		flex-shrink: 0;
-		border-left: 1px solid var(--line);
-		background: var(--bg);
+		position: absolute;
+		right: 12px;
+		top: 50%;
+		transform: translateY(-50%);
+		width: 44px;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		padding: 10px 0;
+		padding: 8px 0;
 		gap: 8px;
+		border-radius: var(--radius-pill);
+		background: var(--surface-float);
+		box-shadow: var(--shadow-float);
 		z-index: 26;
 	}
 
@@ -63,7 +74,7 @@
 		height: 30px;
 		padding: 0;
 		border: 1px solid transparent;
-		border-radius: var(--radius);
+		border-radius: var(--radius-pill);
 		color: var(--muted);
 	}
 
@@ -102,13 +113,7 @@
 
 	@media (max-width: 767px) {
 		.tool-rail {
-			width: 100%;
-			height: 38px;
-			flex-direction: row;
-			justify-content: space-around;
-			padding: 0 8px;
-			border-left: none;
-			border-bottom: 1px solid var(--line);
+			display: none;
 		}
 
 		.tip {

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { tick } from 'svelte';
+	import Icon from '../../components/Icon.svelte';
 	import { t } from '../../i18n/index.ts';
 
 	interface Props {
@@ -8,6 +9,8 @@
 		noProfile: boolean;
 		onsend: () => void;
 		onstop: () => void;
+		onmenu: () => void;
+		menuButton: HTMLElement | undefined;
 		onswipePrev?: () => void;
 		onswipeNext?: () => void;
 	}
@@ -18,6 +21,8 @@
 		noProfile,
 		onsend,
 		onstop,
+		onmenu,
+		menuButton = $bindable(),
 		onswipePrev,
 		onswipeNext
 	}: Props = $props();
@@ -73,6 +78,16 @@
 		</div>
 	{/if}
 	<div class="composer">
+		<button
+			bind:this={menuButton}
+			type="button"
+			class="composer-icon menu-btn"
+			aria-label={t('chat.toolMenu')}
+			title={t('chat.toolMenu')}
+			onclick={onmenu}
+		>
+			<Icon name="menu" size={19} />
+		</button>
 		<textarea
 			bind:this={textareaEl}
 			id="send_textarea"
@@ -83,12 +98,27 @@
 			oninput={autoResize}
 			onkeydown={handleKeydown}></textarea>
 		{#if generating}
-			<button id="send_but" type="button" class="stop-btn" onclick={onstop}>
-				{t('chat.stop')}
+			<button
+				id="send_but"
+				type="button"
+				class="composer-icon stop-btn"
+				aria-label={t('chat.stop')}
+				title={t('chat.stop')}
+				onclick={onstop}
+			>
+				<Icon name="close" size={18} />
 			</button>
 		{:else}
-			<button id="send_but" type="button" class="primary" disabled={noProfile} onclick={send}>
-				{t('chat.send')}
+			<button
+				id="send_but"
+				type="button"
+				class="composer-icon primary"
+				aria-label={t('chat.send')}
+				title={t('chat.send')}
+				disabled={noProfile}
+				onclick={send}
+			>
+				<Icon name="send" size={18} />
 			</button>
 		{/if}
 	</div>
@@ -96,9 +126,6 @@
 
 <style>
 	.composer-wrap {
-		border-top: 1px solid var(--line);
-		background: var(--bg);
-		padding: 8px 14px;
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
@@ -113,7 +140,7 @@
 		padding: 6px 10px;
 		border: 1px solid var(--warn);
 		border-radius: var(--radius);
-		background: var(--surface);
+		background: var(--surface-float);
 		color: var(--warn);
 		font-size: 13px;
 	}
@@ -127,8 +154,25 @@
 
 	.composer {
 		display: flex;
-		gap: 8px;
+		gap: 6px;
 		align-items: flex-end;
+		padding: 6px;
+		border-radius: 24px;
+		background: var(--surface-float);
+		box-shadow: var(--shadow-float);
+	}
+
+	.composer-icon {
+		flex-shrink: 0;
+		width: 36px;
+		height: 36px;
+		padding: 0;
+		border: none;
+		border-radius: var(--radius-pill);
+	}
+
+	.menu-btn {
+		color: var(--muted);
 	}
 
 	#send_textarea {
@@ -136,18 +180,13 @@
 		min-width: 0;
 		resize: none;
 		overflow-y: auto;
+		border: none;
+		background: transparent;
 		line-height: 1.5;
 		padding: 7px 10px;
 	}
 
-	#send_but {
-		flex-shrink: 0;
-		height: 36px;
-		padding: 0 16px;
-	}
-
 	.stop-btn {
-		border-color: var(--accent);
 		color: var(--accent);
 	}
 </style>

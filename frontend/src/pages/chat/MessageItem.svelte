@@ -323,7 +323,8 @@
 <style>
 	.msg {
 		padding: 12px 16px;
-		border-bottom: 1px solid var(--line);
+		border-radius: var(--radius-float);
+		background: rgba(var(--surface-float-rgb), var(--msg-alpha, 0.85));
 	}
 
 	.msg.flash-updated {
@@ -332,10 +333,10 @@
 
 	@keyframes flashAccent {
 		0% {
-			background: var(--accent-soft);
+			box-shadow: inset 0 0 0 999px var(--accent-soft);
 		}
 		100% {
-			background: transparent;
+			box-shadow: inset 0 0 0 999px transparent;
 		}
 	}
 

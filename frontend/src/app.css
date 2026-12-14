@@ -10,6 +10,11 @@
 	--muted: #8A90A2;
 	--radius: 4px;
 	--radius-sm: var(--radius);
+	--surface-float: #1D2130;
+	--surface-float-rgb: 29, 33, 48;
+	--radius-float: 18px;
+	--radius-pill: 999px;
+	--shadow-float: 0 4px 16px rgba(0, 0, 0, 0.28);
 
 	--ok: #3FB984;
 	--warn: #E5A93C;

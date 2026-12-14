@@ -30,6 +30,8 @@ export const zhCN: Record<string, string> = {
 	'common.more': '更多操作',
 	'common.omitDefault': '默认',
 	'common.clear': '清空',
+	'editor.discardConfirm': '有未保存的修改，确定放弃吗？',
+	'editor.expand': '放大编辑',
 
 	// 导航
 	'nav.cards': '角色卡',
@@ -290,6 +292,12 @@ export const zhCN: Record<string, string> = {
 	'settings.accentMono': '黑白',
 	'settings.accentCustom': '自定义',
 	'settings.fontSize': '字号',
+	'settings.messageOpacity': '消息底色不透明度',
+	'settings.wallpaper': '聊天背景',
+	'settings.wallpaperNone': '无',
+	'settings.wallpaperUpload': '上传',
+	'settings.wallpaperChoose': '选择聊天背景',
+	'settings.wallpaperDeleteConfirm': '删除这张聊天背景？',
 	'settings.avatarShape': '头像形状',
 	'settings.avatarCircle': '圆形',
 	'settings.avatarSquare': '方形',
@@ -388,6 +396,7 @@ export const zhCN: Record<string, string> = {
 	'chat.polishNoEdits': '无修改',
 
 	// 聊天右侧工具与面板
+	'chat.toolMenu': '工具菜单',
 	'chat.toolState': '状态',
 	'chat.toolMemory': '记忆',
 	'chat.toolSettings': '聊天设置',
