@@ -16,4 +16,7 @@
 
 # Local-only: third-party fixtures, spikes
 /.temp/
+
+# Project docs stay out of git for now
+/.claude/docs/
 /.superpowers/
