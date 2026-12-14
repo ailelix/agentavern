@@ -12,9 +12,10 @@
 		footer?: Snippet;
 		/** Wider dialog for dense content such as run details. */
 		wide?: boolean;
+		size?: 'normal' | 'wide' | 'editor';
 	}
 
-	let { open, title, onclose, children, footer, wide = false }: Props = $props();
+	let { open, title, onclose, children, footer, wide = false, size = 'normal' }: Props = $props();
 	let dialogEl: HTMLElement | undefined = $state();
 
 	$effect(() => {
@@ -46,7 +47,8 @@
 		<div
 			bind:this={dialogEl}
 			class="modal"
-			class:wide
+			class:wide={wide || size === 'wide'}
+			class:editor={size === 'editor'}
 			role="dialog"
 			aria-modal="true"
 			aria-label={title}
@@ -96,6 +98,13 @@
 
 	.modal.wide {
 		max-width: 860px;
+	}
+
+	.modal.editor {
+		width: min(960px, 92vw);
+		max-width: none;
+		height: 88vh;
+		max-height: 88vh;
 	}
 
 	.modal-head {
@@ -150,6 +159,12 @@
 			height: 100%;
 			border: none;
 			border-radius: 0;
+		}
+
+		.modal.editor {
+			width: 100%;
+			height: 100%;
+			max-height: 100%;
 		}
 	}
 </style>
