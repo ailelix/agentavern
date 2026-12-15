@@ -102,9 +102,36 @@ describe('worldbook ST entry mapping', () => {
 
 describe('resolveCharWorldbookNames', () => {
 	const books: LorebookItem[] = [
-		{ id: 1, created_at: '', updated_at: '', name: '附加书A', character_id: null, entry_count: 1, chat_count: 1, report: {} },
-		{ id: 2, created_at: '', updated_at: '', name: '母系世界', character_id: 1, entry_count: 10, chat_count: 1, report: {} },
-		{ id: 3, created_at: '', updated_at: '', name: '附加书B', character_id: null, entry_count: 2, chat_count: 1, report: {} }
+		{
+			id: 1,
+			created_at: '',
+			updated_at: '',
+			name: '附加书A',
+			character_id: null,
+			entry_count: 1,
+			chat_count: 1,
+			report: {}
+		},
+		{
+			id: 2,
+			created_at: '',
+			updated_at: '',
+			name: '母系世界',
+			character_id: 1,
+			entry_count: 10,
+			chat_count: 1,
+			report: {}
+		},
+		{
+			id: 3,
+			created_at: '',
+			updated_at: '',
+			name: '附加书B',
+			character_id: null,
+			entry_count: 2,
+			chat_count: 1,
+			report: {}
+		}
 	];
 	const bound: ChatLorebook[] = [
 		{ id: 1, name: '旧名A', position: 0, created_at: '', updated_at: '' },

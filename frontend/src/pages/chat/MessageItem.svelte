@@ -147,181 +147,181 @@
 	onclick={handleMessageClick}
 >
 	<div class="mes_block">
-	<div class="meta-row">
-		<div class="meta-left">
-			{#if appearance.avatarShape !== 'hidden'}
-				<div class="avatar" class:square={appearance.avatarShape === 'square'}>
-					{#if msg.role === 'assistant' && chat.character_avatar}
-						<img src={chat.character_avatar} alt={speaker} />
-					{:else}
-						<span>{speaker.slice(0, 1).toUpperCase()}</span>
+		<div class="meta-row">
+			<div class="meta-left">
+				{#if appearance.avatarShape !== 'hidden'}
+					<div class="avatar" class:square={appearance.avatarShape === 'square'}>
+						{#if msg.role === 'assistant' && chat.character_avatar}
+							<img src={chat.character_avatar} alt={speaker} />
+						{:else}
+							<span>{speaker.slice(0, 1).toUpperCase()}</span>
+						{/if}
+					</div>
+				{/if}
+				<strong class="speaker">{speaker}</strong>
+				{#if appearance.stats.floor}
+					<span class="meta-dim muted">#{msg.floor}</span>
+				{/if}
+				{#if appearance.stats.timestamp && msg.created_at}
+					<span class="meta-dim muted">{formatDateTime(msg.created_at)}</span>
+				{/if}
+				{#if msg.role === 'assistant' && !editing && !live}
+					<StatsLine metrics={msg.metrics} charCount={msg.content.length} />
+				{/if}
+			</div>
+
+			{#if msg.id > 0 && !generating && !live}
+				<div class="actions">
+					<button type="button" class="act-btn" title={t('common.copy')} onclick={oncopy}>
+						<Icon name="copy" size={14} />
+					</button>
+					<button type="button" class="act-btn" title={t('common.edit')} onclick={onstartEdit}>
+						<Icon name="edit" size={14} />
+					</button>
+					<button type="button" class="act-btn" title={t('chat.actionBranch')} onclick={onbranch}>
+						<Icon name="branch" size={14} />
+					</button>
+					{#if msg.role === 'assistant'}
+						<button
+							type="button"
+							class="act-btn"
+							title={t('chat.actionPolish')}
+							onclick={() => onopenPrompt('polish')}
+						>
+							<Icon name="polish" size={14} />
+						</button>
+						<button
+							type="button"
+							class="act-btn"
+							title={t('chat.actionFix')}
+							onclick={() => onopenPrompt('fix')}
+						>
+							<Icon name="fix" size={14} />
+						</button>
+						<button
+							type="button"
+							class="act-btn"
+							title={t('chat.actionDetails')}
+							onclick={onopenRuns}
+						>
+							<Icon name="details" size={14} />
+						</button>
+					{/if}
+					{#if showRegenerate}
+						<button
+							type="button"
+							class="act-btn"
+							title={t('chat.actionRegenerate')}
+							onclick={() => onregenerate('regenerate')}
+						>
+							<Icon name="regenerate" size={14} />
+						</button>
+					{/if}
+					{#if msg.floor > 0}
+						<button
+							type="button"
+							class="act-btn danger"
+							title={t('common.delete')}
+							onclick={ondelete}
+						>
+							<Icon name="delete" size={14} />
+						</button>
 					{/if}
 				</div>
 			{/if}
-			<strong class="speaker">{speaker}</strong>
-			{#if appearance.stats.floor}
-				<span class="meta-dim muted">#{msg.floor}</span>
-			{/if}
-			{#if appearance.stats.timestamp && msg.created_at}
-				<span class="meta-dim muted">{formatDateTime(msg.created_at)}</span>
-			{/if}
-			{#if msg.role === 'assistant' && !editing && !live}
-				<StatsLine metrics={msg.metrics} charCount={msg.content.length} />
-			{/if}
 		</div>
 
-		{#if msg.id > 0 && !generating && !live}
-			<div class="actions">
-				<button type="button" class="act-btn" title={t('common.copy')} onclick={oncopy}>
-					<Icon name="copy" size={14} />
-				</button>
-				<button type="button" class="act-btn" title={t('common.edit')} onclick={onstartEdit}>
-					<Icon name="edit" size={14} />
-				</button>
-				<button type="button" class="act-btn" title={t('chat.actionBranch')} onclick={onbranch}>
-					<Icon name="branch" size={14} />
-				</button>
-				{#if msg.role === 'assistant'}
+		{#if msg.role === 'assistant' && !live}
+			<ProcessFold
+				scratch={msg.scratch}
+				toolSteps={msg.tool_steps}
+				onopenDetails={msg.id > 0 ? onopenRuns : undefined}
+			/>
+		{/if}
+
+		{#if live}
+			{@render live()}
+		{:else if editing}
+			<div class="edit-box">
+				<textarea
+					rows="5"
+					bind:value={editDraft}
+					onkeydown={(e) => {
+						if (e.key === 'Escape') {
+							e.preventDefault();
+							oncancelEdit();
+						}
+					}}></textarea>
+				<div class="edit-btns">
+					<button type="button" onclick={oncancelEdit}>{t('common.cancel')}</button>
 					<button
 						type="button"
-						class="act-btn"
-						title={t('chat.actionPolish')}
-						onclick={() => onopenPrompt('polish')}
+						class="primary"
+						disabled={savingEdit}
+						onclick={() => onsaveEdit(editDraft)}
 					>
-						<Icon name="polish" size={14} />
+						{savingEdit ? t('common.saving') : t('common.save')}
 					</button>
-					<button
-						type="button"
-						class="act-btn"
-						title={t('chat.actionFix')}
-						onclick={() => onopenPrompt('fix')}
-					>
-						<Icon name="fix" size={14} />
-					</button>
-					<button
-						type="button"
-						class="act-btn"
-						title={t('chat.actionDetails')}
-						onclick={onopenRuns}
-					>
-						<Icon name="details" size={14} />
-					</button>
-				{/if}
-				{#if showRegenerate}
-					<button
-						type="button"
-						class="act-btn"
-						title={t('chat.actionRegenerate')}
-						onclick={() => onregenerate('regenerate')}
-					>
-						<Icon name="regenerate" size={14} />
-					</button>
-				{/if}
-				{#if msg.floor > 0}
-					<button
-						type="button"
-						class="act-btn danger"
-						title={t('common.delete')}
-						onclick={ondelete}
-					>
-						<Icon name="delete" size={14} />
-					</button>
-				{/if}
+				</div>
+			</div>
+		{:else if isPolishing}
+			<pre class="streaming-pre">{polishDraftText}</pre>
+		{:else}
+			<div class="msg-segments mes_text">
+				{#each segments as seg, idx (idx)}
+					{#if seg.kind === 'html'}
+						<div class="shadow-host" use:shadowHtml={seg.html}></div>
+					{:else}
+						<FrameBlock
+							frame={seg.frame}
+							chatId={chat.id}
+							floor={msg.floor}
+							{depth}
+							{renderDepth}
+							charAvatar={chat.character_avatar}
+						/>
+					{/if}
+				{/each}
 			</div>
 		{/if}
-	</div>
 
-	{#if msg.role === 'assistant' && !live}
-		<ProcessFold
-			scratch={msg.scratch}
-			toolSteps={msg.tool_steps}
-			onopenDetails={msg.id > 0 ? onopenRuns : undefined}
-		/>
-	{/if}
-
-	{#if live}
-		{@render live()}
-	{:else if editing}
-		<div class="edit-box">
-			<textarea
-				rows="5"
-				bind:value={editDraft}
-				onkeydown={(e) => {
-					if (e.key === 'Escape') {
-						e.preventDefault();
-						oncancelEdit();
-					}
-				}}></textarea>
-			<div class="edit-btns">
-				<button type="button" onclick={oncancelEdit}>{t('common.cancel')}</button>
-				<button
-					type="button"
-					class="primary"
-					disabled={savingEdit}
-					onclick={() => onsaveEdit(editDraft)}
-				>
-					{savingEdit ? t('common.saving') : t('common.save')}
-				</button>
+		{#if showSwipe && !editing && !isPolishing}
+			<div class="foot-meta">
+				<div class="swipe">
+					<button
+						type="button"
+						class="swipe-btn"
+						disabled={generating || msg.swipe.index <= 1}
+						aria-label={t('chat.prevSwipe')}
+						onclick={() => onswitchSwipe(msg.swipe.siblings[msg.swipe.index - 2])}
+					>
+						‹
+					</button>
+					{#if live}
+						<span><em class="swipe-cur">{msg.swipe.total + 1}</em>/{msg.swipe.total + 1}</span>
+					{:else}
+						<span><em class="swipe-cur">{msg.swipe.index}</em>/{msg.swipe.total}</span>
+					{/if}
+					<button
+						type="button"
+						class="swipe-btn"
+						disabled={generating || (atLastSwipe && !canRegenerateSwipe)}
+						aria-label={atLastSwipe ? t('chat.actionRegenerate') : t('chat.nextSwipe')}
+						onclick={swipeNext}
+					>
+						›
+					</button>
+				</div>
 			</div>
-		</div>
-	{:else if isPolishing}
-		<pre class="streaming-pre">{polishDraftText}</pre>
-	{:else}
-		<div class="msg-segments mes_text">
-			{#each segments as seg, idx (idx)}
-				{#if seg.kind === 'html'}
-					<div class="shadow-host" use:shadowHtml={seg.html}></div>
-				{:else}
-					<FrameBlock
-						frame={seg.frame}
-						chatId={chat.id}
-						floor={msg.floor}
-						{depth}
-						{renderDepth}
-						charAvatar={chat.character_avatar}
-					/>
-				{/if}
-			{/each}
-		</div>
-	{/if}
+		{/if}
 
-	{#if showSwipe && !editing && !isPolishing}
-		<div class="foot-meta">
-			<div class="swipe">
-				<button
-					type="button"
-					class="swipe-btn"
-					disabled={generating || msg.swipe.index <= 1}
-					aria-label={t('chat.prevSwipe')}
-					onclick={() => onswitchSwipe(msg.swipe.siblings[msg.swipe.index - 2])}
-				>
-					‹
-				</button>
-				{#if live}
-					<span><em class="swipe-cur">{msg.swipe.total + 1}</em>/{msg.swipe.total + 1}</span>
-				{:else}
-					<span><em class="swipe-cur">{msg.swipe.index}</em>/{msg.swipe.total}</span>
-				{/if}
-				<button
-					type="button"
-					class="swipe-btn"
-					disabled={generating || (atLastSwipe && !canRegenerateSwipe)}
-					aria-label={atLastSwipe ? t('chat.actionRegenerate') : t('chat.nextSwipe')}
-					onclick={swipeNext}
-				>
-					›
-				</button>
-			</div>
-		</div>
-	{/if}
-
-	{#if promptMode !== null}
-		<InlinePrompt
-			mode={promptMode}
-			onsubmit={(instruction) => onsubmitPrompt(promptMode, instruction)}
-			oncancel={oncancelPrompt}
-		/>
-	{/if}
+		{#if promptMode !== null}
+			<InlinePrompt
+				mode={promptMode}
+				onsubmit={(instruction) => onsubmitPrompt(promptMode, instruction)}
+				oncancel={oncancelPrompt}
+			/>
+		{/if}
 	</div>
 </article>
 

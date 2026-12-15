@@ -179,6 +179,8 @@ class CompatHostRuntime implements CompatGlobal {
 			if (entry.once) {
 				this.injectedPrompts.delete(id);
 			}
+			// position 'none' only feeds lorebook scanning in ST, which we don't do, so it never reaches the prompt.
+			if (entry.position === 'none') continue;
 			if (
 				(entry.role === 'system' || entry.role === 'user' || entry.role === 'assistant') &&
 				entry.content.trim() !== ''
