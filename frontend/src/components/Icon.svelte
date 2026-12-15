@@ -29,7 +29,9 @@
 		| 'chevron-up'
 		| 'more'
 		| 'menu'
-		| 'send';
+		| 'send'
+		| 'stop'
+		| 'expand';
 
 	interface Props {
 		name: IconName;
@@ -152,5 +154,10 @@
 	{:else if name === 'send'}
 		<path d="m22 2-7 20-4-9-9-4Z" />
 		<path d="M22 2 11 13" />
+	{:else if name === 'stop'}
+		<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />
+	{:else if name === 'expand'}
+		<path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5" />
+		<path d="m3 3 6 6M21 3l-6 6M3 21l6-6M21 21l-6-6" />
 	{/if}
 </svg>

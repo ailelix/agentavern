@@ -268,6 +268,7 @@ export const zhCN: Record<string, string> = {
 	'presets.markerBadge': '标记',
 	'presets.newEntry': '新建条目',
 	'presets.entryName': '名称',
+	'presets.entryNameRequired': '请填写条目名称',
 	'presets.entryRole': '角色',
 	'presets.entryContent': '正文',
 	'presets.entryZone': '区域',

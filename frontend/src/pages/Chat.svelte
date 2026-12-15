@@ -118,7 +118,10 @@
 	let flashTimer: ReturnType<typeof setTimeout> | null = null;
 
 	let messagesEl: HTMLElement | undefined = $state();
-	let chatMainEl: HTMLElement | undefined = $state();
+	let workspaceEl: HTMLElement | undefined = $state();
+	let messagesInnerEl: HTMLElement | undefined = $state();
+	/** Keep the view pinned to the newest message while a freshly opened chat's content (card iframes) grows, until the user scrolls. */
+	let stickToBottom = false;
 	let composerWrapEl: HTMLElement | undefined = $state();
 	let menuAnchorEl: HTMLElement | undefined = $state();
 	let toolMenuOpen = $state(false);
@@ -399,6 +402,8 @@
 
 			await loadScripts(detail);
 			await emitIfCompatLoaded('chat_id_changed', String(detail.id));
+			loading = false;
+			stickToBottom = true;
 			await scrollToBottom();
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 404) {
@@ -427,21 +432,39 @@
 		untrack(() => void loadChat(target));
 	});
 
+	// --composer-h: room the floating composer takes at the bottom (its height + 12px offset + 12px gap).
+	// --scrollbar-w: the message list's scrollbar, so the composer centres on the same axis as the messages.
 	$effect(() => {
 		const wrap = composerWrapEl;
-		const main = chatMainEl;
-		if (!wrap || !main) return;
-		const observer = new ResizeObserver((entries) => {
-			const box = entries[0]?.borderBoxSize?.[0];
-			const height = box?.blockSize ?? wrap.getBoundingClientRect().height;
-			main.style.setProperty('--composer-h', `${height + 24}px`);
+		const list = messagesEl;
+		const workspace = workspaceEl;
+		if (!wrap || !list || !workspace) return;
+		const observer = new ResizeObserver(() => {
+			workspace.style.setProperty('--composer-h', `${wrap.offsetHeight + 24}px`);
+			workspace.style.setProperty('--scrollbar-w', `${list.offsetWidth - list.clientWidth}px`);
 		});
 		observer.observe(wrap);
+		observer.observe(list);
 		return () => {
 			observer.disconnect();
-			main.style.removeProperty('--composer-h');
+			workspace.style.removeProperty('--composer-h');
+			workspace.style.removeProperty('--scrollbar-w');
 		};
 	});
+
+	$effect(() => {
+		const inner = messagesInnerEl;
+		if (!inner) return;
+		const observer = new ResizeObserver(() => {
+			if (stickToBottom && messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+		});
+		observer.observe(inner);
+		return () => observer.disconnect();
+	});
+
+	function releaseStickToBottom() {
+		stickToBottom = false;
+	}
 
 	onDestroy(() => {
 		if (unsubCompat) unsubCompat();
@@ -872,8 +895,8 @@
 	<div class="pad muted">{t('common.loading')}</div>
 {:else if chat}
 	<div class="chat-shell" style={chatShellStyle}>
-		<div class="chat-workspace">
-			<div class="chat-main" bind:this={chatMainEl}>
+		<div class="chat-workspace" bind:this={workspaceEl}>
+			<div class="chat-main">
 				<header class="chat-head">
 					<a
 						href={`/characters/${chat.character_id}`}
@@ -889,8 +912,16 @@
 					</div>
 				</header>
 
-				<div class="messages" bind:this={messagesEl}>
-					<div class="messages-inner" style={chatWidthStyle}>
+				<div
+					class="messages"
+					bind:this={messagesEl}
+					onwheel={releaseStickToBottom}
+					ontouchstart={releaseStickToBottom}
+					onpointerdown={releaseStickToBottom}
+					onkeydown={releaseStickToBottom}
+					role="presentation"
+				>
+					<div class="messages-inner" style={chatWidthStyle} bind:this={messagesInnerEl}>
 						{#each chat.messages as msg, idx (msg.id)}
 							{@const depth = chat.messages.length - 1 - idx}
 							{@const isLastMessage = lastMessage?.id === msg.id}
@@ -1253,12 +1284,14 @@
 		padding: 60px 12px var(--composer-h, 96px);
 	}
 
+	/* Same box as .messages-inner (max-width incl. 12px side padding, centred on the list's content area). */
 	.composer-wrap {
 		position: absolute;
-		left: 50%;
+		left: calc((100% - var(--scrollbar-w, 0px)) / 2);
 		bottom: 12px;
 		transform: translateX(-50%);
-		width: calc(100% - 24px);
+		width: calc(100% - var(--scrollbar-w, 0px));
+		padding: 0 12px;
 		z-index: 20;
 	}
 
@@ -1373,7 +1406,7 @@
 		position: absolute;
 		right: 68px;
 		top: 12px;
-		bottom: 12px;
+		bottom: var(--composer-h, 96px);
 		width: 340px;
 		display: flex;
 		flex-direction: column;

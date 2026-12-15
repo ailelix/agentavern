@@ -106,7 +106,7 @@
 				title={t('chat.stop')}
 				onclick={onstop}
 			>
-				<Icon name="close" size={18} />
+				<Icon name="stop" size={16} />
 			</button>
 		{:else}
 			<button

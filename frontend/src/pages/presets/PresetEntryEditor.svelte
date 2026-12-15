@@ -30,8 +30,12 @@
 	});
 
 	async function save() {
+		if (saving) return;
 		const trimmedName = name.trim();
-		if (!trimmedName || saving) return;
+		if (!trimmedName) {
+			toast('error', t('presets.entryNameRequired'));
+			return;
+		}
 		saving = true;
 		try {
 			const saved = entry
