@@ -157,17 +157,13 @@ export const KNOWN_TAVERN_HELPER_APIS: readonly string[] = [
 	'getWorldbookNames',
 	'getGlobalWorldbookNames',
 	'rebindGlobalWorldbooks',
-	'getCharWorldbookNames',
 	'rebindCharWorldbooks',
 	'getChatWorldbookName',
 	'rebindChatWorldbook',
 	'getOrCreateChatWorldbook',
-	'getWorldbook',
 	'createWorldbook',
 	'createOrReplaceWorldbook',
 	'deleteWorldbook',
-	'replaceWorldbook',
-	'updateWorldbookWith',
 	'createWorldbookEntries',
 	'deleteWorldbookEntries'
 ];

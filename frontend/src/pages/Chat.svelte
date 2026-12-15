@@ -1108,7 +1108,10 @@
 									void refreshSettingsPanelData(next);
 									if (presetIdOf(next) !== scriptsPresetId) void loadScripts(next);
 								}}
-								onlorebooksChange={(next) => (chatLorebooks = next)}
+								onlorebooksChange={(next) => {
+									chatLorebooks = next;
+									if (chat) void refreshCompatIfLoaded(chat.id);
+								}}
 								onreloadBooks={() => refreshSettingsPanelData(chat!)}
 							/>
 						{:else}

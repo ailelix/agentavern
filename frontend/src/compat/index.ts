@@ -16,6 +16,14 @@ import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 import { wrapWithCompatProxy } from './proxy.ts';
 import { executeSlashCommand, type SlashExecContext } from './slash.ts';
 import { TopSillyTavern } from './stContext.ts';
+import {
+	diffLoreEntryPatch,
+	fromSTWorldbookEntry,
+	resolveCharWorldbookNames,
+	toSTWorldbookEntry,
+	type CharWorldbookNames,
+	type STWorldbookEntry
+} from './worldbook.ts';
 import type {
 	CallGenerateOptions,
 	CompatChatMessage,
@@ -280,6 +288,82 @@ class CompatHostRuntime implements CompatGlobal {
 
 	getCharAvatarPath = (): string => {
 		return this.cache.characterDetail?.avatar ?? this.cache.chatDetail?.character_avatar ?? '';
+	};
+
+	getCharWorldbookNames = (_charName?: string): CharWorldbookNames => {
+		return resolveCharWorldbookNames(
+			this.cache.chatLorebooks,
+			this.cache.lorebooks,
+			this.cache.characterDetail?.lorebook_id ?? null
+		);
+	};
+
+	private async findLorebookByName(name: string) {
+		const books = await api.listLorebooks();
+		const book = books.find((b) => b.name === name);
+		if (!book) {
+			throw new Error(`Worldbook "${name}" not found`);
+		}
+		return book;
+	}
+
+	getWorldbook = async (name: string): Promise<STWorldbookEntry[]> => {
+		const book = await this.findLorebookByName(name);
+		const entries = await api.listLoreEntries(book.id);
+		return entries.map(toSTWorldbookEntry);
+	};
+
+	replaceWorldbook = async (
+		name: string,
+		entries: Array<Partial<STWorldbookEntry>>
+	): Promise<STWorldbookEntry[]> => {
+		const book = await this.findLorebookByName(name);
+		const existing = await api.listLoreEntries(book.id);
+		const existingById = new Map(existing.map((e) => [e.id, e]));
+		const seenIds = new Set<number>();
+		const result: STWorldbookEntry[] = [];
+
+		for (const stEntry of Array.isArray(entries) ? entries : []) {
+			if (!stEntry || typeof stEntry !== 'object') continue;
+			const uid =
+				typeof stEntry.uid === 'number' && Number.isFinite(stEntry.uid) ? stEntry.uid : null;
+			if (uid !== null && existingById.has(uid)) {
+				seenIds.add(uid);
+				const orig = existingById.get(uid)!;
+				const mapped = fromSTWorldbookEntry(stEntry, orig);
+				const patch = diffLoreEntryPatch(orig, mapped);
+				if (patch) {
+					const updated = await api.patchLoreEntry(orig.id, patch);
+					result.push(toSTWorldbookEntry(updated));
+				} else {
+					result.push(toSTWorldbookEntry(orig));
+				}
+			} else {
+				const mapped = fromSTWorldbookEntry(stEntry);
+				const created = await api.createLoreEntry(book.id, mapped);
+				result.push(toSTWorldbookEntry(created));
+			}
+		}
+
+		for (const orig of existing) {
+			if (!seenIds.has(orig.id)) {
+				await api.deleteLoreEntry(orig.id);
+			}
+		}
+
+		return result;
+	};
+
+	updateWorldbookWith = async (
+		name: string,
+		updater: (
+			entries: STWorldbookEntry[]
+		) => Array<Partial<STWorldbookEntry>> | Promise<Array<Partial<STWorldbookEntry>>>,
+		_options?: { render?: boolean }
+	): Promise<STWorldbookEntry[]> => {
+		const current = await this.getWorldbook(name);
+		const next = await updater(current);
+		return this.replaceWorldbook(name, next);
 	};
 
 	errorCatched = <T extends (...args: unknown[]) => unknown>(fn: T): T => {
@@ -922,6 +1006,10 @@ class CompatHostRuntime implements CompatGlobal {
 			stscript: STscript,
 			getCharData: this.getCharData,
 			getCharAvatarPath: this.getCharAvatarPath,
+			getCharWorldbookNames: this.getCharWorldbookNames,
+			getWorldbook: this.getWorldbook,
+			replaceWorldbook: this.replaceWorldbook,
+			updateWorldbookWith: this.updateWorldbookWith,
 			substitudeMacros: this.substitudeMacros,
 			errorCatched: this.errorCatched,
 			injectPrompts: this.injectPrompts,

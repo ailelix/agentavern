@@ -1,6 +1,12 @@
 import { api, ApiError } from '../lib/api.ts';
 import { compatReport } from '../lib/compatReport.ts';
-import type { CharacterDetail, ChatDetail, ChatMessage } from '../lib/types.ts';
+import type {
+	CharacterDetail,
+	ChatDetail,
+	ChatLorebook,
+	ChatMessage,
+	LorebookItem
+} from '../lib/types.ts';
 import type { CompatChatMessage } from './types.ts';
 
 export interface CachedFloor extends CompatChatMessage {
@@ -154,6 +160,8 @@ export class CompatSyncCache {
 	characterId = 0;
 	chatDetail: ChatDetail | null = null;
 	characterDetail: CharacterDetail | null = null;
+	chatLorebooks: ChatLorebook[] = [];
+	lorebooks: LorebookItem[] = [];
 	floors: CachedFloor[] = [];
 	variables: {
 		global: Record<string, unknown>;
@@ -171,15 +179,24 @@ export class CompatSyncCache {
 		this.chatDetail = chat;
 		this.characterId = chat.character_id;
 
-		const [charDetail, globalVars, charVars, chatVars, rawStates] = await Promise.all([
-			api.getCharacter(chat.character_id),
-			api.getVariables('global', 0),
-			api.getVariables('character', chat.character_id),
-			api.getVariables('chat', chat.id),
-			Promise.all(chat.messages.map((m) => api.getMessageRawState(m.id).catch(() => ({ data: {}, schema: null }))))
-		]);
+		const [charDetail, globalVars, charVars, chatVars, chatLorebooks, lorebooks, rawStates] =
+			await Promise.all([
+				api.getCharacter(chat.character_id),
+				api.getVariables('global', 0),
+				api.getVariables('character', chat.character_id),
+				api.getVariables('chat', chat.id),
+				api.getChatLorebooks(chat.id),
+				api.listLorebooks(),
+				Promise.all(
+					chat.messages.map((m) =>
+						api.getMessageRawState(m.id).catch(() => ({ data: {}, schema: null }))
+					)
+				)
+			]);
 
 		this.characterDetail = charDetail;
+		this.chatLorebooks = chatLorebooks;
+		this.lorebooks = lorebooks;
 		this.variables = {
 			global: globalVars ?? {},
 			character: charVars ?? {},
