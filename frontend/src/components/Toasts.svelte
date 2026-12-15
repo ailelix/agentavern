@@ -1,13 +1,21 @@
 <script lang="ts">
+	import { flip } from 'svelte/animate';
 	import Icon from './Icon.svelte';
 	import { t } from '../i18n/index.ts';
 	import { dismissToast, toasts } from '../stores/toast.svelte.ts';
+	import { toastIn, toastOut, toastStackDuration } from '../lib/motion.ts';
 </script>
 
 {#if toasts.length > 0}
 	<div class="toasts" aria-live="polite">
 		{#each toasts as item (item.id)}
-			<div class="toast {item.level}" role="status">
+			<div
+				class="toast {item.level}"
+				role="status"
+				in:toastIn
+				out:toastOut
+				animate:flip={{ duration: toastStackDuration }}
+			>
 				<span class="text">{item.text}</span>
 				<button
 					type="button"

@@ -3,6 +3,7 @@
 	import { tick } from 'svelte';
 	import Icon from './Icon.svelte';
 	import { t } from '../i18n/index.ts';
+	import { modalIn, modalOut, overlayIn, overlayOut } from '../lib/motion.ts';
 
 	interface Props {
 		open: boolean;
@@ -38,6 +39,8 @@
 
 {#if open}
 	<div
+		in:overlayIn
+		out:overlayOut
 		class="backdrop"
 		role="presentation"
 		onpointerdown={(e) => {
@@ -46,6 +49,8 @@
 	>
 		<div
 			bind:this={dialogEl}
+			in:modalIn
+			out:modalOut
 			class="modal"
 			class:wide={wide || size === 'wide'}
 			class:editor={size === 'editor'}

@@ -616,6 +616,7 @@
 				<RegexList
 					scope="global"
 					ownerId={0}
+					dividers={false}
 					scripts={globalRegex}
 					onchange={(next) => (globalRegex = next)}
 				/>
@@ -870,7 +871,9 @@
 	}
 
 	.stats-list {
-		border-top: 1px solid var(--line);
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		column-gap: 24px;
 	}
 
 	.stat-row {
@@ -878,14 +881,15 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 12px;
-		padding: 7px 2px;
-		border-bottom: 1px solid var(--line);
+		min-width: 0;
+		padding: 7px 0;
 	}
 
 	.stat-text {
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
+		min-width: 0;
 	}
 
 	.note-inline {
@@ -899,12 +903,7 @@
 		padding: 12px;
 	}
 
-	.persona-list {
-		border-top: 1px solid var(--line);
-	}
-
 	.persona-row {
-		border-bottom: 1px solid var(--line);
 		padding: 10px 0;
 		display: flex;
 		align-items: flex-start;
@@ -1005,7 +1004,8 @@
 		}
 
 		.grid-two,
-		.grid-three {
+		.grid-three,
+		.stats-list {
 			grid-template-columns: 1fr;
 		}
 	}

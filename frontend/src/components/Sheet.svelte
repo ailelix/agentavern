@@ -3,6 +3,7 @@
 	import { tick } from 'svelte';
 	import Icon from './Icon.svelte';
 	import { t } from '../i18n/index.ts';
+	import { overlayIn, overlayOut, sheetIn, sheetOut } from '../lib/motion.ts';
 
 	interface Props {
 		open: boolean;
@@ -35,6 +36,8 @@
 
 {#if open}
 	<div
+		in:overlayIn
+		out:overlayOut
 		class="backdrop"
 		role="presentation"
 		onpointerdown={(e) => {
@@ -43,6 +46,8 @@
 	>
 		<div
 			bind:this={panelEl}
+			in:sheetIn
+			out:sheetOut
 			class="sheet"
 			role="dialog"
 			aria-modal="true"

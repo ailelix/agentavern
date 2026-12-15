@@ -205,12 +205,7 @@
 					<span>{t('home.newLorebook')}</span>
 				</button>
 			{/if}
-			<button
-				type="button"
-				class="primary"
-				disabled={importing}
-				onclick={() => fileInput?.click()}
-			>
+			<button type="button" class="primary" disabled={importing} onclick={() => fileInput?.click()}>
 				<Icon name="import" size={15} />
 				<span>{importing ? t('home.importing') : t('home.import')}</span>
 			</button>
@@ -435,6 +430,17 @@
 		flex-direction: column;
 		gap: 5px;
 		min-width: 0;
+		transform-origin: center;
+	}
+
+	@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+		.card-tile {
+			transition: transform 160ms cubic-bezier(0.2, 0, 0, 1);
+		}
+
+		.card-tile:hover {
+			transform: scale(1.02);
+		}
 	}
 
 	.thumb {

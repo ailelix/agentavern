@@ -16,6 +16,7 @@
 	import { t } from '../i18n/index.ts';
 	import { api, ApiError, subscribeJobs } from '../lib/api.ts';
 	import { compatReport, type CompatReportSnapshot } from '../lib/compatReport.ts';
+	import { overlayIn, overlayOut, toolPanelIn, toolPanelOut } from '../lib/motion.ts';
 	import {
 		captureMvuDataIfLoaded,
 		consumeInjectedPromptsIfLoaded,
@@ -127,7 +128,7 @@
 	let menuAnchorEl: HTMLElement | undefined = $state();
 	let toolMenuOpen = $state(false);
 	let sheetDragOffset = $state(0);
-	let sheetPointerId: number | null = null;
+	let sheetPointerId = $state<number | null>(null);
 	let sheetStartY = 0;
 
 	let activeProfile = $derived.by(() => {
@@ -482,6 +483,7 @@
 			activePanel = null;
 			return;
 		}
+		if (activePanel === null) sheetDragOffset = 0;
 		activePanel = panel;
 		if (chat) {
 			if (panel === 'state' || panel === 'memory') {
@@ -513,8 +515,8 @@
 	function endSheetDrag(e: PointerEvent) {
 		if (sheetPointerId !== e.pointerId) return;
 		if (sheetDragOffset > 80) activePanel = null;
+		else sheetDragOffset = 0;
 		sheetPointerId = null;
-		sheetDragOffset = 0;
 	}
 
 	function cancelSheetDrag() {
@@ -1060,12 +1062,17 @@
 			{#if activePanel !== null}
 				<button
 					type="button"
+					in:overlayIn
+					out:overlayOut
 					class="panel-backdrop"
 					aria-label={t('common.close')}
 					onclick={() => (activePanel = null)}
 				></button>
 				<aside
 					class="tool-panel"
+					class:dragging={sheetPointerId !== null}
+					in:toolPanelIn
+					out:toolPanelOut
 					style={`--sheet-drag:${sheetDragOffset}px`}
 					aria-label={panelTitle(activePanel)}
 				>
@@ -1504,7 +1511,12 @@
 			max-height: 75vh;
 			border-radius: var(--radius-float) var(--radius-float) 0 0;
 			transform: translateY(var(--sheet-drag, 0px));
+			transition: transform 160ms cubic-bezier(0.2, 0, 0, 1);
 			z-index: 30;
+		}
+
+		.tool-panel.dragging {
+			transition: none;
 		}
 
 		.sheet-handle {
@@ -1522,6 +1534,12 @@
 			height: 4px;
 			border-radius: var(--radius-pill);
 			background: var(--muted);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.tool-panel {
+			transition: none;
 		}
 	}
 </style>

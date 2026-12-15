@@ -13,9 +13,10 @@
 		ownerId: number;
 		scripts: RegexScript[];
 		onchange: (scripts: RegexScript[]) => void;
+		dividers?: boolean;
 	}
 
-	let { scope, ownerId, scripts, onchange }: Props = $props();
+	let { scope, ownerId, scripts, onchange, dividers = true }: Props = $props();
 
 	let creating = $state(false);
 	let expandedId = $state<number | null>(null);
@@ -188,7 +189,7 @@
 	}
 </script>
 
-<div class="rx-wrap">
+<div class="rx-wrap" class:dividers>
 	<div class="rx-head">
 		<h3>{t('regex.title')}</h3>
 		<button type="button" onclick={() => (creating = !creating)}>
@@ -419,11 +420,11 @@
 		gap: 8px;
 	}
 
-	.rx-list {
+	.dividers .rx-list {
 		border-top: 1px solid var(--line);
 	}
 
-	.rx-item {
+	.dividers .rx-item {
 		border-bottom: 1px solid var(--line);
 	}
 
@@ -476,8 +477,11 @@
 	.rx-detail {
 		padding: 12px;
 		background: var(--surface);
-		border-top: 1px solid var(--line);
 		font-size: 12.5px;
+	}
+
+	.dividers .rx-detail {
+		border-top: 1px solid var(--line);
 	}
 
 	@media (max-width: 767px) {

@@ -2,6 +2,7 @@
 	import Icon from '../../components/Icon.svelte';
 	import { t } from '../../i18n/index.ts';
 	import { chatTools, type ChatToolPanel } from './ToolRail.svelte';
+	import { menuIn, menuOut } from '../../lib/motion.ts';
 
 	interface Props {
 		open: boolean;
@@ -45,6 +46,8 @@
 {#if open}
 	<div
 		bind:this={menuEl}
+		in:menuIn
+		out:menuOut
 		class="tool-menu"
 		style={`left:${left}px;bottom:${bottom}px`}
 		role="menu"
@@ -73,6 +76,7 @@
 	.tool-menu {
 		position: fixed;
 		z-index: 45;
+		transform-origin: bottom left;
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
