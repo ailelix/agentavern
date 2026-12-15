@@ -12,6 +12,7 @@
 	--radius-sm: var(--radius);
 	--surface-float: #1D2130;
 	--surface-float-rgb: 29, 33, 48;
+	--surface-float-hover: rgba(255, 255, 255, 0.07);
 	--radius-float: 18px;
 	--radius-pill: 999px;
 	--shadow-float: 0 4px 16px rgba(0, 0, 0, 0.28);

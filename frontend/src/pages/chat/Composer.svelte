@@ -175,6 +175,11 @@
 		color: var(--muted);
 	}
 
+	.menu-btn:hover:not(:disabled) {
+		background: var(--surface-float-hover);
+		color: var(--text);
+	}
+
 	#send_textarea {
 		flex: 1;
 		min-width: 0;

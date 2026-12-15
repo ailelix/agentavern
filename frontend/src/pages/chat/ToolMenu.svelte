@@ -92,6 +92,12 @@
 		color: var(--muted);
 	}
 
+	.tool-menu button:hover:not(:disabled):not(.active) {
+		border-color: transparent;
+		background: var(--surface-float-hover);
+		color: var(--text);
+	}
+
 	.tool-menu button.active {
 		background: var(--accent-soft);
 		color: var(--accent);

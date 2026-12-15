@@ -28,7 +28,7 @@
 
 <nav class="rail" aria-label={t('app.name')}>
 	<a href="/" class="brand" title={t('app.name')}>
-		<svg viewBox="0 0 512 512" width="24" height="24" aria-hidden="true">
+		<svg viewBox="0 0 512 512" width="26" height="26" aria-hidden="true">
 			<g
 				transform="translate(256 256) scale(1.06) translate(-256.5 -256)"
 				fill="none"
@@ -58,7 +58,7 @@
 				aria-label={t(item.labelKey)}
 				aria-current={active ? 'page' : undefined}
 			>
-				<Icon name={item.icon} size={19} />
+				<Icon name={item.icon} size={21} />
 				<span class="tip" role="tooltip">{t(item.labelKey)}</span>
 			</a>
 		{/each}
@@ -72,7 +72,7 @@
 			aria-label={t('nav.logout')}
 			onclick={onlogout}
 		>
-			<Icon name="logout" size={18} />
+			<Icon name="logout" size={20} />
 			<span class="tip" role="tooltip">{t('nav.logout')}</span>
 		</button>
 	{/if}
@@ -80,7 +80,7 @@
 
 <style>
 	.rail {
-		width: 44px;
+		width: 48px;
 		flex-shrink: 0;
 		background: var(--bg);
 		border-right: 1px solid var(--line);
@@ -97,8 +97,8 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		width: 32px;
-		height: 32px;
+		width: 36px;
+		height: 36px;
 		border-radius: var(--radius);
 	}
 
@@ -112,8 +112,8 @@
 
 	.rail-item {
 		position: relative;
-		width: 32px;
-		height: 32px;
+		width: 36px;
+		height: 36px;
 		display: flex;
 		align-items: center;
 		justify-content: center;
@@ -137,7 +137,7 @@
 
 	.tip {
 		position: absolute;
-		left: 42px;
+		left: 46px;
 		top: 50%;
 		transform: translateY(-50%);
 		background: var(--surface-2);
