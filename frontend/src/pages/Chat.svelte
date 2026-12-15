@@ -921,7 +921,7 @@
 					onkeydown={releaseStickToBottom}
 					role="presentation"
 				>
-					<div class="messages-inner" style={chatWidthStyle} bind:this={messagesInnerEl}>
+					<div id="chat" class="messages-inner" style={chatWidthStyle} bind:this={messagesInnerEl}>
 						{#each chat.messages as msg, idx (msg.id)}
 							{@const depth = chat.messages.length - 1 - idx}
 							{@const isLastMessage = lastMessage?.id === msg.id}

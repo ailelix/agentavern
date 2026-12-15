@@ -137,12 +137,16 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <article
-	class="msg"
+	class="msg mes"
 	class:user={msg.role === 'user'}
 	class:flash-updated={flashing}
 	class:actions-open={touchActionsOpen}
+	mesid={msg.floor}
+	is_user={String(msg.role === 'user')}
+	is_system={String(msg.role === 'system')}
 	onclick={handleMessageClick}
 >
+	<div class="mes_block">
 	<div class="meta-row">
 		<div class="meta-left">
 			{#if appearance.avatarShape !== 'hidden'}
@@ -263,7 +267,7 @@
 	{:else if isPolishing}
 		<pre class="streaming-pre">{polishDraftText}</pre>
 	{:else}
-		<div class="msg-segments">
+		<div class="msg-segments mes_text">
 			{#each segments as seg, idx (idx)}
 				{#if seg.kind === 'html'}
 					<div class="shadow-host" use:shadowHtml={seg.html}></div>
@@ -318,6 +322,7 @@
 			oncancel={oncancelPrompt}
 		/>
 	{/if}
+	</div>
 </article>
 
 <style>
@@ -325,6 +330,10 @@
 		padding: 12px 16px;
 		border-radius: var(--radius-float);
 		background: rgba(var(--surface-float-rgb), var(--msg-alpha, 0.85));
+	}
+
+	.mes_block {
+		min-width: 0;
 	}
 
 	.msg.flash-updated {
