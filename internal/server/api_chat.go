@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
@@ -458,13 +460,43 @@ func (s *Server) deleteMessage(c *gin.Context) {
 	})
 }
 
+type scriptInjectDTO struct {
+	Role     string `json:"role"`
+	Content  string `json:"content"`
+	Position string `json:"position"`
+	Depth    int    `json:"depth"`
+}
+
+func toScriptInjects(dtos []scriptInjectDTO) []prompt.ScriptInject {
+	if len(dtos) == 0 {
+		return nil
+	}
+	var out []prompt.ScriptInject
+	for _, d := range dtos {
+		role := strings.TrimSpace(d.Role)
+		if role != "system" && role != "user" && role != "assistant" {
+			continue
+		}
+		if strings.TrimSpace(d.Content) == "" {
+			continue
+		}
+		// Position and depth are accepted for wire compatibility and collapsed into ④ Tail.
+		out = append(out, prompt.ScriptInject{
+			Role:    role,
+			Content: d.Content,
+		})
+	}
+	return out
+}
+
 func (s *Server) sendChatMessage(c *gin.Context) {
 	chatID, ok := parseUintParam(c, "id")
 	if !ok {
 		return
 	}
 	var req struct {
-		Text string `json:"text"`
+		Text    string            `json:"text"`
+		Injects []scriptInjectDTO `json:"injects"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
@@ -474,7 +506,7 @@ func (s *Server) sendChatMessage(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "发送内容不能为空")
 		return
 	}
-	evCh, err := s.chat.Send(c.Request.Context(), chatID, req.Text)
+	evCh, err := s.chat.Send(c.Request.Context(), chatID, req.Text, toScriptInjects(req.Injects)...)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
@@ -487,7 +519,21 @@ func (s *Server) regenerateChat(c *gin.Context) {
 	if !ok {
 		return
 	}
-	evCh, err := s.chat.Regenerate(c.Request.Context(), chatID)
+	rawBytes, err := c.GetRawData()
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
+		return
+	}
+	var req struct {
+		Injects []scriptInjectDTO `json:"injects"`
+	}
+	if len(bytes.TrimSpace(rawBytes)) > 0 {
+		if err := json.Unmarshal(rawBytes, &req); err != nil {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+			return
+		}
+	}
+	evCh, err := s.chat.Regenerate(c.Request.Context(), chatID, toScriptInjects(req.Injects)...)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return

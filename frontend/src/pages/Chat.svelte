@@ -18,6 +18,7 @@
 	import { compatReport, type CompatReportSnapshot } from '../lib/compatReport.ts';
 	import {
 		captureMvuDataIfLoaded,
+		consumeInjectedPromptsIfLoaded,
 		emitIfCompatLoaded,
 		emitMvuVariableUpdatesIfLoaded,
 		ensureCompatLoaded,
@@ -617,8 +618,16 @@
 		await emitIfCompatLoaded('generation_after_commands', compatRenderType, {}, false);
 		await emitIfCompatLoaded('generation_started', mode);
 
+		let requestBody = body;
+		if (mode === 'send' || mode === 'regenerate') {
+			const injects = consumeInjectedPromptsIfLoaded();
+			if (injects.length > 0) {
+				requestBody = body && typeof body === 'object' ? { ...body, injects } : { injects };
+			}
+		}
+
 		try {
-			await consumeChatSSE(endpoint, body, abortCtrl.signal, {
+			await consumeChatSSE(endpoint, requestBody, abortCtrl.signal, {
 				onDelta: (step, txt) => {
 					if (!stepOrder.includes(step)) {
 						stepOrder = [...stepOrder, step];

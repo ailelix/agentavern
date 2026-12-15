@@ -90,6 +90,7 @@ type TurnInput struct {
 	Render           func(tpl string) (string, error)
 	Renderer         *ejs.Renderer
 	ChatVars         map[string]any
+	ScriptInjects    []prompt.ScriptInject
 	OnCommitted      func(TurnCommit)
 }
 
@@ -193,19 +194,20 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 
 	built, err := buildFn(prompt.Input{
-		Character: in.Character,
-		Persona:   in.Persona,
-		Preset:    in.Preset,
-		Lore:      in.Lore,
-		Lorebooks: in.Lorebooks,
-		Regex:     in.Regex,
-		Branch:    makeBuildBranch(rawWindow),
-		Memory:    in.Memory,
-		StateView: stateView,
-		Model:     in.Model,
-		Render:    renderFn,
-		Renderer:  in.Renderer,
-		PT:        ptRT,
+		Character:     in.Character,
+		Persona:       in.Persona,
+		Preset:        in.Preset,
+		Lore:          in.Lore,
+		Lorebooks:     in.Lorebooks,
+		Regex:         in.Regex,
+		Branch:        makeBuildBranch(rawWindow),
+		Memory:        in.Memory,
+		StateView:     stateView,
+		Model:         in.Model,
+		Render:        renderFn,
+		Renderer:      in.Renderer,
+		PT:            ptRT,
+		ScriptInjects: in.ScriptInjects,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
@@ -236,19 +238,20 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					"remaining_messages", len(trimmed),
 				)
 				built, err = buildFn(prompt.Input{
-					Character: in.Character,
-					Persona:   in.Persona,
-					Preset:    in.Preset,
-					Lore:      in.Lore,
-					Lorebooks: in.Lorebooks,
-					Regex:     in.Regex,
-					Branch:    makeBuildBranch(trimmed),
-					Memory:    in.Memory,
-					StateView: stateView,
-					Model:     in.Model,
-					Render:    renderFn,
-					Renderer:  in.Renderer,
-					PT:        ptRT,
+					Character:     in.Character,
+					Persona:       in.Persona,
+					Preset:        in.Preset,
+					Lore:          in.Lore,
+					Lorebooks:     in.Lorebooks,
+					Regex:         in.Regex,
+					Branch:        makeBuildBranch(trimmed),
+					Memory:        in.Memory,
+					StateView:     stateView,
+					Model:         in.Model,
+					Render:        renderFn,
+					Renderer:      in.Renderer,
+					PT:            ptRT,
+					ScriptInjects: in.ScriptInjects,
 				})
 				if err != nil {
 					emit(Event{Kind: "error", Err: fmt.Errorf("rebuild truncated prompt: %w", err)})

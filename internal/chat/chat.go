@@ -297,7 +297,7 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 }
 
 // Send applies storage-side user regexes, appends the user message, and runs an Agent turn.
-func (s *Service) Send(ctx context.Context, chatID uint64, text string) (<-chan Event, error) {
+func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects ...prompt.ScriptInject) (<-chan Event, error) {
 	mu := s.chatLock(chatID)
 	if !mu.TryLock() {
 		return nil, ErrBusy
@@ -316,6 +316,7 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string) (<-chan 
 	if err != nil {
 		return nil, err
 	}
+	turnCtx.scriptInjects = filterScriptInjects(injects)
 
 	var userSnapID *uint64
 	if turnCtx.chat.CurrentLeafID != nil {
@@ -351,7 +352,7 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string) (<-chan 
 }
 
 // Regenerate generates a new Swipe sibling for the current assistant leaf's parent user message.
-func (s *Service) Regenerate(ctx context.Context, chatID uint64) (<-chan Event, error) {
+func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prompt.ScriptInject) (<-chan Event, error) {
 	mu := s.chatLock(chatID)
 	if !mu.TryLock() {
 		return nil, ErrBusy
@@ -370,6 +371,7 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64) (<-chan Event, 
 	if err != nil {
 		return nil, err
 	}
+	turnCtx.scriptInjects = filterScriptInjects(injects)
 	if turnCtx.chat.CurrentLeafID == nil {
 		return nil, ErrCannotRegenerate
 	}
@@ -689,6 +691,28 @@ type turnContext struct {
 	reviewEnabled    bool
 	extractorEnabled bool
 	stateSchema      *state.Schema
+	scriptInjects    []prompt.ScriptInject
+}
+
+func filterScriptInjects(in []prompt.ScriptInject) []prompt.ScriptInject {
+	if len(in) == 0 {
+		return nil
+	}
+	var out []prompt.ScriptInject
+	for _, item := range in {
+		role := strings.TrimSpace(item.Role)
+		if role != "system" && role != "user" && role != "assistant" {
+			continue
+		}
+		if strings.TrimSpace(item.Content) == "" {
+			continue
+		}
+		out = append(out, prompt.ScriptInject{
+			Role:    role,
+			Content: item.Content,
+		})
+	}
+	return out
 }
 
 func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnContext, error) {
@@ -951,6 +975,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Render:           renderer.Render,
 			Renderer:         renderer,
 			ChatVars:         chatVars,
+			ScriptInjects:    tc.scriptInjects,
 			OnCommitted: func(c agent.TurnCommit) {
 				s.persistStickyInjects(ctx, tc.chat.ID, c.StickyInjects)
 				runFn := s.resolveRunFunc()

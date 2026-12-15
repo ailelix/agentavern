@@ -65,3 +65,18 @@ export interface CompatHostHooks {
 	onTriggerTurn?: () => Promise<void>;
 	onScriptButtonsChange?: (scriptId: string, buttons: ScriptButton[]) => void;
 }
+
+export interface ScriptPromptInjection {
+	id: string;
+	content: string;
+	role?: 'system' | 'user' | 'assistant' | string;
+	position?: 'in_chat' | 'none' | 'before_prompt' | string;
+	depth?: number;
+	scan?: boolean;
+	should_scan?: boolean;
+	once?: boolean;
+}
+
+export interface InjectPromptsOptions {
+	once?: boolean;
+}

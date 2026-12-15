@@ -5,6 +5,13 @@ export interface ScriptButtonView {
 	visible?: boolean;
 }
 
+export interface CompatInjectPrompt {
+	role: 'system' | 'user' | 'assistant';
+	content: string;
+	position?: string;
+	depth?: number;
+}
+
 export interface CompatGlobal {
 	initChat?: (chatId: number, hooks?: Record<string, unknown>) => Promise<void>;
 	setHooks?: (hooks: Record<string, unknown>) => void;
@@ -16,6 +23,7 @@ export interface CompatGlobal {
 	triggerScriptButton?: (ownerId: string, buttonName: string) => Promise<void>;
 	unregisterIframe?: (iframeId: string) => void;
 	setActivePreset?: (presetId: number | null) => Promise<void>;
+	consumeInjectedPrompts?: () => CompatInjectPrompt[];
 	reportIframeError?: (info: {
 		iframeId: string;
 		floor?: number;
@@ -55,6 +63,10 @@ export async function emitMvuVariableUpdatesIfLoaded(
 
 export async function refreshCompatIfLoaded(chatId?: number): Promise<void> {
 	await loadedCompat?.refreshCache?.(chatId);
+}
+
+export function consumeInjectedPromptsIfLoaded(): CompatInjectPrompt[] {
+	return loadedCompat?.consumeInjectedPrompts?.() ?? [];
 }
 
 /**

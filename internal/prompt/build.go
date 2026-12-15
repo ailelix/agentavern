@@ -24,21 +24,30 @@ var builtinPrompt string
 // Changing this constant breaks prompt prefix caching.
 const StartNewChatPrompt = "[Start a new chat]"
 
+// ScriptInject carries a runtime prompt injection from front-end card scripts (injectPrompts).
+// Regardless of the caller's position/depth, it is placed into ④ Tail right after flattened injects;
+// should_scan (re-scanning injected content for lorebook keywords) is intentionally not implemented.
+type ScriptInject struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
 // Input supplies all persisted entities needed to assemble a four-layer LLM request.
 type Input struct {
-	Character *model.Character
-	Persona   *model.Persona
-	Preset    []model.PresetEntry
-	Lore      []model.LoreEntry
-	Lorebooks map[uint64]string
-	Regex     []model.RegexScript
-	Branch    []model.Message
-	Memory    *model.MemoryVersion
-	StateView string
-	Model     string
-	Render    func(tpl string) (string, error)
-	Renderer  *ejs.Renderer
-	PT        *PTRuntime
+	Character     *model.Character
+	Persona       *model.Persona
+	Preset        []model.PresetEntry
+	Lore          []model.LoreEntry
+	Lorebooks     map[uint64]string
+	Regex         []model.RegexScript
+	Branch        []model.Message
+	Memory        *model.MemoryVersion
+	StateView     string
+	Model         string
+	Render        func(tpl string) (string, error)
+	Renderer      *ejs.Renderer
+	PT            *PTRuntime
+	ScriptInjects []ScriptInject
 }
 
 type dynamicSegment struct {
@@ -629,6 +638,16 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 				segs = append(segs, s)
 			}
 		}
+	}
+	for _, inj := range in.ScriptInjects {
+		role := strings.TrimSpace(inj.Role)
+		if role != "system" && role != "user" && role != "assistant" {
+			continue
+		}
+		if strings.TrimSpace(inj.Content) == "" {
+			continue
+		}
+		segs = append(segs, fmt.Sprintf("[%s]\n%s", role, inj.Content))
 	}
 
 	// 5. @@generate_after / [GENERATE:AFTER] entries at the end of ④.

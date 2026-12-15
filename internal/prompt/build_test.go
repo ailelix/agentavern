@@ -836,3 +836,45 @@ func TestStripPresetDirectives(t *testing.T) {
 		t.Fatalf("non-catgodml markers must be kept, got %q", got)
 	}
 }
+
+func TestBuildScriptInjectsInTail(t *testing.T) {
+	ch := &model.Character{
+		Name:                    "Alice",
+		PostHistoryInstructions: "PHI_MARKER",
+	}
+	lore := []model.LoreEntry{
+		{
+			ID:       1,
+			Title:    "GenAfter",
+			Zone:     "tail",
+			Constant: true,
+			Enabled:  true,
+			Content:  "@@generate_after\nAFTER_MARKER",
+		},
+	}
+
+	built, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Lore:      lore,
+		Branch:    []model.Message{{Role: "user", Content: "hi"}},
+		ScriptInjects: []prompt.ScriptInject{
+			{Role: "system", Content: "CLOTHING_INJECT"},
+			{Role: "invalid", Content: "SKIPPED_ROLE"},
+			{Role: "user", Content: "   "},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	wantBlock := "[system]\nCLOTHING_INJECT"
+	idxPHI := strings.Index(built.Tail, "PHI_MARKER")
+	idxInj := strings.Index(built.Tail, wantBlock)
+	idxAfter := strings.Index(built.Tail, "AFTER_MARKER")
+	if !(idxPHI >= 0 && idxPHI < idxInj && idxInj < idxAfter) {
+		t.Fatalf("unexpected ④ order (phi=%d inj=%d after=%d) in:\n%s", idxPHI, idxInj, idxAfter, built.Tail)
+	}
+	if strings.Contains(built.Tail, "SKIPPED_ROLE") {
+		t.Fatalf("invalid role script inject leaked into tail:\n%s", built.Tail)
+	}
+}

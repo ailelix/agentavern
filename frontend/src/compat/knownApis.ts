@@ -70,9 +70,6 @@ export const KNOWN_TAVERN_HELPER_APIS: readonly string[] = [
 	'importRawPreset',
 	'importRawWorldbook',
 	'importRawTavernRegex',
-	// prompt injection
-	'injectPrompts',
-	'uninjectPrompts',
 	// lorebooks
 	'getLorebookSettings',
 	'setLorebookSettings',

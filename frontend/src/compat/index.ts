@@ -1,7 +1,7 @@
 import { api, ApiError } from '../lib/api.ts';
 import { compatReport } from '../lib/compatReport.ts';
 import { applyDisplayMacros } from '../lib/display/regex.ts';
-import type { CompatGlobal } from '../lib/display/compatLoader.ts';
+import type { CompatGlobal, CompatInjectPrompt } from '../lib/display/compatLoader.ts';
 import {
 	CompatSyncCache,
 	deepClone,
@@ -23,7 +23,9 @@ import type {
 	CreateChatMessagesOption,
 	GenerateOptions,
 	GetChatMessagesOption,
+	InjectPromptsOptions,
 	ScriptButton,
+	ScriptPromptInjection,
 	SetChatMessagesOption,
 	VariableOption
 } from './types.ts';
@@ -42,6 +44,17 @@ class CompatHostRuntime implements CompatGlobal {
 	readonly bus = new CompatEventBus();
 	private hooks: CompatHostHooks = {};
 	private scriptButtonsMap = new Map<string, ScriptButton[]>();
+	private injectedPrompts = new Map<
+		string,
+		{
+			id: string;
+			role: 'system' | 'user' | 'assistant';
+			content: string;
+			position: string;
+			depth: number;
+			once: boolean;
+		}
+	>();
 	private initPromise: Promise<void> | null = null;
 	private loadedChatId = 0;
 	readonly topST = new TopSillyTavern(this.bus, this.cache, (prompts) =>
@@ -60,6 +73,9 @@ class CompatHostRuntime implements CompatGlobal {
 		}
 		if (this.loadedChatId === chatId && this.initPromise) {
 			return this.initPromise;
+		}
+		if (this.loadedChatId !== chatId) {
+			this.injectedPrompts.clear();
 		}
 		this.loadedChatId = chatId;
 		void this.topST.setChat(chatId);
@@ -104,8 +120,71 @@ class CompatHostRuntime implements CompatGlobal {
 	}
 
 	async emitHostEvent(event: string, ...args: unknown[]): Promise<void> {
+		if (event === tavern_events.CHAT_CHANGED) {
+			this.injectedPrompts.clear();
+		}
 		await this.bus.emit(event, ...args);
 	}
+
+	injectPrompts = (prompts: ScriptPromptInjection[], options?: InjectPromptsOptions): void => {
+		if (!Array.isArray(prompts)) return;
+		const once = Boolean(options?.once);
+		for (const item of prompts) {
+			if (!item || typeof item !== 'object') continue;
+			const id = item.id !== undefined && item.id !== null ? String(item.id) : '';
+			if (!id) continue;
+			const role = item.role ?? 'system';
+			if (role !== 'system' && role !== 'user' && role !== 'assistant') continue;
+			const content = typeof item.content === 'string' ? item.content : String(item.content ?? '');
+			if (!content.trim()) {
+				this.injectedPrompts.delete(id);
+				continue;
+			}
+			// should_scan (re-scanning injected content for lorebook keywords) is intentionally not implemented.
+			this.injectedPrompts.set(id, {
+				id,
+				role,
+				content,
+				position: typeof item.position === 'string' && item.position ? item.position : 'in_chat',
+				depth: typeof item.depth === 'number' && Number.isFinite(item.depth) ? item.depth : 0,
+				once: once || Boolean(item.once)
+			});
+		}
+	};
+
+	uninjectPrompts = (ids: string[] | string): void => {
+		if (typeof ids === 'string') {
+			this.injectedPrompts.delete(ids);
+			return;
+		}
+		if (!Array.isArray(ids)) return;
+		for (const id of ids) {
+			if (id !== undefined && id !== null) {
+				this.injectedPrompts.delete(String(id));
+			}
+		}
+	};
+
+	consumeInjectedPrompts = (): CompatInjectPrompt[] => {
+		const out: CompatInjectPrompt[] = [];
+		for (const [id, entry] of this.injectedPrompts.entries()) {
+			if (entry.once) {
+				this.injectedPrompts.delete(id);
+			}
+			if (
+				(entry.role === 'system' || entry.role === 'user' || entry.role === 'assistant') &&
+				entry.content.trim() !== ''
+			) {
+				out.push({
+					role: entry.role,
+					content: entry.content,
+					position: entry.position,
+					depth: entry.depth
+				});
+			}
+		}
+		return out;
+	};
 
 	private mvuDataAtFloor(floor: number): MvuData {
 		const stat = this.cache.getMessageStateData(floor);
@@ -845,6 +924,8 @@ class CompatHostRuntime implements CompatGlobal {
 			getCharAvatarPath: this.getCharAvatarPath,
 			substitudeMacros: this.substitudeMacros,
 			errorCatched: this.errorCatched,
+			injectPrompts: this.injectPrompts,
+			uninjectPrompts: this.uninjectPrompts,
 			getButtonEvent,
 			eventOnButton,
 			getScriptButtons,
