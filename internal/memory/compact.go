@@ -34,6 +34,7 @@ type Compactor struct {
 	// much may pile up on top of it before the oldest part is compacted (see Thresholds).
 	KeepTokens  int
 	ChunkTokens int
+	OnCommitted func(ctx context.Context, chatID uint64)
 }
 
 // Ratios are the compaction thresholds as fractions of the chat model's context window: raw
@@ -280,6 +281,9 @@ func (c *Compactor) promotePendingMemory(ctx context.Context, chatID, leafID, an
 	if err := c.store.UpdateMessageMemoryVersion(ctx, anchorMsgID, &promoted.ID); err != nil {
 		return false, fmt.Errorf("link promoted memory version: %w", err)
 	}
+	if c.OnCommitted != nil {
+		c.OnCommitted(ctx, chatID)
+	}
 	return true, nil
 }
 
@@ -300,6 +304,9 @@ func (c *Compactor) compactChunkWithLLM(ctx context.Context, chatID uint64, prev
 	}
 	if err := c.store.UpdateMessageMemoryVersion(ctx, anchorMsgID, &mv.ID); err != nil {
 		return fmt.Errorf("link memory version: %w", err)
+	}
+	if c.OnCommitted != nil {
+		c.OnCommitted(ctx, chatID)
 	}
 	return nil
 }

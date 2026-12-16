@@ -43,6 +43,7 @@ type Input struct {
 	Regex         []model.RegexScript
 	Branch        []model.Message
 	Memory        *model.MemoryVersion
+	UserProfile   string
 	StateView     string
 	Model         string
 	Render        func(tpl string) (string, error)
@@ -138,9 +139,25 @@ func Build(in Input) (Built, error) {
 	if prefix != "" {
 		sysParts = append(sysParts, llm.Part{Text: prefix, CacheBreak: true})
 	}
-	if memText := formatMemory(in.Memory); memText != "" {
-		sysParts = append(sysParts, llm.Part{Text: memText, CacheBreak: true})
-		sections.add("memory", memText)
+	upText := strings.TrimSpace(in.UserProfile)
+	memText := formatMemory(in.Memory)
+	var part2 string
+	switch {
+	case upText != "" && memText != "":
+		part2 = upText + "\n\n" + memText
+	case upText != "":
+		part2 = upText
+	case memText != "":
+		part2 = memText
+	}
+	if part2 != "" {
+		sysParts = append(sysParts, llm.Part{Text: part2, CacheBreak: true})
+		if upText != "" {
+			sections.add("character", upText)
+		}
+		if memText != "" {
+			sections.add("memory", memText)
+		}
 	}
 
 	convMsgs, err := buildHistory(in.Branch, in.Regex, macros, baseMacros, sections)

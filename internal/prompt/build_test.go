@@ -878,3 +878,63 @@ func TestBuildScriptInjectsInTail(t *testing.T) {
 		t.Fatalf("invalid role script inject leaked into tail:\n%s", built.Tail)
 	}
 }
+
+func TestBuildUserProfileInMemoryPart(t *testing.T) {
+	ch := &model.Character{
+		Name:        "Alice",
+		Description: "A guide",
+	}
+	profileSnap := "<user_profile>\n以下是屏幕前用户的阅读偏好，只影响写法，不改变角色设定和剧情事实；与角色卡或预设冲突时，以角色卡和预设为准\n\n### 偏好\n- 慢热\n</user_profile>"
+	mem := &model.MemoryVersion{
+		Abstract: "Earlier they met at the harbor.",
+	}
+
+	built, err := prompt.Build(prompt.Input{
+		Character:   ch,
+		Branch:      []model.Message{{Role: "user", Content: "hi"}},
+		Memory:      mem,
+		UserProfile: profileSnap,
+	})
+	if err != nil {
+		t.Fatalf("Build with memory+profile: %v", err)
+	}
+	if len(built.Request.Messages) == 0 || built.Request.Messages[0].Role != "system" {
+		t.Fatalf("expected system message first, got %+v", built.Request.Messages)
+	}
+	sysParts := built.Request.Messages[0].Parts
+	if len(sysParts) != 2 {
+		t.Fatalf("expected 2 system parts, got %d", len(sysParts))
+	}
+	if strings.Contains(sysParts[0].Text, "<user_profile>") {
+		t.Fatalf("part 0 (①) must not contain user_profile")
+	}
+	if !strings.HasPrefix(sysParts[1].Text, profileSnap+"\n\n") {
+		t.Fatalf("part 1 (②) should start with user_profile followed by blank line, got:\n%s", sysParts[1].Text)
+	}
+	if !strings.Contains(sysParts[1].Text, "Earlier they met at the harbor.") {
+		t.Fatalf("part 1 (②) should include memory text, got:\n%s", sysParts[1].Text)
+	}
+	if !sysParts[1].CacheBreak {
+		t.Fatalf("part 1 (②) must have CacheBreak=true")
+	}
+	if built.Sections["character"] <= 0 {
+		t.Fatalf("expected user profile tokens accounted in character section, got %+v", built.Sections)
+	}
+
+	// Only user profile, no memory: still 2 system parts.
+	builtOnly, err := prompt.Build(prompt.Input{
+		Character:   ch,
+		Branch:      []model.Message{{Role: "user", Content: "hi"}},
+		UserProfile: profileSnap,
+	})
+	if err != nil {
+		t.Fatalf("Build with profile only: %v", err)
+	}
+	sysPartsOnly := builtOnly.Request.Messages[0].Parts
+	if len(sysPartsOnly) != 2 {
+		t.Fatalf("expected 2 system parts when only profile present, got %d", len(sysPartsOnly))
+	}
+	if sysPartsOnly[1].Text != profileSnap || !sysPartsOnly[1].CacheBreak {
+		t.Fatalf("unexpected part 1 when only profile present: %+v", sysPartsOnly[1])
+	}
+}

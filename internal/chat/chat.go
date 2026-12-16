@@ -24,6 +24,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
+	"github.com/ailelix/AgenTavern/internal/userprofile"
 )
 
 const backgroundWaitTimeout = 90 * time.Second
@@ -122,9 +123,56 @@ func (s *Service) ScheduleCompaction(chatID uint64) {
 				compactor.SystemPrompt = compPrompt
 			}
 		}
+		compactor.OnCommitted = s.onCompactionCommitted
 		return compactor.MaybeCompact(jobCtx, chatID)
 	})
 }
+
+func (s *Service) userProfileMasterEnabled(ctx context.Context) bool {
+	val, err := s.store.GetSetting(ctx, store.SettingUserProfileEnabled)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(val) == "1"
+}
+
+func (s *Service) userProfileEnabledFor(ctx context.Context, chat *model.Chat) (bool, error) {
+	if chat == nil {
+		return false, nil
+	}
+	master := s.userProfileMasterEnabled(ctx)
+	if !master {
+		return false, nil
+	}
+	ch, err := s.store.GetCharacter(ctx, chat.CharacterID)
+	if err != nil {
+		return false, err
+	}
+	return userprofile.Effective(master, ch.UserProfileEnabled, chat.UserProfileMode), nil
+}
+
+func (s *Service) renderCurrentUserProfile(ctx context.Context) (string, error) {
+	p, err := s.store.GetUserProfile(ctx)
+	if err != nil {
+		return "", err
+	}
+	return userprofile.Render(string(p.Content)), nil
+}
+
+func (s *Service) onCompactionCommitted(ctx context.Context, chatID uint64) {
+	if ch, err := s.store.GetChat(ctx, chatID); err == nil {
+		if enabled, err := s.userProfileEnabledFor(ctx, ch); err == nil && enabled {
+			if snap, err := s.renderCurrentUserProfile(ctx); err == nil {
+				if err := s.store.SetChatUserProfileSnapshot(ctx, chatID, snap); err != nil {
+					s.log.Warn("refresh user profile snapshot failed", "chat_id", chatID, "err", err)
+				}
+			}
+		}
+	}
+	s.maybeScheduleUserProfile(ctx, true)
+}
+
+func (s *Service) maybeScheduleUserProfile(_ context.Context, _ bool) {}
 
 // WaitJobs blocks until all pending background jobs for chatID complete or ctx expires.
 func (s *Service) WaitJobs(ctx context.Context, chatID uint64) error {
@@ -188,6 +236,13 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 		PersonaID:   resolvedPersonaID,
 		ProfileID:   resolvedProfileID,
 		Title:       ch.Name,
+	}
+	if userprofile.Effective(s.userProfileMasterEnabled(ctx), ch.UserProfileEnabled, "") {
+		if snap, snapErr := s.renderCurrentUserProfile(ctx); snapErr == nil {
+			chat.UserProfileSnapshot = model.LongText(snap)
+		} else {
+			s.log.Warn("snapshot user profile on chat create failed", "err", snapErr)
+		}
 	}
 	if err := s.store.CreateChat(ctx, chat); err != nil {
 		return nil, fmt.Errorf("create chat: %w", err)
@@ -499,6 +554,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Branch:       branch,
 			PromptBranch: rawWindow,
 			Memory:       activeMem,
+			UserProfile:  turnCtx.userProfile,
 			Target:       turnCtx.target,
 			TargetMsg:    targetMsg,
 			Mode:         mode,
@@ -700,8 +756,10 @@ type turnContext struct {
 	maxContextTokens int
 	reviewEnabled    bool
 	extractorEnabled bool
-	stateSchema      *state.Schema
-	scriptInjects    []prompt.ScriptInject
+	stateSchema        *state.Schema
+	scriptInjects      []prompt.ScriptInject
+	userProfile        string
+	userProfileEnabled bool
 }
 
 func filterScriptInjects(in []prompt.ScriptInject) []prompt.ScriptInject {
@@ -799,25 +857,42 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		profName = mainProf.Profile.Name
 	}
 
+	upEnabled := userprofile.Effective(s.userProfileMasterEnabled(ctx), char.UserProfileEnabled, chat.UserProfileMode)
+	var upSnap string
+	if upEnabled {
+		upSnap = string(chat.UserProfileSnapshot)
+		if upSnap == "" {
+			if rendered, rErr := s.renderCurrentUserProfile(ctx); rErr == nil && rendered != "" {
+				if sErr := s.store.SetChatUserProfileSnapshot(ctx, chat.ID, rendered); sErr != nil {
+					s.log.Warn("backfill user profile snapshot failed", "chat_id", chat.ID, "err", sErr)
+				}
+				chat.UserProfileSnapshot = model.LongText(rendered)
+				upSnap = rendered
+			}
+		}
+	}
+
 	return &turnContext{
-		chat:             chat,
-		char:             char,
-		persona:          persona,
-		preset:           mainProf.Preset,
-		lore:             lore,
-		lorebooks:        lorebooks,
-		regexes:          allRegex,
-		target:           mainProf.Target,
-		bgTarget:         bgProf.Target,
-		bgPresetID:       bgPresetID,
-		profileID:        profID,
-		profileName:      profName,
-		macros:           prompt.Macros{Char: char.Name, User: userName},
-		maxSteps:         maxSteps,
-		maxContextTokens: maxContextTokens,
-		reviewEnabled:    mainProf.Profile.ReviewEnabled,
-		extractorEnabled: mainProf.Profile.StateExtractorEnabled,
-		stateSchema:      stateSchema,
+		chat:               chat,
+		char:               char,
+		persona:            persona,
+		preset:             mainProf.Preset,
+		lore:               lore,
+		lorebooks:          lorebooks,
+		regexes:            allRegex,
+		target:             mainProf.Target,
+		bgTarget:           bgProf.Target,
+		bgPresetID:         bgPresetID,
+		profileID:          profID,
+		profileName:        profName,
+		macros:             prompt.Macros{Char: char.Name, User: userName},
+		maxSteps:           maxSteps,
+		maxContextTokens:   maxContextTokens,
+		reviewEnabled:      mainProf.Profile.ReviewEnabled,
+		extractorEnabled:   mainProf.Profile.StateExtractorEnabled,
+		stateSchema:        stateSchema,
+		userProfile:        upSnap,
+		userProfileEnabled: upEnabled,
 	}, nil
 }
 
@@ -971,6 +1046,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Branch:           branch,
 			PromptBranch:     rawWindow,
 			Memory:           activeMem,
+			UserProfile:      tc.userProfile,
 			Target:           tc.target,
 			ParentMsgID:      parentMsgID,
 			MaxSteps:         tc.maxSteps,
@@ -1027,6 +1103,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 						compactor.SetContextWindow(tc.maxContextTokens, memory.LoadRatios(jobCtx, s.store))
 						compactor.Target = bgTarget
 						compactor.SystemPrompt = compPrompt
+						compactor.OnCommitted = s.onCompactionCommitted
 						return compactor.ProcessAfterTurn(jobCtx, tc.chat.ID, msgID)
 					})
 				}

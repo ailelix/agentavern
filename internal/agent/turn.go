@@ -76,6 +76,7 @@ type TurnInput struct {
 	Branch           []model.Message // full branch from root to parent (used for history_* tools)
 	PromptBranch     []model.Message // raw window slice for ③ context; defaults to Branch when nil
 	Memory           *model.MemoryVersion
+	UserProfile      string
 	Target           *llm.Target
 	ParentMsgID      uint64
 	MaxSteps         int
@@ -202,6 +203,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Regex:         in.Regex,
 		Branch:        makeBuildBranch(rawWindow),
 		Memory:        in.Memory,
+		UserProfile:   in.UserProfile,
 		StateView:     stateView,
 		Model:         in.Model,
 		Render:        renderFn,
@@ -217,6 +219,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	effectiveWindow := rawWindow
 	if in.MaxContextTokens > 0 {
 		fixedTokens := memory.EstimateTokens(built.Prefix) +
+			memory.EstimateTokens(in.UserProfile) +
 			memory.EstimateTokens(memory.Format(in.Memory)) +
 			memory.EstimateTokens(built.Tail)
 		if fixedTokens+memory.EstimateMessagesTokens(rawWindow) > in.MaxContextTokens {
@@ -246,6 +249,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					Regex:         in.Regex,
 					Branch:        makeBuildBranch(trimmed),
 					Memory:        in.Memory,
+					UserProfile:   in.UserProfile,
 					StateView:     stateView,
 					Model:         in.Model,
 					Render:        renderFn,

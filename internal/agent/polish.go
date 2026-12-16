@@ -45,6 +45,7 @@ type PolishInput struct {
 	Branch       []model.Message // root -> target assistant message (inclusive)
 	PromptBranch []model.Message // raw window slice for ③ context; defaults to Branch when nil
 	Memory       *model.MemoryVersion
+	UserProfile  string
 	Target       *llm.Target
 	TargetMsg    *model.Message
 	Mode         string // "polish" | "fix" (empty falls back to instruction presence)
@@ -124,9 +125,10 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		Lore:      in.Lore,
 		Lorebooks: in.Lorebooks,
 		Regex:     in.Regex,
-		Branch:    buildBranch,
-		Memory:    in.Memory,
-		StateView: in.StateView,
+		Branch:      buildBranch,
+		Memory:      in.Memory,
+		UserProfile: in.UserProfile,
+		StateView:   in.StateView,
 		Model:     in.Model,
 		Render:    in.Render,
 		Renderer:  in.Renderer,

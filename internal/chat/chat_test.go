@@ -450,3 +450,202 @@ func TestRegenerateRetriesFailedTurn(t *testing.T) {
 		t.Fatalf("expected a reply to the existing user message, got %+v", reply)
 	}
 }
+
+func systemTextOf(req llm.Request) string {
+	var b strings.Builder
+	for _, m := range req.Messages {
+		if m.Role != "system" {
+			continue
+		}
+		for _, p := range m.Parts {
+			b.WriteString(p.Text)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+func TestUserProfileSnapshotLifecycle(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	if err := st.PutSetting(ctx, store.SettingUserProfileEnabled, "1"); err != nil {
+		t.Fatalf("enable master: %v", err)
+	}
+	if err := st.ApplyUserProfileScope(ctx, map[uint64]bool{charID: true}, nil); err != nil {
+		t.Fatalf("enable card: %v", err)
+	}
+	if err := st.SaveUserProfileContent(ctx, "## 偏好\n- 慢热\n"); err != nil {
+		t.Fatalf("SaveUserProfileContent: %v", err)
+	}
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	if !strings.Contains(string(chatObj.UserProfileSnapshot), "慢热") {
+		t.Fatalf("CreateChat did not snapshot profile, got %q", chatObj.UserProfileSnapshot)
+	}
+
+	// Update global USER.md after chat creation.
+	if err := st.SaveUserProfileContent(ctx, "## 偏好\n- 快节奏\n"); err != nil {
+		t.Fatalf("SaveUserProfileContent update: %v", err)
+	}
+
+	var captured []llm.Request
+	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		captured = append(captured, req)
+		ch := make(chan llm.Event, 2)
+		ch <- llm.Event{Kind: llm.EventText, Text: "ok"}
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	}
+
+	evCh, err := svc.Send(ctx, chatObj.ID, "Hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	for ev := range evCh {
+		if ev.Kind == "error" {
+			t.Fatalf("turn error: %v", ev.Err)
+		}
+	}
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	if len(captured) == 0 {
+		t.Fatal("expected captured request")
+	}
+	sys1 := systemTextOf(captured[0])
+	if !strings.Contains(sys1, "慢热") || strings.Contains(sys1, "快节奏") {
+		t.Fatalf("expected old snapshot in first turn, got:\n%s", sys1)
+	}
+
+	// Trigger compaction commitment via Compactor.OnCommitted wired in ScheduleCompaction.
+	// Configure a tiny context window so compaction actually runs on ScheduleCompaction.
+	ch, err := st.GetChat(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("GetChat: %v", err)
+	}
+	prof, err := st.GetProfile(ctx, *ch.ProfileID)
+	if err != nil {
+		t.Fatalf("GetProfile: %v", err)
+	}
+	smallCtx := 20
+	if _, err := st.PatchProviderModel(ctx, prof.ProviderID, prof.ModelID, store.ProviderModelPatch{
+		Context: &smallCtx,
+	}); err != nil {
+		t.Fatalf("PatchProviderModel: %v", err)
+	}
+	// Append enough text so raw window exceeds smallCtx.
+	_ = st.AppendMessage(ctx, &model.Message{
+		ChatID:   chatObj.ID,
+		ParentID: ch.CurrentLeafID,
+		Role:     "user",
+		Content:  model.LongText(strings.Repeat("这是一段用于触发压缩的较长对话内容。", 20)),
+		Status:   "committed",
+	})
+	svc.run = func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 2)
+		ch <- llm.Event{Kind: llm.EventText, Text: `{"abstract":"摘要","profiles":[],"relationships":[],"timeline":[],"items":[]}`}
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	}
+	svc.ScheduleCompaction(chatObj.ID)
+	if err := svc.WaitJobs(ctx, chatObj.ID); err != nil {
+		t.Fatalf("WaitJobs: %v", err)
+	}
+
+	refreshed, err := st.GetChat(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("GetChat after compaction: %v", err)
+	}
+	if !strings.Contains(string(refreshed.UserProfileSnapshot), "快节奏") {
+		t.Fatalf("expected refreshed snapshot after compaction, got %q", refreshed.UserProfileSnapshot)
+	}
+}
+
+func TestUserProfileNotInjectedWhenOff(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.ApplyUserProfileScope(ctx, map[uint64]bool{charID: true}, nil)
+	_ = st.SaveUserProfileContent(ctx, "## 偏好\n- 慢热\n")
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	if err := st.ApplyUserProfileScope(ctx, nil, map[uint64]string{chatObj.ID: "off"}); err != nil {
+		t.Fatalf("set chat off: %v", err)
+	}
+
+	var gotReq llm.Request
+	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		gotReq = req
+		ch := make(chan llm.Event, 2)
+		ch <- llm.Event{Kind: llm.EventText, Text: "ok"}
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	}
+
+	evCh, err := svc.Send(ctx, chatObj.ID, "Hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	for range evCh {
+	}
+	if strings.Contains(systemTextOf(gotReq), "<user_profile>") {
+		t.Fatalf("user_profile must not be injected when chat mode is off")
+	}
+}
+
+func TestUserProfileBackfill(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	// Create chat before feature is enabled (snapshot is empty).
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	if chatObj.UserProfileSnapshot != "" {
+		t.Fatalf("expected empty snapshot before enabling, got %q", chatObj.UserProfileSnapshot)
+	}
+
+	// Now enable master + card and populate USER.md.
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.ApplyUserProfileScope(ctx, map[uint64]bool{charID: true}, nil)
+	_ = st.SaveUserProfileContent(ctx, "## 偏好\n- 留白\n")
+
+	var gotReq llm.Request
+	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		gotReq = req
+		ch := make(chan llm.Event, 2)
+		ch <- llm.Event{Kind: llm.EventText, Text: "ok"}
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	}
+
+	evCh, err := svc.Send(ctx, chatObj.ID, "Hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	for range evCh {
+	}
+
+	if !strings.Contains(systemTextOf(gotReq), "留白") {
+		t.Fatalf("expected backfilled profile in request, got:\n%s", systemTextOf(gotReq))
+	}
+	after, err := st.GetChat(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("GetChat: %v", err)
+	}
+	if !strings.Contains(string(after.UserProfileSnapshot), "留白") {
+		t.Fatalf("expected snapshot persisted on chat, got %q", after.UserProfileSnapshot)
+	}
+}
