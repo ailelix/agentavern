@@ -8,6 +8,7 @@
 		| 'state'
 		| 'memory'
 		| 'lorebook'
+		| 'usage'
 		| 'chat-settings'
 		| 'scripts'
 		| 'copy'
@@ -85,6 +86,11 @@
 		<circle cx="12" cy="12" r="9" />
 		<path d="M3 12h18" />
 		<path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z" />
+	{:else if name === 'usage'}
+		<path d="M5 20v-6" />
+		<path d="M10 20V4" />
+		<path d="M15 20v-9" />
+		<path d="M20 20v-4" />
 	{:else if name === 'chat-settings'}
 		<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
 		<path d="M8 9h8M8 13h5" />

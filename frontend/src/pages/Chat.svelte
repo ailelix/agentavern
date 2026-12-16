@@ -14,6 +14,7 @@
 	import MemoryPanel from './chat/panels/MemoryPanel.svelte';
 	import ScriptsPanel from './chat/panels/ScriptsPanel.svelte';
 	import StatePanel from './chat/panels/StatePanel.svelte';
+	import UsagePanel from './chat/panels/UsagePanel.svelte';
 	import { activityLabel } from './chat/activity.ts';
 	import { DraftEditPlayer, type EditFrame } from './chat/draftEditPlayer.ts';
 	import { nextFollowBottom } from './chat/followBottom.ts';
@@ -39,6 +40,7 @@
 		ChatLorebook,
 		ChatMemoryResponse,
 		ChatMessage,
+		ChatUsage,
 		JobInfo,
 		LorebookItem,
 		MessageStatePayload,
@@ -68,6 +70,7 @@
 	let charVars = $state<Record<string, unknown>>({});
 	let globalVars = $state<Record<string, unknown>>({});
 	let memoryData = $state<ChatMemoryResponse | null>(null);
+	let usageData = $state<ChatUsage | null>(null);
 	let activeJobs = $state<JobInfo[]>([]);
 	let personas = $state<Persona[]>([]);
 	let allLorebooks = $state<LorebookItem[]>([]);
@@ -187,6 +190,8 @@
 				return t('panel.memoryTitle');
 			case 'lorebook':
 				return t('chat.toolLorebook');
+			case 'usage':
+				return t('panel.usageTitle');
 			case 'settings':
 				return t('chat.toolSettings');
 			case 'scripts':
@@ -210,18 +215,20 @@
 	async function refreshSidePanels(targetChat: ChatDetail | null) {
 		if (!targetChat) return;
 		const leafId = targetChat.current_leaf_id;
-		const [memRes, stRes, cvRes, chvRes, gvRes] = await Promise.allSettled([
+		const [memRes, stRes, cvRes, chvRes, gvRes, usageRes] = await Promise.allSettled([
 			api.getChatMemory(targetChat.id),
 			leafId ? api.getMessageState(leafId) : Promise.resolve(null),
 			api.getVariables('chat', targetChat.id),
 			api.getVariables('character', targetChat.character_id),
-			api.getVariables('global', 0)
+			api.getVariables('global', 0),
+			api.getChatUsage(targetChat.id)
 		]);
 		if (memRes.status === 'fulfilled') memoryData = memRes.value;
 		if (stRes.status === 'fulfilled') stateData = stRes.value;
 		if (cvRes.status === 'fulfilled') chatVars = cvRes.value;
 		if (chvRes.status === 'fulfilled') charVars = chvRes.value;
 		if (gvRes.status === 'fulfilled') globalVars = gvRes.value;
+		if (usageRes.status === 'fulfilled') usageData = usageRes.value;
 	}
 
 	async function refreshSettingsPanelData(targetChat: ChatDetail) {
@@ -426,6 +433,7 @@
 		regenInPlaceId = null;
 		streamError = '';
 		activeJobs = [];
+		usageData = null;
 		compatReport.reset();
 		configureCompatHooks();
 
@@ -523,7 +531,7 @@
 		if (activePanel === null) sheetDragOffset = 0;
 		activePanel = panel;
 		if (chat) {
-			if (panel === 'state' || panel === 'memory') {
+			if (panel === 'state' || panel === 'memory' || panel === 'usage') {
 				void refreshSidePanels(chat);
 			} else if (panel === 'settings' || panel === 'lorebook') {
 				void refreshSettingsPanelData(chat);
@@ -1152,6 +1160,8 @@
 							<MemoryPanel {memoryData} {activeJobs} />
 						{:else if activePanel === 'lorebook'}
 							<LorebookPanel {chatLorebooks} />
+						{:else if activePanel === 'usage'}
+							<UsagePanel {usageData} />
 						{:else if activePanel === 'settings'}
 							<ChatSettingsPanel
 								{chat}

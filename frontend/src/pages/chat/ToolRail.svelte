@@ -1,7 +1,7 @@
 <script module lang="ts">
 	import type { IconName } from '../../components/Icon.svelte';
 
-	export type ChatToolPanel = 'state' | 'memory' | 'lorebook' | 'settings' | 'scripts';
+	export type ChatToolPanel = 'state' | 'memory' | 'lorebook' | 'usage' | 'settings' | 'scripts';
 
 	export function chatTools(
 		showScripts: boolean,
@@ -15,6 +15,7 @@
 		list.push(
 			{ id: 'memory', icon: 'memory', labelKey: 'chat.toolMemory' },
 			{ id: 'lorebook', icon: 'lorebook', labelKey: 'chat.toolLorebook' },
+			{ id: 'usage', icon: 'usage', labelKey: 'chat.toolUsage' },
 			{ id: 'settings', icon: 'chat-settings', labelKey: 'chat.toolSettings' }
 		);
 		if (showScripts) {

@@ -1,7 +1,11 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import BreakdownBar from '../../components/BreakdownBar.svelte';
 	import Icon from '../../components/Icon.svelte';
-	import { formatDateTime, t } from '../../i18n/index.ts';
+	import Modal from '../../components/Modal.svelte';
+	import { formatCostUSD } from '../../format.ts';
+	import { formatDateTime, formatNumber, t } from '../../i18n/index.ts';
+	import { sumTokenUsage } from '../../lib/tokenBreakdown.ts';
 	import FrameBlock from '../../lib/display/FrameBlock.svelte';
 	import { runDisplayPipeline } from '../../lib/display/pipeline.ts';
 	import { shadowHtml } from '../../lib/display/shadow.ts';
@@ -70,6 +74,7 @@
 
 	let editDraft = $state('');
 	let touchActionsOpen = $state(false);
+	let breakdownOpen = $state(false);
 
 	$effect(() => {
 		if (editing) {
@@ -210,6 +215,17 @@
 						>
 							<Icon name="details" size={14} />
 						</button>
+						{#if msg.metrics}
+							<button
+								type="button"
+								class="act-btn"
+								title={t('chat.actionBreakdown')}
+								aria-label={t('chat.actionBreakdown')}
+								onclick={() => (breakdownOpen = true)}
+							>
+								<Icon name="usage" size={14} />
+							</button>
+						{/if}
 					{/if}
 					{#if showRegenerate}
 						<button
@@ -329,6 +345,79 @@
 		{/if}
 	</div>
 </article>
+
+{#if msg.metrics}
+	<Modal
+		open={breakdownOpen}
+		title={`${t('chat.actionBreakdown')} · #${msg.floor}`}
+		onclose={() => (breakdownOpen = false)}
+	>
+		{@const m = msg.metrics}
+		{@const ctx = m.context}
+		<div class="bd-modal">
+			{#if ctx}
+				<div class="bd-summary">
+					<div class="bd-kv">
+						<span class="muted">{t('usage.promptTokens')}</span>
+						<span class="bd-val mono">
+							{formatNumber(ctx.prompt_tokens)}
+							{#if !ctx.exact}
+								<span class="bd-est">{t('usage.estimated')}</span>
+							{/if}
+						</span>
+					</div>
+					<div class="bd-kv">
+						<span class="muted">{t('usage.model')}</span>
+						<span class="bd-val">{m.model || '—'}</span>
+					</div>
+				</div>
+				<BreakdownBar categories={ctx.categories} />
+			{:else}
+				<p class="muted bd-legacy">{t('usage.legacyNotice')}</p>
+			{/if}
+
+			<div class="bd-billing">
+				<h4>{t('usage.billingTitle')}</h4>
+				<div class="bd-grid">
+					<div class="bd-cell">
+						<span class="muted">{t('usage.inputUncached')}</span>
+						<span class="mono">{formatNumber(m.usage.input)}</span>
+					</div>
+					<div class="bd-cell">
+						<span class="muted">{t('usage.cacheRead')}</span>
+						<span class="mono">{formatNumber(m.usage.cache_read)}</span>
+					</div>
+					<div class="bd-cell">
+						<span class="muted">{t('usage.cacheWrite')}</span>
+						<span class="mono">{formatNumber(m.usage.cache_write)}</span>
+					</div>
+					<div class="bd-cell">
+						<span class="muted">{t('usage.output')}</span>
+						<span class="mono">{formatNumber(m.usage.output)}</span>
+					</div>
+					<div class="bd-cell">
+						<span class="muted">{t('usage.reasoning')}</span>
+						<span class="mono">{formatNumber(m.usage.reasoning)}</span>
+					</div>
+					<div class="bd-cell">
+						<span class="muted">{t('usage.requests')}</span>
+						<span class="mono">{ctx ? formatNumber(ctx.requests) : '—'}</span>
+					</div>
+					<div class="bd-cell">
+						<span class="muted">{t('usage.reviewUsage')}</span>
+						<span class="mono">{ctx ? formatNumber(sumTokenUsage(ctx.review_usage)) : '—'}</span>
+					</div>
+					{#if m.cost_usd !== null}
+						<div class="bd-cell">
+							<span class="muted">{t('usage.cost')}</span>
+							<span class="mono">{formatCostUSD(m.cost_usd)}</span>
+						</div>
+					{/if}
+				</div>
+			</div>
+		</div>
+	</Modal>
+{/if}
 
 <style>
 	.msg {
@@ -478,5 +567,80 @@
 	.swipe-cur {
 		font-style: normal;
 		color: var(--accent);
+	}
+
+	.bd-modal {
+		display: flex;
+		flex-direction: column;
+		gap: 16px;
+		font-size: 13px;
+	}
+
+	.bd-summary {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 12px 24px;
+		padding: 10px 12px;
+		border-radius: var(--radius);
+		background: var(--surface);
+		border: 1px solid var(--line);
+	}
+
+	.bd-kv {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+
+	.bd-val {
+		color: var(--text);
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+	}
+
+	.bd-est {
+		font-size: 11px;
+		padding: 0 5px;
+		border-radius: var(--radius);
+		border: 1px solid var(--line);
+		color: var(--muted);
+	}
+
+	.bd-legacy {
+		margin: 0;
+		padding: 10px 12px;
+		border-radius: var(--radius);
+		background: var(--surface);
+		border: 1px solid var(--line);
+	}
+
+	.bd-billing h4 {
+		margin: 0 0 8px;
+		font-size: 12px;
+		color: var(--muted);
+		font-weight: 600;
+	}
+
+	.bd-grid {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 8px;
+	}
+
+	.bd-cell {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 10px;
+		border-radius: var(--radius);
+		background: var(--surface);
+		border: 1px solid var(--line);
+	}
+
+	.mono {
+		font-family: var(--font-mono);
+		font-variant-numeric: tabular-nums;
 	}
 </style>
