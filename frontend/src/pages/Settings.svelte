@@ -2,9 +2,12 @@
 	import { onMount } from 'svelte';
 	import EmptyState from '../components/EmptyState.svelte';
 	import Field from '../components/Field.svelte';
+	import HelpTip from '../components/HelpTip.svelte';
 	import Icon from '../components/Icon.svelte';
 	import RegexList from '../components/RegexList.svelte';
 	import Toggle from '../components/Toggle.svelte';
+	import UserProfileModal from './settings/UserProfileModal.svelte';
+	import UserProfileScope from './settings/UserProfileScope.svelte';
 	import { formatDateTime, formatNumber, t } from '../i18n/index.ts';
 	import { api, ApiError } from '../lib/api.ts';
 	import type {
@@ -48,6 +51,9 @@
 	let renderDepth = $state(5);
 	let compactRatio = $state(60);
 	let keepRatio = $state(45);
+	let userProfileEnabled = $state(false);
+	let userProfileBatch = $state(20);
+	let userProfileModalOpen = $state(false);
 	let presetKinds = $state<Record<number, string>>({});
 	let refreshingCatalog = $state(false);
 
@@ -90,6 +96,8 @@
 		compactRatio = s.memory_compact_ratio;
 		keepRatio = s.memory_keep_ratio;
 		renderDepth = s.render_depth;
+		userProfileEnabled = s.user_profile_enabled;
+		userProfileBatch = s.user_profile_batch;
 	}
 
 	async function loadAll() {
@@ -182,6 +190,20 @@
 			return;
 		}
 		void putSettings({ [key]: n });
+	}
+
+	function commitUserProfileBatch(value: unknown) {
+		const n = Math.round(Number(value));
+		if (
+			!Number.isFinite(n) ||
+			value === null ||
+			value === '' ||
+			n === settingsStore.data.user_profile_batch
+		) {
+			syncSettingsFields();
+			return;
+		}
+		void putSettings({ user_profile_batch: n });
 	}
 
 	function commitRenderDepth() {
@@ -686,6 +708,43 @@
 						/>
 					</Field>
 				</div>
+
+				<div class="user-profile-block">
+					<div class="user-profile-head">
+						<div class="user-profile-title">
+							<span>{t('settings.userProfileEnabled')}</span>
+							<HelpTip text={t('settings.userProfileHelp')} />
+						</div>
+						<div class="user-profile-actions">
+							<Toggle
+								checked={userProfileEnabled}
+								label={t('settings.userProfileEnabled')}
+								onchange={(v) => putSettings({ user_profile_enabled: v })}
+							/>
+							<button type="button" onclick={() => (userProfileModalOpen = true)}>
+								{t('settings.userProfileEdit')}
+							</button>
+						</div>
+					</div>
+
+					<div class="grid-two">
+						<Field label={t('settings.userProfileBatch')} hint={t('settings.userProfileBatchHint')}>
+							<input
+								type="number"
+								min="5"
+								max="200"
+								step="1"
+								bind:value={userProfileBatch}
+								onchange={() => commitUserProfileBatch(userProfileBatch)}
+							/>
+						</Field>
+					</div>
+
+					<div class="sub-block">
+						<span class="sub-label muted">{t('settings.userProfileScope')}</span>
+						<UserProfileScope enabled={userProfileEnabled} />
+					</div>
+				</div>
 			</section>
 
 			<section id="sec-regex" class="group">
@@ -742,6 +801,8 @@
 		{/if}
 	</div>
 </div>
+
+<UserProfileModal open={userProfileModalOpen} onclose={() => (userProfileModalOpen = false)} />
 
 <style>
 	.settings-layout {
@@ -1103,6 +1164,37 @@
 		display: flex;
 		gap: 8px;
 		margin-left: auto;
+	}
+
+	.user-profile-block {
+		margin-top: 8px;
+		padding-top: 14px;
+		border-top: 1px solid var(--line);
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+	}
+
+	.user-profile-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		flex-wrap: wrap;
+	}
+
+	.user-profile-title {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 13.5px;
+		font-weight: 500;
+	}
+
+	.user-profile-actions {
+		display: flex;
+		align-items: center;
+		gap: 10px;
 	}
 
 	@media (max-width: 767px) {

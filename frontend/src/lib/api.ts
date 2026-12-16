@@ -35,7 +35,10 @@ import type {
 	RawStatePayload,
 	RegexPatch,
 	RegexScript,
+	ScopePatch,
 	Settings,
+	UserProfileResponse,
+	UserProfileScopeCard,
 	WallpaperItem
 } from './types.ts';
 import type { CharacterStateTemplate } from './types.ts';
@@ -80,7 +83,14 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 	if (!res.ok) {
 		throw await parseErrorResponse(res);
 	}
-	return (await res.json()) as T;
+	if (res.status === 204 || res.status === 202) {
+		return undefined as T;
+	}
+	const text = await res.text();
+	if (!text) {
+		return undefined as T;
+	}
+	return JSON.parse(text) as T;
 }
 
 export interface SSEEvent {
@@ -593,5 +603,20 @@ export const api = {
 		}>(`/api/characters/${charId}/state-schema`, {
 			method: 'PUT',
 			body: JSON.stringify({ json_schema: jsonSchema })
+		}),
+
+	getUserProfile: () => apiFetch<UserProfileResponse>('/api/user-profile'),
+	putUserProfile: (content: string) =>
+		apiFetch<void>('/api/user-profile', {
+			method: 'PUT',
+			body: JSON.stringify({ content })
+		}),
+	deleteUserProfile: () => apiFetch<void>('/api/user-profile', { method: 'DELETE' }),
+	runUserProfile: () => apiFetch<void>('/api/user-profile/run', { method: 'POST' }),
+	getUserProfileScope: () => apiFetch<UserProfileScopeCard[]>('/api/user-profile/scope'),
+	putUserProfileScope: (patch: Partial<ScopePatch>) =>
+		apiFetch<void>('/api/user-profile/scope', {
+			method: 'PUT',
+			body: JSON.stringify(patch)
 		})
 };

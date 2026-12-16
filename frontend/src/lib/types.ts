@@ -430,6 +430,44 @@ export interface Settings {
 	memory_keep_ratio: number;
 	render_depth: number;
 	appearance: Partial<Appearance>;
+	user_profile_enabled: boolean;
+	user_profile_batch: number;
+}
+
+export type UserProfileChatMode = '' | 'on' | 'off';
+
+export interface UserProfileLastRun {
+	status: string;
+	error: string;
+	model: string;
+	cost_usd: number | null;
+}
+
+export interface UserProfileResponse {
+	content: string;
+	unprocessed: number;
+	last_run_at: string | null;
+	running: boolean;
+	last_run: UserProfileLastRun | null;
+}
+
+export interface UserProfileScopeChat {
+	id: number;
+	title: string;
+	mode: UserProfileChatMode;
+	effective: boolean;
+}
+
+export interface UserProfileScopeCard {
+	id: number;
+	name: string;
+	enabled: boolean;
+	chats: UserProfileScopeChat[];
+}
+
+export interface ScopePatch {
+	cards: { id: number; enabled: boolean }[];
+	chats: { id: number; mode: UserProfileChatMode }[];
 }
 
 export type AppSettings = Settings;

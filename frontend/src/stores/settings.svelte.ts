@@ -43,7 +43,9 @@ export const settingsStore: {
 		memory_compact_ratio: 60,
 		memory_keep_ratio: 45,
 		render_depth: 5,
-		appearance: {}
+		appearance: {},
+		user_profile_enabled: false,
+		user_profile_batch: 20
 	}
 });
 
