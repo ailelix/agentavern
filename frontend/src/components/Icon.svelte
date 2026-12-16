@@ -7,6 +7,7 @@
 		| 'logout'
 		| 'state'
 		| 'memory'
+		| 'lorebook'
 		| 'chat-settings'
 		| 'scripts'
 		| 'copy'
@@ -80,6 +81,10 @@
 		<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
 		<path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
 		<path d="M9 7h7M9 11h5" />
+	{:else if name === 'lorebook'}
+		<circle cx="12" cy="12" r="9" />
+		<path d="M3 12h18" />
+		<path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z" />
 	{:else if name === 'chat-settings'}
 		<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
 		<path d="M8 9h8M8 13h5" />

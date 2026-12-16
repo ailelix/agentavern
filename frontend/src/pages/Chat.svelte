@@ -9,6 +9,7 @@
 	import ToolMenu from './chat/ToolMenu.svelte';
 	import ToolRail, { type ChatToolPanel } from './chat/ToolRail.svelte';
 	import ChatSettingsPanel from './chat/panels/ChatSettingsPanel.svelte';
+	import LorebookPanel from './chat/panels/LorebookPanel.svelte';
 	import MemoryPanel from './chat/panels/MemoryPanel.svelte';
 	import ScriptsPanel from './chat/panels/ScriptsPanel.svelte';
 	import StatePanel from './chat/panels/StatePanel.svelte';
@@ -172,6 +173,8 @@
 				return t('panel.stateTitle');
 			case 'memory':
 				return t('panel.memoryTitle');
+			case 'lorebook':
+				return t('chat.toolLorebook');
 			case 'settings':
 				return t('chat.toolSettings');
 			case 'scripts':
@@ -520,7 +523,7 @@
 		if (chat) {
 			if (panel === 'state' || panel === 'memory') {
 				void refreshSidePanels(chat);
-			} else if (panel === 'settings') {
+			} else if (panel === 'settings' || panel === 'lorebook') {
 				void refreshSettingsPanelData(chat);
 			}
 		}
@@ -1138,6 +1141,8 @@
 							<StatePanel {stateData} {chatVars} {charVars} {globalVars} />
 						{:else if activePanel === 'memory'}
 							<MemoryPanel {memoryData} {activeJobs} />
+						{:else if activePanel === 'lorebook'}
+							<LorebookPanel {chatLorebooks} />
 						{:else if activePanel === 'settings'}
 							<ChatSettingsPanel
 								{chat}
