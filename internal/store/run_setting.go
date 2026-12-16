@@ -58,6 +58,16 @@ func (s *Store) FinishAgentRunWithMetrics(ctx context.Context, id uint64, status
 		}).Error
 }
 
+// ListRunsForChat returns all completed (status='done') AgentRun records for chatID.
+func (s *Store) ListRunsForChat(ctx context.Context, chatID uint64) ([]model.AgentRun, error) {
+	var runs []model.AgentRun
+	err := s.db.WithContext(ctx).
+		Where("chat_id = ? AND status = ?", chatID, "done").
+		Order("id asc").
+		Find(&runs).Error
+	return runs, err
+}
+
 // TurnRunForMessage returns the kind=turn AgentRun that produced an assistant message, or nil if none exists.
 func (s *Store) TurnRunForMessage(ctx context.Context, msg *model.Message) (*model.AgentRun, error) {
 	if msg == nil || msg.Role != "assistant" || msg.ParentID == nil {

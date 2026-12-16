@@ -54,6 +54,7 @@ type runMetricsDTO struct {
 	DurationMs   int64            `json:"duration_ms"`
 	CostUSD      *float64         `json:"cost_usd"`
 	Usage        model.TokenUsage `json:"usage"`
+	Context      json.RawMessage  `json:"context"`
 }
 
 type messageDTO struct {
@@ -1112,6 +1113,10 @@ func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int
 
 	var metrics *runMetricsDTO
 	if run, rErr := s.store.TurnRunForMessage(ctx, &m); rErr == nil && run != nil {
+		var rawCtx json.RawMessage
+		if trimmed := strings.TrimSpace(string(run.ContextBreakdown)); trimmed != "" && json.Valid([]byte(trimmed)) {
+			rawCtx = json.RawMessage(trimmed)
+		}
 		metrics = &runMetricsDTO{
 			ProfileID:    run.ProfileID,
 			ProfileName:  run.ProfileName,
@@ -1122,6 +1127,7 @@ func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int
 			DurationMs:   run.DurationMs,
 			CostUSD:      run.CostUSD,
 			Usage:        run.Usage,
+			Context:      rawCtx,
 		}
 	}
 
