@@ -534,5 +534,23 @@ export const zhCN: Record<string, string> = {
 	'login.placeholder': '输入密码',
 	'login.submit': '登录',
 	'login.submitting': '登录中…',
-	'login.failed': '登录失败'
+	'login.failed': '登录失败',
+
+	// Token 构成与用量
+	'usage.cat.system': '系统与预设',
+	'usage.cat.character': '角色与人设',
+	'usage.cat.lore': '世界书',
+	'usage.cat.memory': '记忆',
+	'usage.cat.history': '聊天历史',
+	'usage.cat.state': '状态',
+	'usage.cat.tools': '工具',
+	'usage.cat.other': '其他',
+	'usage.segmentTooltip': '{name} · {tokens} · {pct}',
+	'usage.emptyBreakdown': '暂无构成数据',
+	'usage.insightTopCategory': '{name}占上下文 {pct}',
+	'usage.insightCompactionDist': '距离记忆压缩还有约 {n}',
+	'usage.insightCompactionSoon': '下一回合会压缩记忆',
+	'usage.insightReview': '审稿占本聊天回合用量 {pct}',
+	'usage.insightLowCache': '缓存命中偏低（{pct}）',
+	'usage.insightModels': '用过 {n} 个模型，花费最多的是 {model}'
 };

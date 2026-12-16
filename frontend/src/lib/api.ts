@@ -14,6 +14,7 @@ import type {
 	ChatLorebook,
 	ChatMemoryResponse,
 	ChatMessage,
+	ChatUsage,
 	ImportResult,
 	JobInfo,
 	LorebookItem,
@@ -497,6 +498,7 @@ export const api = {
 	deleteChat: (chatId: number) =>
 		apiFetch<{ ok: boolean }>(`/api/chats/${chatId}`, { method: 'DELETE' }),
 	getChatMemory: (chatId: number) => apiFetch<ChatMemoryResponse>(`/api/chats/${chatId}/memory`),
+	getChatUsage: (chatId: number) => apiFetch<ChatUsage>(`/api/chats/${chatId}/usage`),
 	getChatLorebooks: (chatId: number) => apiFetch<ChatLorebook[]>(`/api/chats/${chatId}/lorebooks`),
 	setChatLorebooks: (chatId: number, ids: number[]) =>
 		apiFetch<ChatLorebook[]>(`/api/chats/${chatId}/lorebooks`, {

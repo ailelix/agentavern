@@ -457,6 +457,14 @@ export interface TokenUsage {
 	reasoning: number;
 }
 
+export interface ContextBreakdown {
+	prompt_tokens: number;
+	exact: boolean;
+	categories: Record<string, number>;
+	requests: number;
+	review_usage: TokenUsage;
+}
+
 export interface MessageMetrics {
 	profile_id: number | null;
 	profile_name: string;
@@ -467,6 +475,48 @@ export interface MessageMetrics {
 	duration_ms: number;
 	cost_usd: number | null;
 	usage: TokenUsage;
+	context: ContextBreakdown | null;
+}
+
+export interface ChatContextUsage {
+	message_id: number;
+	floor: number;
+	model: string;
+	breakdown: ContextBreakdown;
+	context_window: number | null;
+	compaction_trigger: number | null;
+}
+
+export interface UsageTotals {
+	turns: number;
+	runs: number;
+	usage: TokenUsage;
+	cost_usd: number | null;
+	unpriced_runs: number;
+	cache_hit_rate: number | null;
+}
+
+export interface ModelUsage {
+	model: string;
+	turns: number;
+	runs: number;
+	usage: TokenUsage;
+	cost_usd: number | null;
+}
+
+export interface KindUsage {
+	kind: string;
+	runs: number;
+	usage: TokenUsage;
+	cost_usd: number | null;
+}
+
+export interface ChatUsage {
+	context: ChatContextUsage | null;
+	totals: UsageTotals;
+	by_model: ModelUsage[];
+	by_kind: KindUsage[];
+	review_usage: TokenUsage;
 }
 
 export interface ChatMessage {
