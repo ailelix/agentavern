@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import Field from '../../components/Field.svelte';
+	import HelpTip from '../../components/HelpTip.svelte';
 	import Modal from '../../components/Modal.svelte';
 	import Sheet from '../../components/Sheet.svelte';
 	import Toggle from '../../components/Toggle.svelte';
@@ -447,7 +448,10 @@
 			<input type="number" min="1" max="50" bind:value={maxSteps} />
 		</Field>
 		<div class="toggle-row">
-			<span>{t('models.reviewEnabled')}</span>
+			<span class="toggle-label">
+				{t('models.reviewEnabled')}
+				<HelpTip text={t('models.reviewHelp')} />
+			</span>
 			<Toggle checked={reviewEnabled} onchange={(v) => (reviewEnabled = v)} />
 		</div>
 		<div class="toggle-row">
@@ -578,6 +582,12 @@
 		justify-content: space-between;
 		padding: 6px 0;
 		border-bottom: 1px solid var(--line);
+	}
+
+	.toggle-label {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
 	}
 
 	.role-actions {

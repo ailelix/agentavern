@@ -209,6 +209,8 @@ export const zhCN: Record<string, string> = {
 	'models.sectionAgent': 'Agent 设置',
 	'models.maxSteps': '最大步数',
 	'models.reviewEnabled': '启用审稿',
+	'models.reviewHelp':
+		'写完正文后让模型再通读一遍草稿：对照设定和过往剧情，发现设定冲突、前后矛盾或文笔问题就逐处修改。可能会提升生成质量，但会增加用量',
 	'models.stateExtractorEnabled': '启用状态提取',
 	'models.setDefault': '设为默认',
 	'models.setBackground': '设为后台',
