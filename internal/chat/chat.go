@@ -27,7 +27,11 @@ import (
 	"github.com/ailelix/AgenTavern/internal/userprofile"
 )
 
-const backgroundWaitTimeout = 90 * time.Second
+const (
+	backgroundWaitTimeout   = 90 * time.Second
+	userProfileQueueKey     = uint64(0)
+	defaultUserProfileBatch = 20
+)
 
 var (
 	// ErrNoProfile is returned when neither the chat nor the default profile is configured.
@@ -38,6 +42,10 @@ var (
 	ErrCannotRegenerate = errors.New("chat: current leaf must be a non-root assistant message")
 	// ErrCannotPolish is returned when the target message is not an assistant message.
 	ErrCannotPolish = errors.New("chat: target message must be an assistant message")
+	// ErrNoSignals is returned when triggering user profile analysis with no unprocessed signals.
+	ErrNoSignals = errors.New("chat: no unprocessed user profile signals")
+	// ErrNoBackgroundProfile is returned when no background or default profile is available for user profile analysis.
+	ErrNoBackgroundProfile = errors.New("chat: no background model profile configured")
 )
 
 // Event is emitted on the channel returned by Send, Regenerate, and Polish.
@@ -68,8 +76,9 @@ type Service struct {
 	jobs    *jobs.Queue
 	stream  StreamFunc
 	run     agent.RunFunc
-	build   BuildFunc
-	locks   sync.Map // chatID (uint64) -> *sync.Mutex
+	build         BuildFunc
+	locks         sync.Map // chatID (uint64) -> *sync.Mutex
+	userProfileMu sync.Mutex
 }
 
 // New constructs a chat Service using llm.Run and prompt.Build.
@@ -172,7 +181,147 @@ func (s *Service) onCompactionCommitted(ctx context.Context, chatID uint64) {
 	s.maybeScheduleUserProfile(ctx, true)
 }
 
-func (s *Service) maybeScheduleUserProfile(_ context.Context, _ bool) {}
+func (s *Service) userProfileBatchThreshold(ctx context.Context) int {
+	val, err := s.store.GetSetting(ctx, store.SettingUserProfileBatch)
+	if err != nil {
+		return defaultUserProfileBatch
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil || n < 5 || n > 200 {
+		return defaultUserProfileBatch
+	}
+	return n
+}
+
+func (s *Service) resolveUserProfileTarget(ctx context.Context) (*resolvedProfile, error) {
+	trySetting := func(key string) *resolvedProfile {
+		idStr, err := s.store.GetSetting(ctx, key)
+		if err != nil || strings.TrimSpace(idStr) == "" {
+			return nil
+		}
+		id, err := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
+		if err != nil || id == 0 {
+			return nil
+		}
+		r, err := s.resolveOneProfile(ctx, id)
+		if err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				s.log.Warn("resolve user profile target failed", "setting", key, "profile_id", id, "err", err)
+			}
+			return nil
+		}
+		return r
+	}
+
+	if r := trySetting(store.SettingBackgroundProfile); r != nil {
+		return r, nil
+	}
+	if r := trySetting(store.SettingDefaultProfile); r != nil {
+		return r, nil
+	}
+	return nil, ErrNoBackgroundProfile
+}
+
+// UserProfileRunning reports whether a user profile job is running or queued on the global queue.
+func (s *Service) UserProfileRunning() bool {
+	if s.jobs == nil {
+		return false
+	}
+	for _, j := range s.jobs.Status(userProfileQueueKey) {
+		if j.Name == "user_profile" && (j.State == "running" || j.State == "queued") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) enqueueUserProfile(prof *resolvedProfile) {
+	if s.jobs == nil || prof == nil {
+		return
+	}
+	s.userProfileMu.Lock()
+	defer s.userProfileMu.Unlock()
+	for _, j := range s.jobs.Status(userProfileQueueKey) {
+		if j.Name == "user_profile" && j.State == "queued" {
+			return
+		}
+	}
+
+	runFn := s.resolveRunFunc()
+	var profID *uint64
+	var profName string
+	maxSteps := 16
+	if prof.Profile != nil {
+		id := prof.Profile.ID
+		profID = &id
+		profName = prof.Profile.Name
+		if prof.Profile.MaxSteps > 0 {
+			maxSteps = prof.Profile.MaxSteps
+		}
+	}
+	target := prof.Target
+
+	s.jobs.Submit(userProfileQueueKey, "user_profile", func(jobCtx context.Context) error {
+		processed, err := userprofile.RunAgent(jobCtx, userprofile.AgentInput{
+			Store:       s.store,
+			Log:         s.log,
+			Run:         userprofile.RunFunc(runFn),
+			Target:      target,
+			ProfileID:   profID,
+			ProfileName: profName,
+			MaxSteps:    maxSteps,
+		})
+		if err != nil {
+			return err
+		}
+		if processed > 0 && s.userProfileMasterEnabled(jobCtx) {
+			cnt, cErr := s.store.CountUnprocessedSignals(jobCtx)
+			if cErr == nil && cnt >= int64(s.userProfileBatchThreshold(jobCtx)) {
+				if nextProf, pErr := s.resolveUserProfileTarget(jobCtx); pErr == nil {
+					s.enqueueUserProfile(nextProf)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Service) maybeScheduleUserProfile(ctx context.Context, afterCompaction bool) {
+	if s.jobs == nil || !s.userProfileMasterEnabled(ctx) {
+		return
+	}
+	cnt, err := s.store.CountUnprocessedSignals(ctx)
+	if err != nil || cnt == 0 {
+		return
+	}
+	threshold := int64(s.userProfileBatchThreshold(ctx))
+	if cnt < threshold && !afterCompaction {
+		return
+	}
+	prof, err := s.resolveUserProfileTarget(ctx)
+	if err != nil {
+		s.log.Warn("skip user profile scheduling: no background profile", "err", err)
+		return
+	}
+	s.enqueueUserProfile(prof)
+}
+
+// ScheduleUserProfileNow immediately enqueues a user profile analysis run regardless of threshold.
+func (s *Service) ScheduleUserProfileNow(ctx context.Context) error {
+	cnt, err := s.store.CountUnprocessedSignals(ctx)
+	if err != nil {
+		return err
+	}
+	if cnt == 0 {
+		return ErrNoSignals
+	}
+	prof, err := s.resolveUserProfileTarget(ctx)
+	if err != nil {
+		return err
+	}
+	s.enqueueUserProfile(prof)
+	return nil
+}
 
 func (s *Service) recordUserSignal(ctx context.Context, sig *model.UserSignal) {
 	if err := s.store.AddUserSignal(ctx, sig); err != nil {

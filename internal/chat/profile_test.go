@@ -6,8 +6,11 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
@@ -104,4 +107,170 @@ func TestProfileResolution(t *testing.T) {
 	// Silence unused import check if any
 	_ = strconv.FormatUint(defProf.ID, 10)
 	_ = slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestUserProfileScheduledAtThreshold(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.PutSetting(ctx, store.SettingUserProfileBatch, "5")
+
+	var runs atomic.Int32
+	svc.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		runs.Add(1)
+		ch := make(chan llm.Event, 1)
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	})
+
+	for i := 1; i <= 4; i++ {
+		svc.recordUserSignal(ctx, &model.UserSignal{
+			Kind:        "edit",
+			ChatID:      1,
+			CharacterID: charID,
+			MessageID:   uint64(i),
+			Before:      "a",
+			After:       "b",
+		})
+	}
+	if svc.UserProfileRunning() {
+		t.Fatal("queue should be empty after 4 signals (threshold=5)")
+	}
+	if runs.Load() != 0 {
+		t.Fatalf("runs = %d, want 0", runs.Load())
+	}
+
+	svc.recordUserSignal(ctx, &model.UserSignal{
+		Kind:        "edit",
+		ChatID:      1,
+		CharacterID: charID,
+		MessageID:   5,
+		Before:      "a",
+		After:       "b",
+	})
+	if err := svc.WaitJobs(ctx, userProfileQueueKey); err != nil {
+		t.Fatalf("WaitJobs(0): %v", err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("runs = %d, want 1", runs.Load())
+	}
+	cnt, err := st.CountUnprocessedSignals(ctx)
+	if err != nil || cnt != 0 {
+		t.Fatalf("expected 0 unprocessed signals after run, got cnt=%d err=%v", cnt, err)
+	}
+}
+
+func TestUserProfileScheduledAfterCompaction(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.PutSetting(ctx, store.SettingUserProfileBatch, "20")
+	_ = st.AddUserSignal(ctx, &model.UserSignal{
+		Kind:        "edit",
+		ChatID:      1,
+		CharacterID: charID,
+		MessageID:   1,
+		Before:      "a",
+		After:       "b",
+	})
+
+	var runs atomic.Int32
+	svc.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		runs.Add(1)
+		ch := make(chan llm.Event, 1)
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	})
+
+	svc.maybeScheduleUserProfile(ctx, true)
+	if err := svc.WaitJobs(ctx, userProfileQueueKey); err != nil {
+		t.Fatalf("WaitJobs(0): %v", err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("runs = %d, want 1 after compaction with 1 signal", runs.Load())
+	}
+	cnt, _ := st.CountUnprocessedSignals(ctx)
+	if cnt != 0 {
+		t.Fatalf("expected 0 unprocessed signals, got %d", cnt)
+	}
+}
+
+func TestUserProfileNoDuplicateQueue(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.PutSetting(ctx, store.SettingUserProfileBatch, "5")
+	for i := 1; i <= 5; i++ {
+		_ = st.AddUserSignal(ctx, &model.UserSignal{
+			Kind:        "edit",
+			ChatID:      1,
+			CharacterID: charID,
+			MessageID:   uint64(i),
+			Before:      "a",
+			After:       "b",
+		})
+	}
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var runs atomic.Int32
+	svc.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		if runs.Add(1) == 1 {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		ch := make(chan llm.Event, 1)
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	})
+
+	svc.maybeScheduleUserProfile(ctx, false)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first run to start")
+	}
+
+	// Trigger three more times while first run is blocked.
+	svc.maybeScheduleUserProfile(ctx, false)
+	svc.maybeScheduleUserProfile(ctx, false)
+	svc.maybeScheduleUserProfile(ctx, false)
+
+	status := svc.Jobs().Status(userProfileQueueKey)
+	queuedCount := 0
+	for _, j := range status {
+		if j.State == "queued" {
+			queuedCount++
+		}
+	}
+	if queuedCount != 1 {
+		t.Fatalf("expected at most 1 queued job while running, got %d (status=%+v)", queuedCount, status)
+	}
+	if !svc.UserProfileRunning() {
+		t.Fatal("expected UserProfileRunning() == true")
+	}
+
+	close(release)
+	if err := svc.WaitJobs(ctx, userProfileQueueKey); err != nil {
+		t.Fatalf("WaitJobs(0): %v", err)
+	}
+}
+
+func TestScheduleNowNoSignals(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _ := setupChatTest(t)
+
+	err := svc.ScheduleUserProfileNow(ctx)
+	if !errors.Is(err, ErrNoSignals) {
+		t.Fatalf("expected ErrNoSignals, got %v", err)
+	}
 }
