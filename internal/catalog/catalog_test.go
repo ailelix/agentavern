@@ -162,6 +162,52 @@ func TestLookupPrefersSource(t *testing.T) {
 	}
 }
 
+func TestLookupLoosensRelayNames(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	f := func(v float64) *float64 { return &v }
+	err := st.ReplaceCatalog(ctx, []model.CatalogModel{
+		{ProviderID: "agg-a", ModelID: "deepseek-v4.1-flash", Context: 1000000, Output: 384000, InterleavedField: "reasoning_content", CostInput: f(0.15), CostOutput: f(0.6)},
+		{ProviderID: "agg-b", ModelID: "deepseek-v4.1-flash", Context: 1000000, Output: 384000, InterleavedField: "reasoning_content", CostInput: f(0.15), CostOutput: f(0.6)},
+		{ProviderID: "openrouter", ModelID: "deepseek/deepseek-v4.1-flash", Context: 1048576, Output: 384000, CostInput: f(0.05), CostOutput: f(0.48)},
+		// Free coding plans agree with each other but say nothing about the real price.
+		{ProviderID: "plan-x", ModelID: "deepseek-v4.1-flash", Context: 1000000, Output: 384000, InterleavedField: "reasoning_content", CostInput: f(0), CostOutput: f(0)},
+		{ProviderID: "plan-y", ModelID: "deepseek-v4.1-flash", Context: 1000000, Output: 384000, InterleavedField: "reasoning_content", CostInput: f(0), CostOutput: f(0)},
+		{ProviderID: "plan-z", ModelID: "DeepSeek-V4.1-Flash", Context: 1000000, Output: 384000, InterleavedField: "reasoning_content", CostInput: f(0), CostOutput: f(0)},
+		{ProviderID: "anthropic", ModelID: "claude-sonnet-4-6", Context: 200000, Output: 64000},
+		{ProviderID: "openrouter", ModelID: "anthropic/claude-sonnet-4-6", Context: 1000000, Output: 64000},
+	})
+	if err != nil {
+		t.Fatalf("ReplaceCatalog: %v", err)
+	}
+	svc := New(st, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// A relay's own prefix and casing no longer hide the model; the priced consensus wins.
+	for _, id := range []string{"tai/deepseek-v4.1-flash", "oprt/DeepSeek-V4.1-Flash", "deepseek-v4.1-flash"} {
+		got, ok := svc.Lookup(id, "")
+		if !ok {
+			t.Fatalf("Lookup(%q) found nothing", id)
+		}
+		if got.InterleavedField != "reasoning_content" || got.CostInput == nil || *got.CostInput != 0.15 || got.Context != 1000000 {
+			t.Fatalf("Lookup(%q) = %s ctx=%d il=%q cost=%v, want the priced consensus entry", id, got.ProviderID, got.Context, got.InterleavedField, got.CostInput)
+		}
+	}
+
+	// The chosen source still wins, even when its ID carries a vendor prefix.
+	if got, ok := svc.Lookup("deepseek-v4.1-flash", "openrouter"); !ok || got.ProviderID != "openrouter" {
+		t.Fatalf("Lookup(openrouter) = %+v, ok=%v", got, ok)
+	}
+
+	// The vendor's own entry still beats aggregators behind a relay prefix.
+	if got, ok := svc.Lookup("myrelay/claude-sonnet-4-6", ""); !ok || got.ProviderID != "anthropic" {
+		t.Fatalf("Lookup(relay claude) = %+v, ok=%v, want anthropic", got, ok)
+	}
+
+	if _, ok := svc.Lookup("tai/does-not-exist", ""); ok {
+		t.Fatalf("expected no match for an unknown model behind a relay prefix")
+	}
+}
+
 func TestListByProvider(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()

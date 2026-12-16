@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -164,6 +165,7 @@ type Service struct {
 	mu        sync.RWMutex
 	all       []model.CatalogModel
 	byModelID map[string][]model.CatalogModel
+	byLoose   map[string][]model.CatalogModel // keyed by looseKey(ModelID)
 	updatedAt time.Time
 }
 
@@ -199,14 +201,18 @@ func New(st *store.Store, client *http.Client, log *slog.Logger) *Service {
 
 func (s *Service) setModels(models []model.CatalogModel, updatedAt time.Time) {
 	idx := make(map[string][]model.CatalogModel, len(models))
+	loose := make(map[string][]model.CatalogModel, len(models))
 	copied := make([]model.CatalogModel, len(models))
 	for i, m := range models {
 		copied[i] = cloneCatalogModel(m)
 		idx[m.ModelID] = append(idx[m.ModelID], copied[i])
+		k := looseKey(m.ModelID)
+		loose[k] = append(loose[k], copied[i])
 	}
 	s.mu.Lock()
 	s.all = copied
 	s.byModelID = idx
+	s.byLoose = loose
 	if !updatedAt.IsZero() {
 		s.updatedAt = updatedAt
 	}
@@ -324,17 +330,29 @@ func (s *Service) ensureFallbackIfEmpty(ctx context.Context) {
 	s.setModels(snap, time.Time{})
 }
 
-// Lookup finds a catalog entry by exact modelID, preferring an entry whose ProviderID matches source.
+// Lookup finds the catalog entry for modelID, preferring an entry whose ProviderID matches source.
+// IDs are matched exactly first, then loosely (case-insensitive, ignoring any "relay/" or
+// "vendor/" prefix), so a relay's own naming such as "tai/deepseek-v4.1-flash" still resolves.
+// Without a source match the model's own vendor wins, then the entry most providers agree on.
 func (s *Service) Lookup(modelID, source string) (*model.CatalogModel, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	candidates := s.byModelID[modelID]
-	if len(candidates) == 0 {
+	if source != "" {
+		for _, m := range s.byModelID[modelID] {
+			if m.ProviderID == source {
+				cp := cloneCatalogModel(m)
+				return &cp, true
+			}
+		}
+	}
+	key := looseKey(modelID)
+	pool := s.byLoose[key]
+	if len(pool) == 0 {
 		return nil, false
 	}
 	if source != "" {
-		for _, m := range candidates {
+		for _, m := range pool {
 			if m.ProviderID == source {
 				cp := cloneCatalogModel(m)
 				return &cp, true
@@ -344,16 +362,74 @@ func (s *Service) Lookup(modelID, source string) (*model.CatalogModel, bool) {
 	// No source match (e.g. a relay with a custom source): prefer the model's own
 	// vendor, whose entry carries the authoritative capability flags such as
 	// interleaved reasoning; aggregators often omit them.
-	if home := homeProvider(modelID); home != "" {
-		for _, m := range candidates {
+	if home := homeProvider(key); home != "" {
+		for _, m := range pool {
 			if m.ProviderID == home {
 				cp := cloneCatalogModel(m)
 				return &cp, true
 			}
 		}
 	}
-	cp := cloneCatalogModel(candidates[0])
+	cp := cloneCatalogModel(consensus(pool, modelID))
 	return &cp, true
+}
+
+// looseKey normalizes a model ID for relaxed matching: the part after the last "/",
+// lower-cased and trimmed.
+func looseKey(modelID string) string {
+	id := strings.TrimSpace(modelID)
+	if i := strings.LastIndex(id, "/"); i >= 0 {
+		id = id[i+1:]
+	}
+	return strings.ToLower(id)
+}
+
+// consensus picks the entry whose context, output cap, interleaved field and prices are
+// shared by the most providers, which is usually the vendor's own spec. Entries priced at
+// zero (subscription plans) only vote when nobody lists a price. Ties prefer an exact ID
+// match, then the alphabetically first provider, so the choice is stable.
+func consensus(pool []model.CatalogModel, modelID string) model.CatalogModel {
+	type sig struct {
+		ctx, out  int
+		il        string
+		cin, cout float64
+	}
+	priced := func(m model.CatalogModel) bool {
+		return (m.CostInput != nil && *m.CostInput > 0) || (m.CostOutput != nil && *m.CostOutput > 0)
+	}
+	voters := pool
+	if slices.ContainsFunc(pool, priced) {
+		voters = slices.DeleteFunc(slices.Clone(pool), func(m model.CatalogModel) bool { return !priced(m) })
+	}
+	val := func(p *float64) float64 {
+		if p == nil {
+			return -1
+		}
+		return *p
+	}
+	sigOf := func(m model.CatalogModel) sig {
+		return sig{m.Context, m.Output, m.InterleavedField, val(m.CostInput), val(m.CostOutput)}
+	}
+	votes := make(map[sig]int, len(voters))
+	for _, m := range voters {
+		votes[sigOf(m)]++
+	}
+	best := voters[0]
+	better := func(a, b model.CatalogModel) bool {
+		if va, vb := votes[sigOf(a)], votes[sigOf(b)]; va != vb {
+			return va > vb
+		}
+		if ea, eb := a.ModelID == modelID, b.ModelID == modelID; ea != eb {
+			return ea
+		}
+		return a.ProviderID < b.ProviderID
+	}
+	for _, m := range voters[1:] {
+		if better(m, best) {
+			best = m
+		}
+	}
+	return best
 }
 
 // homeProviders maps model-ID prefixes to the models.dev provider of their vendor.
