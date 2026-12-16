@@ -94,8 +94,13 @@
 			}
 		}
 
+		// vh means "screen height" to card authors (in SillyTavern it is the browser window), so map it
+		// to the chat viewport, which does not move. Deriving it from the visible slice of this iframe
+		// made card layout depend on scroll position: a card peeking in at an edge got a near-zero vh,
+		// shrank, was pushed off screen, regrew, and pinned the chat scroll at that spot. Full-screen
+		// fixed overlays are sized to the visible slice separately (see place()).
 		function updateVhVar(vis) {
-			var height = vis.height > 0 ? vis.height : Math.max(0, vis.clipHeight);
+			var height = Math.max(0, vis.clipHeight);
 			var atVh = height / 100 + 'px';
 			var rootStyle = document.documentElement.style;
 			if (rootStyle.getPropertyValue('--at-vh') !== atVh) {
