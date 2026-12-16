@@ -155,6 +155,11 @@
 				: '')
 	);
 
+	// Don't leave the state panel open on a chat that has no state (e.g. after switching chats).
+	$effect(() => {
+		if (activePanel === 'state' && chat && !chat.has_state) activePanel = null;
+	});
+
 	let showScriptsTool = $derived(
 		Boolean(
 			allScriptsCount > 0 ||
@@ -1093,6 +1098,7 @@
 					anchor={menuAnchorEl}
 					{activePanel}
 					showScripts={showScriptsTool}
+					showState={Boolean(chat?.has_state)}
 					onpick={handleToolPick}
 					onclose={() => (toolMenuOpen = false)}
 				/>
@@ -1169,7 +1175,12 @@
 				</aside>
 			{/if}
 
-			<ToolRail {activePanel} showScripts={showScriptsTool} ontoggle={togglePanel} />
+			<ToolRail
+				{activePanel}
+				showScripts={showScriptsTool}
+				showState={Boolean(chat?.has_state)}
+				ontoggle={togglePanel}
+			/>
 		</div>
 
 		{#if compatReady && activeScripts.length > 0}

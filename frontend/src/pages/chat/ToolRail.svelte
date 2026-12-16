@@ -4,14 +4,19 @@
 	export type ChatToolPanel = 'state' | 'memory' | 'lorebook' | 'settings' | 'scripts';
 
 	export function chatTools(
-		showScripts: boolean
+		showScripts: boolean,
+		showState: boolean
 	): Array<{ id: ChatToolPanel; icon: IconName; labelKey: string }> {
-		const list: Array<{ id: ChatToolPanel; icon: IconName; labelKey: string }> = [
-			{ id: 'state', icon: 'state', labelKey: 'chat.toolState' },
+		const list: Array<{ id: ChatToolPanel; icon: IconName; labelKey: string }> = [];
+		// Only MVU cards (or ones whose scripts wrote state) have a state schema to show.
+		if (showState) {
+			list.push({ id: 'state', icon: 'state', labelKey: 'chat.toolState' });
+		}
+		list.push(
 			{ id: 'memory', icon: 'memory', labelKey: 'chat.toolMemory' },
 			{ id: 'lorebook', icon: 'lorebook', labelKey: 'chat.toolLorebook' },
 			{ id: 'settings', icon: 'chat-settings', labelKey: 'chat.toolSettings' }
-		];
+		);
 		if (showScripts) {
 			list.push({ id: 'scripts', icon: 'scripts', labelKey: 'chat.toolScripts' });
 		}
@@ -26,11 +31,12 @@
 	interface Props {
 		activePanel: ChatToolPanel | null;
 		showScripts: boolean;
+		showState: boolean;
 		ontoggle: (panel: ChatToolPanel) => void;
 	}
 
-	let { activePanel, showScripts, ontoggle }: Props = $props();
-	let tools = $derived(chatTools(showScripts));
+	let { activePanel, showScripts, showState, ontoggle }: Props = $props();
+	let tools = $derived(chatTools(showScripts, showState));
 </script>
 
 <div class="tool-rail" role="toolbar" aria-label={t('chat.toolSettings')}>

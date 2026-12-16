@@ -9,15 +9,16 @@
 		anchor: HTMLElement | undefined;
 		activePanel: ChatToolPanel | null;
 		showScripts: boolean;
+		showState: boolean;
 		onpick: (panel: ChatToolPanel) => void;
 		onclose: () => void;
 	}
 
-	let { open, anchor, activePanel, showScripts, onpick, onclose }: Props = $props();
+	let { open, anchor, activePanel, showScripts, showState, onpick, onclose }: Props = $props();
 	let menuEl: HTMLDivElement | undefined = $state();
 	let left = $state(8);
 	let bottom = $state(8);
-	let tools = $derived(chatTools(showScripts));
+	let tools = $derived(chatTools(showScripts, showState));
 
 	$effect(() => {
 		if (!open || !anchor) return;
