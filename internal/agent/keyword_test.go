@@ -198,8 +198,8 @@ func TestCollectLoadedLoreIDsIgnoresHintAndErrorResults(t *testing.T) {
 			{ID: "c", Name: "lore_read", Input: json.RawMessage(`{"id":4}`)},
 		},
 		Results: []llm.ToolResult{
-			{CallID: "a", Name: "lore_read", Output: "#1「Dragon」已在上文中，无需重复读取。"},
-			{CallID: "b", Name: "lore_read", Output: "【#2 Gate】\ngate info\n\n【#3 Tower】\n#3「Tower」已在上文中，无需重复读取。"},
+			{CallID: "a", Name: "lore_read", Output: "#1「Dragon」已在上文中，无需重复读取"},
+			{CallID: "b", Name: "lore_read", Output: "【#2 Gate】\ngate info\n\n【#3 Tower】\n#3「Tower」已在上文中，无需重复读取"},
 			{CallID: "c", Name: "lore_read", Output: "未找到", IsError: true},
 		},
 	}}})

@@ -118,6 +118,6 @@ func FormatStatePrompt(ws *WorkingState) string {
 			parts = append(parts, "【状态更新规则】\n"+rule)
 		}
 	}
-	parts = append(parts, "本轮如有状态变化，先调用 state_patch 再写正文。")
+	parts = append(parts, "本轮如有状态变化，先调用 state_patch 再写正文")
 	return strings.Join(parts, "\n\n")
 }

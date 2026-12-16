@@ -243,7 +243,7 @@ func TestLoreReadBatchAndInContextNotice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("duplicate lore_read failed: %v", err)
 	}
-	if dupOut != "#1「Ancient City」已在上文中，无需重复读取。" {
+	if dupOut != "#1「Ancient City」已在上文中，无需重复读取" {
 		t.Fatalf("dupOut = %q, want in-context notice", dupOut)
 	}
 

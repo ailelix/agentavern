@@ -20,9 +20,9 @@ import (
 
 const (
 	polishMaxSteps    = 8
-	defaultPolishInst = "请润色上面这条回复的文笔、节奏和细节描写，保持原本人设、事实与剧情走向不变。"
-	fixInstPrefix     = "请按下面的修改意见修改上面这条回复，只改需要改的部分，其余内容保持不变。"
-	draftToolsHint    = "局部修改请用 edit_draft 逐处替换，改完调用 commit_draft；如果需要大段重写，不要调用工具，直接输出完整的新正文，它会整体替换原文。"
+	defaultPolishInst = "请润色上面这条回复的文笔、节奏和细节描写，保持原本人设、事实与剧情走向不变"
+	fixInstPrefix     = "请按下面的修改意见修改上面这条回复，只改需要改的部分，其余内容保持不变"
+	draftToolsHint    = "局部修改请用 edit_draft 逐处替换，改完调用 commit_draft；如果需要大段重写，不要调用工具，直接输出完整的新正文，它会整体替换原文"
 )
 
 // rewriteMinRatio is how long (relative to the original) a tool-free final answer must be

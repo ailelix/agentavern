@@ -330,7 +330,7 @@ func (c *Compactor) runStructuredMemoryLLM(
 		if attempt == 0 {
 			req.Messages = append(req.Messages,
 				llm.Message{Role: "assistant", Parts: []llm.Part{{Text: reply}}},
-				llm.Message{Role: "user", Parts: []llm.Part{{Text: fmt.Sprintf("上一次输出不是合法 JSON（错误：%v）。请严格只输出一个符合格式要求的 JSON 对象，不要附加任何说明或 Markdown。", parseErr)}}},
+				llm.Message{Role: "user", Parts: []llm.Part{{Text: fmt.Sprintf("上一次输出不是合法 JSON（错误：%v）。请严格只输出一个符合格式要求的 JSON 对象，不要附加任何说明或 Markdown", parseErr)}}},
 			)
 			continue
 		}
@@ -478,7 +478,7 @@ func buildMemoryUserPrompt(prev *model.MemoryVersion, msgs []model.Message, star
 	}
 
 	if skipItems {
-		b.WriteString("\n\n【状态道具提示】\n状态中已有道具/背包类字段，输出 JSON 的 items 字段请保持为空数组 []。")
+		b.WriteString("\n\n【状态道具提示】\n状态中已有道具/背包类字段，输出 JSON 的 items 字段请保持为空数组 []")
 	}
 
 	b.WriteString("\n\n【本段对话原文】\n")

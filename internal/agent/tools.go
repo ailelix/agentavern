@@ -114,7 +114,7 @@ func (tb *Toolbox) DraftTools() []llm.Tool {
 func (tb *Toolbox) loreSearchTool() llm.Tool {
 	return llm.Tool{
 		Name:        "lore_search",
-		Description: "搜索角色世界书中所有已启用条目的标题、关键词和正文，返回匹配摘要列表。",
+		Description: "搜索角色世界书中所有已启用条目的标题、关键词和正文，返回匹配摘要列表",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"搜索关键词"}},"required":["query"]}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			var args struct {
@@ -154,7 +154,7 @@ func (tb *Toolbox) loreSearchTool() llm.Tool {
 
 			if len(hits) == 0 {
 				if len(allTitles) == 0 {
-					return "没有匹配的条目（当前角色没有已启用的世界书条目）。", nil
+					return "没有匹配的条目（当前角色没有已启用的世界书条目）", nil
 				}
 				return "没有匹配的条目。\n全部可查询条目：\n" + strings.Join(allTitles, "\n"), nil
 			}
@@ -181,7 +181,7 @@ func loreMatches(e model.LoreEntry, lowerQuery string) bool {
 func (tb *Toolbox) loreReadTool() llm.Tool {
 	return llm.Tool{
 		Name:        "lore_read",
-		Description: "按世界书条目 ID 读取完整正文内容，支持单条（id）或批量（ids，最多 8 条）。",
+		Description: "按世界书条目 ID 读取完整正文内容，支持单条（id）或批量（ids，最多 8 条）",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer","description":"单条世界书条目 ID"},"ids":{"type":"array","items":{"type":"integer"},"maxItems":8,"description":"批量读取的世界书条目 ID 列表（最多 8 个）"}}}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			var args struct {
@@ -236,7 +236,7 @@ func (tb *Toolbox) loreReadTool() llm.Tool {
 					return "", fmt.Errorf("未找到 ID 为 %d 的世界书条目", id)
 				}
 				if tb.isInContext(e.ID) {
-					return fmt.Sprintf("#%d「%s」已在上文中，无需重复读取。", e.ID, e.Title), nil
+					return fmt.Sprintf("#%d「%s」已在上文中，无需重复读取", e.ID, e.Title), nil
 				}
 				tb.markInContext(e.ID)
 				return renderLoreEntryWithMacros(e, tb.StaticMacros, tb.Render, true), nil
@@ -246,11 +246,11 @@ func (tb *Toolbox) loreReadTool() llm.Tool {
 			for _, id := range targetIDs {
 				e, ok := byID[id]
 				if !ok {
-					parts = append(parts, fmt.Sprintf("【#%d】未找到该世界书条目。", id))
+					parts = append(parts, fmt.Sprintf("【#%d】未找到该世界书条目", id))
 					continue
 				}
 				if tb.isInContext(e.ID) {
-					parts = append(parts, fmt.Sprintf("【#%d %s】\n#%d「%s」已在上文中，无需重复读取。", e.ID, e.Title, e.ID, e.Title))
+					parts = append(parts, fmt.Sprintf("【#%d %s】\n#%d「%s」已在上文中，无需重复读取", e.ID, e.Title, e.ID, e.Title))
 					continue
 				}
 				tb.markInContext(e.ID)
@@ -265,7 +265,7 @@ func (tb *Toolbox) loreReadTool() llm.Tool {
 func (tb *Toolbox) historySearchTool() llm.Tool {
 	return llm.Tool{
 		Name:        "history_search",
-		Description: "在当前分支的全部历史消息中搜索子串，返回匹配楼层及上下文片段。",
+		Description: "在当前分支的全部历史消息中搜索子串，返回匹配楼层及上下文片段",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"搜索文本"}},"required":["query"]}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			var args struct {
@@ -295,7 +295,7 @@ func (tb *Toolbox) historySearchTool() llm.Tool {
 				}
 			}
 			if len(results) == 0 {
-				return "没有匹配的历史消息。", nil
+				return "没有匹配的历史消息", nil
 			}
 			return strings.Join(results, "\n"), nil
 		},
@@ -305,7 +305,7 @@ func (tb *Toolbox) historySearchTool() llm.Tool {
 func (tb *Toolbox) historyReadTool() llm.Tool {
 	return llm.Tool{
 		Name:        "history_read",
-		Description: "按楼层闭区间 [from, to] 读取当前分支的原始消息内容，楼层从 0 开始。",
+		Description: "按楼层闭区间 [from, to] 读取当前分支的原始消息内容，楼层从 0 开始",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"from":{"type":"integer","description":"起始楼层"},"to":{"type":"integer","description":"结束楼层"}},"required":["from","to"]}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			var args struct {
@@ -316,7 +316,7 @@ func (tb *Toolbox) historyReadTool() llm.Tool {
 				return "", fmt.Errorf("参数格式错误：%v", err)
 			}
 			if len(tb.Branch) == 0 {
-				return "当前分支没有历史消息。", nil
+				return "当前分支没有历史消息", nil
 			}
 			from, to := args.From, args.To
 			if from < 0 {
@@ -365,7 +365,7 @@ func (tb *Toolbox) historyReadTool() llm.Tool {
 func (tb *Toolbox) diceRollTool() llm.Tool {
 	return llm.Tool{
 		Name:        "dice_roll",
-		Description: "掷骰子，支持 NdM、NdM+K、NdM-K，多个项可用 + 连接（N<=100，M<=1000）。",
+		Description: "掷骰子，支持 NdM、NdM+K、NdM-K，多个项可用 + 连接（N<=100，M<=1000）",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"expr":{"type":"string","description":"骰子表达式，例如 2d6+3"}},"required":["expr"]}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			var args struct {
