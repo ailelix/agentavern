@@ -648,7 +648,7 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 
 	evCh, err := s.resolveRunFunc()(genCtx, target, llmReq, nil, 1, "none")
 	if err != nil {
-		return "", sanitizeTargetError(err, target.APIKey)
+		return "", llm.SanitizeError(err, target.SecretValues()...)
 	}
 
 	var out strings.Builder
@@ -657,23 +657,12 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		case llm.EventText:
 			out.WriteString(ev.Text)
 		case llm.EventError:
-			return "", sanitizeTargetError(ev.Err, target.APIKey)
+			return "", llm.SanitizeError(ev.Err, target.SecretValues()...)
 		case llm.EventDone:
 			return out.String(), nil
 		}
 	}
 	return out.String(), nil
-}
-
-func sanitizeTargetError(err error, apiKey string) error {
-	if err == nil || apiKey == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, apiKey) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
 }
 
 type resolvedProfile struct {
@@ -843,7 +832,7 @@ func (s *Service) resolveOneProfile(ctx context.Context, profileID uint64) (*res
 	}
 	var cm *model.CatalogModel
 	if s.catalog != nil {
-		if found, ok := s.catalog.Lookup(prof.ModelID, prov.Source); ok {
+		if found, ok := s.catalog.Lookup(prof.ModelID, prov.CatalogProviderID()); ok {
 			cm = found
 		}
 	}

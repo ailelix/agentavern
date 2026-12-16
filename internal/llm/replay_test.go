@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ailelix/AgenTavern/internal/model"
 )
 
 func collectEvents(t *testing.T, ch <-chan Event) (text string, reasoning string, done *Event) {
@@ -98,9 +100,9 @@ func TestReplayAnthropic(t *testing.T) {
 	defer srv.Close()
 
 	target := &Target{
-		Type:            "anthropic",
+		Source:          model.SourceCustomAnthropic,
 		BaseURL:         srv.URL,
-		APIKey:          "sk-ant-secret",
+		Secrets:         model.ProviderSecrets{APIKey: "sk-ant-secret"},
 		Model:           "claude-sonnet-4",
 		Temperature:     floatPtr(0.7),
 		MaxOutputTokens: intPtr(512),
@@ -177,9 +179,9 @@ func TestReplayOpenAIChat(t *testing.T) {
 	defer srv.Close()
 
 	target := &Target{
-		Type:    "openai_chat",
+		Source:  model.SourceCustomOpenAIChat,
 		BaseURL: srv.URL,
-		APIKey:  "sk-openai-secret",
+		Secrets: model.ProviderSecrets{APIKey: "sk-openai-secret"},
 		Model:   "gpt-4o",
 		TopP:    floatPtr(0.9),
 	}
@@ -236,9 +238,9 @@ func TestReplayOpenAIResponses(t *testing.T) {
 	defer srv.Close()
 
 	target := &Target{
-		Type:    "openai_responses",
+		Source:  model.SourceCustomOpenAIResponses,
 		BaseURL: srv.URL,
-		APIKey:  "sk-resp-secret",
+		Secrets: model.ProviderSecrets{APIKey: "sk-resp-secret"},
 		Model:   "o3",
 	}
 
@@ -280,9 +282,9 @@ func TestReplayGemini(t *testing.T) {
 	defer srv.Close()
 
 	target := &Target{
-		Type:    "gemini",
+		Source:  model.SourceCustomGemini,
 		BaseURL: srv.URL,
-		APIKey:  "gem-secret",
+		Secrets: model.ProviderSecrets{APIKey: "gem-secret"},
 		Model:   "gemini-2.5-flash",
 	}
 
@@ -341,9 +343,9 @@ func TestRunTwoStepToolLoopReplay(t *testing.T) {
 	defer srv.Close()
 
 	target := &Target{
-		Type:    "openai_chat",
+		Source:  model.SourceCustomOpenAIChat,
 		BaseURL: srv.URL,
-		APIKey:  "sk-ds-secret",
+		Secrets: model.ProviderSecrets{APIKey: "sk-ds-secret"},
 		Model:   "deepseek-reasoner",
 		Dialect: "deepseek",
 	}
@@ -429,9 +431,9 @@ func TestParamsOmittedWhenNil(t *testing.T) {
 	defer srv.Close()
 
 	target := &Target{
-		Type:    "openai_chat",
+		Source:  model.SourceCustomOpenAIChat,
 		BaseURL: srv.URL,
-		APIKey:  "sk-nil-params",
+		Secrets: model.ProviderSecrets{APIKey: "sk-nil-params"},
 		Model:   "gpt-4o",
 	}
 
@@ -448,5 +450,77 @@ func TestParamsOmittedWhenNil(t *testing.T) {
 		if _, exists := gotBody[forbidden]; exists {
 			t.Fatalf("expected %q to be omitted when nil/empty, got %v in body %+v", forbidden, gotBody[forbidden], gotBody)
 		}
+	}
+}
+
+func TestReplayKeylessCustomOpenAIChatOmitsAuth(t *testing.T) {
+	var hasAuthHeader bool
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, hasAuthHeader = r.Header["Authorization"]
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{"content":"local ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`+"\n\n")
+		flushWrite(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	target := &Target{
+		Source:  model.SourceCustomOpenAIChat,
+		BaseURL: srv.URL,
+		Model:   "llama3.2",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Stream(ctx, target, sampleLayeredRequest())
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	text, _, _ := collectEvents(t, ch)
+	if text != "local ok" {
+		t.Fatalf("text = %q, want %q", text, "local ok")
+	}
+	if hasAuthHeader || gotAuth != "" {
+		t.Fatalf("expected no Authorization header for keyless compat.Chat, got present=%v value=%q", hasAuthHeader, gotAuth)
+	}
+}
+
+func TestReplayMiniMaxCustomBaseURL(t *testing.T) {
+	var gotPath, gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotKey = r.Header.Get("x-api-key")
+		w.Header().Set("Content-Type", "text/event-stream")
+		flushWrite(w, `data: {"type":"message_start","message":{"id":"msg_mm","model":"MiniMax-M2.5","usage":{"input_tokens":10}}}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"mm ok"}}`+"\n\n")
+		flushWrite(w, `data: {"type":"content_block_stop","index":0}`+"\n\n")
+		flushWrite(w, `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`+"\n\n")
+		flushWrite(w, `data: {"type":"message_stop"}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	target := &Target{
+		Source:  model.SourceMiniMax,
+		BaseURL: srv.URL,
+		Secrets: model.ProviderSecrets{APIKey: "mm-secret"},
+		Model:   "MiniMax-M2.5",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Stream(ctx, target, sampleLayeredRequest())
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	text, _, _ := collectEvents(t, ch)
+	if text != "mm ok" {
+		t.Fatalf("text = %q, want %q", text, "mm ok")
+	}
+	if gotPath != "/v1/messages" || gotKey != "mm-secret" {
+		t.Fatalf("unexpected minimax request path=%q key=%q", gotPath, gotKey)
 	}
 }

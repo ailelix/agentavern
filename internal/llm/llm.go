@@ -2,19 +2,34 @@
 package llm
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/zendev-sh/goai"
 	"github.com/zendev-sh/goai/provider"
 	"github.com/zendev-sh/goai/provider/anthropic"
+	"github.com/zendev-sh/goai/provider/azure"
+	"github.com/zendev-sh/goai/provider/bedrock"
+	"github.com/zendev-sh/goai/provider/cloudflare"
+	"github.com/zendev-sh/goai/provider/cohere"
+	"github.com/zendev-sh/goai/provider/compat"
 	"github.com/zendev-sh/goai/provider/deepseek"
 	"github.com/zendev-sh/goai/provider/google"
+	"github.com/zendev-sh/goai/provider/groq"
+	"github.com/zendev-sh/goai/provider/minimax"
+	"github.com/zendev-sh/goai/provider/mistral"
 	"github.com/zendev-sh/goai/provider/openai"
+	"github.com/zendev-sh/goai/provider/openrouter"
+	"github.com/zendev-sh/goai/provider/perplexity"
+	"github.com/zendev-sh/goai/provider/vertex"
+	"github.com/zendev-sh/goai/provider/xai"
+	oauth2google "golang.org/x/oauth2/google"
 
 	"github.com/ailelix/AgenTavern/internal/model"
 )
@@ -121,12 +136,13 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 		return nil, err
 	}
 
-	langModel, providerOpts, err := buildModel(target, systemParts)
+	secrets := target.SecretValues()
+	langModel, providerOpts, enablePromptCaching, err := buildModel(ctx, target, systemParts)
 	if err != nil {
-		return nil, err
+		return nil, SanitizeError(err, secrets...)
 	}
 
-	opts := make([]goai.Option, 0, 12)
+	opts := make([]goai.Option, 0, 14)
 	if sysText := joinSystemParts(systemParts); sysText != "" {
 		opts = append(opts, goai.WithSystem(sysText))
 	}
@@ -135,6 +151,9 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 	}
 	if len(providerOpts) > 0 {
 		opts = append(opts, goai.WithProviderOptions(providerOpts))
+	}
+	if enablePromptCaching {
+		opts = append(opts, goai.WithPromptCaching(true))
 	}
 	var toolResultsCh chan stepToolResult
 	toolLoopActive := len(tools) > 0 && maxSteps > 1 && toolChoice != "none"
@@ -180,11 +199,11 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 
 	ts, err := goai.StreamText(ctx, langModel, opts...)
 	if err != nil {
-		return nil, sanitizeError(err, target.APIKey)
+		return nil, SanitizeError(err, secrets...)
 	}
 
 	out := make(chan Event, 64)
-	go forwardStream(ctx, ts, target.APIKey, toolLoopActive, toolResultsCh, out)
+	go forwardStream(ctx, ts, secrets, toolLoopActive, toolResultsCh, out)
 	return out, nil
 }
 
@@ -193,7 +212,7 @@ type stepToolResult struct {
 	res  *ToolResult
 }
 
-func forwardStream(ctx context.Context, ts *goai.TextStream, apiKey string, toolLoopActive bool, toolResultsCh <-chan stepToolResult, out chan<- Event) {
+func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, toolLoopActive bool, toolResultsCh <-chan stepToolResult, out chan<- Event) {
 	defer close(out)
 
 	currentStep := 1
@@ -266,7 +285,7 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, apiKey string, tool
 
 	res := ts.Result()
 	if err := ts.Err(); err != nil {
-		sendEvent(ctx, out, Event{Kind: EventError, Err: sanitizeError(err, apiKey)})
+		sendEvent(ctx, out, Event{Kind: EventError, Err: SanitizeError(err, secrets...)})
 		return
 	}
 
@@ -363,32 +382,33 @@ func joinSystemParts(parts []Part) string {
 	return strings.Join(texts, "\n\n")
 }
 
-func buildModel(target *Target, systemParts []Part) (provider.LanguageModel, map[string]any, error) {
-	switch target.Type {
-	case "openai_chat":
-		var providerOpts map[string]any
+func buildModel(ctx context.Context, target *Target, systemParts []Part) (provider.LanguageModel, map[string]any, bool, error) {
+	switch target.Source {
+	case model.SourceCustomOpenAIChat:
 		if target.Dialect == "deepseek" {
-			opts := []deepseek.Option{deepseek.WithAPIKey(target.APIKey)}
+			// Always set the key, even when empty: an unset token source makes goai fall back
+			// to the server's DEEPSEEK_API_KEY and send it to this custom relay.
+			opts := []deepseek.Option{deepseek.WithAPIKey(target.Secrets.APIKey)}
 			if target.BaseURL != "" {
 				opts = append(opts, deepseek.WithBaseURL(target.BaseURL))
 			}
-			if target.ReasoningEffort != "" {
-				providerOpts = map[string]any{"reasoning_effort": target.ReasoningEffort}
-			}
-			return deepseek.Chat(target.Model, opts...), providerOpts, nil
+			return deepseek.Chat(target.Model, opts...), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
 		}
-		opts := []openai.Option{openai.WithAPIKey(target.APIKey)}
+		if target.Secrets.APIKey == "" {
+			return compat.Chat(target.Model, compat.WithBaseURL(target.BaseURL)), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+		}
+		opts := []openai.Option{openai.WithAPIKey(target.Secrets.APIKey)}
 		if target.BaseURL != "" {
 			opts = append(opts, openai.WithBaseURL(target.BaseURL))
 		}
-		providerOpts = map[string]any{"useResponsesAPI": false}
+		providerOpts := map[string]any{"useResponsesAPI": false}
 		if target.ReasoningEffort != "" {
 			providerOpts["reasoning_effort"] = target.ReasoningEffort
 		}
-		return openai.Chat(target.Model, opts...), providerOpts, nil
+		return openai.Chat(target.Model, opts...), providerOpts, false, nil
 
-	case "openai_responses":
-		opts := []openai.Option{openai.WithAPIKey(target.APIKey)}
+	case model.SourceCustomOpenAIResponses:
+		opts := []openai.Option{openai.WithAPIKey(target.Secrets.APIKey)}
 		if target.BaseURL != "" {
 			opts = append(opts, openai.WithBaseURL(target.BaseURL))
 		}
@@ -396,10 +416,10 @@ func buildModel(target *Target, systemParts []Part) (provider.LanguageModel, map
 		if target.ReasoningEffort != "" {
 			providerOpts["reasoning_effort"] = target.ReasoningEffort
 		}
-		return openai.Chat(target.Model, opts...), providerOpts, nil
+		return openai.Chat(target.Model, opts...), providerOpts, false, nil
 
-	case "anthropic":
-		opts := []anthropic.Option{anthropic.WithAPIKey(target.APIKey)}
+	case model.SourceCustomAnthropic:
+		opts := []anthropic.Option{anthropic.WithAPIKey(target.Secrets.APIKey)}
 		if target.BaseURL != "" {
 			opts = append(opts, anthropic.WithBaseURL(target.BaseURL))
 		}
@@ -410,29 +430,213 @@ func buildModel(target *Target, systemParts []Part) (provider.LanguageModel, map
 				return body
 			}))
 		}
-		var providerOpts map[string]any
-		if target.ReasoningEffort != "" {
-			providerOpts = map[string]any{
-				"thinking": map[string]any{
-					"type":         "enabled",
-					"budgetTokens": anthropicThinkingBudget(target.ReasoningEffort),
-				},
-			}
-		}
-		return anthropic.Chat(target.Model, opts...), providerOpts, nil
+		return anthropic.Chat(target.Model, opts...), anthropicThinkingProviderOpts(target.ReasoningEffort), false, nil
 
-	case "gemini":
-		opts := []google.Option{google.WithAPIKey(target.APIKey)}
+	case model.SourceCustomGemini:
+		opts := []google.Option{google.WithAPIKey(target.Secrets.APIKey)}
 		if target.BaseURL != "" {
 			opts = append(opts, google.WithBaseURL(target.BaseURL))
 		}
 		if target.ReasoningEffort != "" {
 			slog.Debug("gemini reasoning_effort is not supported yet; ignoring", "effort", target.ReasoningEffort)
 		}
-		return google.Chat(target.Model, opts...), nil, nil
+		return google.Chat(target.Model, opts...), nil, false, nil
+
+	case model.SourceBedrock:
+		region := cmp.Or(strings.TrimSpace(target.Config.Region), "us-east-1")
+		opts := []bedrock.Option{bedrock.WithRegion(region)}
+		if model.NormalizeBedrockAuthMode(target.Config.AuthMode) == "bearer" {
+			opts = append(opts, bedrock.WithBearerToken(target.Secrets.BearerToken))
+		} else {
+			opts = append(opts, bedrock.WithAccessKey(target.Config.AccessKeyID), bedrock.WithSecretKey(target.Secrets.SecretAccessKey))
+			if target.Secrets.SessionToken != "" {
+				opts = append(opts, bedrock.WithSessionToken(target.Secrets.SessionToken))
+			}
+		}
+		if target.BaseURL != "" {
+			opts = append(opts, bedrock.WithBaseURL(target.BaseURL))
+		}
+		if target.ReasoningEffort != "" {
+			rc := bedrock.ReasoningConfig{Type: bedrock.ReasoningEnabled}
+			// goai turns MaxReasoningEffort into output_config.effort for Claude, which older
+			// Claude models reject, so Claude only gets a thinking budget (as custom_anthropic does).
+			// The "anthropic" substring check mirrors goai's own model detection.
+			if strings.Contains(target.Model, "anthropic") {
+				rc.BudgetTokens = anthropicThinkingBudget(target.ReasoningEffort)
+			} else {
+				rc.MaxReasoningEffort = bedrock.ReasoningEffort(target.ReasoningEffort)
+			}
+			opts = append(opts, bedrock.WithReasoningConfig(rc))
+		}
+		return bedrock.Chat(target.Model, opts...), nil, true, nil
+
+	case model.SourceAzure:
+		opts := []azure.Option{
+			azure.WithEndpoint(target.BaseURL),
+			azure.WithAPIKey(target.Secrets.APIKey),
+		}
+		if target.Config.DeploymentURLs {
+			opts = append(opts, azure.WithDeploymentBasedURLs(true))
+			if v := strings.TrimSpace(target.Config.APIVersion); v != "" {
+				opts = append(opts, azure.WithAPIVersion(v))
+			}
+		}
+		if strings.Contains(strings.ToLower(target.Model), "claude") {
+			return azure.Chat(target.Model, opts...), anthropicThinkingProviderOpts(target.ReasoningEffort), true, nil
+		}
+		return azure.Chat(target.Model, opts...), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+
+	case model.SourceVertex:
+		return buildVertexModel(ctx, target)
+
+	case model.SourceMistral:
+		return buildKeyedChat(target, mistral.WithAPIKey, mistral.WithBaseURL, mistral.Chat), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+
+	case model.SourceXAI:
+		return buildKeyedChat(target, xai.WithAPIKey, xai.WithBaseURL, xai.Chat), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+
+	case model.SourceDeepSeek:
+		return buildKeyedChat(target, deepseek.WithAPIKey, deepseek.WithBaseURL, deepseek.Chat), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+
+	case model.SourceGroq:
+		return buildKeyedChat(target, groq.WithAPIKey, groq.WithBaseURL, groq.Chat), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+
+	case model.SourceOpenRouter:
+		return buildKeyedChat(target, openrouter.WithAPIKey, openrouter.WithBaseURL, openrouter.Chat), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+
+	case model.SourcePerplexity:
+		return buildKeyedChat(target, perplexity.WithAPIKey, perplexity.WithBaseURL, perplexity.Chat), nil, false, nil
+
+	case model.SourceCohere:
+		return buildKeyedChat(target, cohere.WithAPIKey, cohere.WithBaseURL, cohere.Chat), nil, false, nil
+
+	case model.SourceMiniMax:
+		opts := []minimax.Option{minimax.WithAPIKey(target.Secrets.APIKey)}
+		if target.BaseURL != "" {
+			opts = append(opts, minimax.WithBaseURL(target.BaseURL))
+		} else if model.NormalizeMiniMaxStation(target.Config.Station) == "cn" {
+			opts = append(opts, minimax.WithBaseURL("https://api.minimaxi.com/anthropic"))
+		}
+		return minimax.Chat(target.Model, opts...), anthropicThinkingProviderOpts(target.ReasoningEffort), true, nil
+
+	case model.SourceCloudflare:
+		opts := []cloudflare.Option{cloudflare.WithAPIKey(target.Secrets.APIKey)}
+		if acctID := strings.TrimSpace(target.Config.AccountID); acctID != "" {
+			opts = append(opts, cloudflare.WithAccountID(acctID))
+		}
+		if target.BaseURL != "" {
+			opts = append(opts, cloudflare.WithBaseURL(target.BaseURL))
+		}
+		return cloudflare.Chat(target.Model, opts...), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
 
 	default:
-		return nil, nil, fmt.Errorf("llm: unsupported provider %q", target.Type)
+		return nil, nil, false, fmt.Errorf("llm: unsupported provider %q", target.Source)
+	}
+}
+
+func buildKeyedChat[Opt any](
+	target *Target,
+	withKey func(string) Opt,
+	withBase func(string) Opt,
+	chat func(string, ...Opt) provider.LanguageModel,
+) provider.LanguageModel {
+	opts := []Opt{withKey(target.Secrets.APIKey)}
+	if target.BaseURL != "" {
+		opts = append(opts, withBase(target.BaseURL))
+	}
+	return chat(target.Model, opts...)
+}
+
+func buildVertexModel(ctx context.Context, target *Target) (provider.LanguageModel, map[string]any, bool, error) {
+	// goai's Claude-on-Vertex path builds its hostname from location without checking it.
+	project := strings.TrimSpace(target.Config.Project)
+	location := cmp.Or(strings.TrimSpace(target.Config.Location), "us-central1")
+	if !model.ValidGCPIdentifier(project) || !model.ValidGCPIdentifier(location) {
+		return nil, nil, false, fmt.Errorf("llm: invalid vertex project %q or location %q", project, location)
+	}
+
+	var ts provider.TokenSource
+	if model.NormalizeVertexAuthMode(target.Config.AuthMode) == "adc" {
+		var err error
+		ts, err = vertex.ADCTokenSource(ctx)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("llm: vertex ADC token source: %w", err)
+		}
+	} else {
+		saJSON := strings.TrimSpace(target.Secrets.ServiceAccountJSON)
+		if saJSON == "" {
+			return nil, nil, false, errors.New("llm: vertex service_account_json is required")
+		}
+		creds, err := oauth2google.CredentialsFromJSONWithType(
+			ctx,
+			[]byte(saJSON),
+			oauth2google.ServiceAccount,
+			"https://www.googleapis.com/auth/cloud-platform",
+		)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("llm: parse vertex service account JSON: %w", err)
+		}
+		ts = provider.CachedTokenSource(func(_ context.Context) (*provider.Token, error) {
+			tok, err := creds.TokenSource.Token()
+			if err != nil {
+				return nil, err
+			}
+			var expiresAt time.Time
+			if !tok.Expiry.IsZero() {
+				expiresAt = tok.Expiry.Add(-30 * time.Second)
+			}
+			return &provider.Token{
+				Value:     tok.AccessToken,
+				ExpiresAt: expiresAt,
+			}, nil
+		})
+	}
+
+	baseOpts := []vertex.Option{
+		vertex.WithTokenSource(ts),
+		vertex.WithProject(project),
+		vertex.WithLocation(location),
+	}
+
+	lowerModel := strings.ToLower(strings.TrimSpace(target.Model))
+	switch {
+	case strings.Contains(lowerModel, "claude"):
+		if target.BaseURL != "" {
+			baseOpts = append(baseOpts, vertex.WithBaseURL(target.BaseURL))
+		}
+		return vertex.AnthropicChat(target.Model, baseOpts...), anthropicThinkingProviderOpts(target.ReasoningEffort), true, nil
+
+	case strings.HasPrefix(lowerModel, "gemini") || strings.HasPrefix(lowerModel, "google/gemini"):
+		baseOpts = append(baseOpts, vertex.WithNativeGemini())
+		if target.BaseURL != "" {
+			baseOpts = append(baseOpts, vertex.WithNativeChatBaseURL(target.BaseURL))
+		}
+		return vertex.Chat(target.Model, baseOpts...), nil, false, nil
+
+	default:
+		if target.BaseURL != "" {
+			baseOpts = append(baseOpts, vertex.WithBaseURL(target.BaseURL))
+		}
+		return vertex.Chat(target.Model, baseOpts...), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+	}
+}
+
+func reasoningEffortProviderOpts(effort string) map[string]any {
+	if effort == "" {
+		return nil
+	}
+	return map[string]any{"reasoning_effort": effort}
+}
+
+func anthropicThinkingProviderOpts(effort string) map[string]any {
+	if effort == "" {
+		return nil
+	}
+	return map[string]any{
+		"thinking": map[string]any{
+			"type":         "enabled",
+			"budgetTokens": anthropicThinkingBudget(effort),
+		},
 	}
 }
 
@@ -489,15 +693,4 @@ func mapUsage(u provider.Usage) model.TokenUsage {
 		CacheWrite: int64(u.CacheWriteTokens),
 		Reasoning:  int64(u.ReasoningTokens),
 	}
-}
-
-func sanitizeError(err error, apiKey string) error {
-	if err == nil || apiKey == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, apiKey) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
 }

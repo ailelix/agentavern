@@ -8,6 +8,11 @@
 	import ProviderSheet from './models/ProviderSheet.svelte';
 	import { t } from '../i18n/index.ts';
 	import { api, ApiError } from '../lib/api.ts';
+	import {
+		formatProviderSummary,
+		getProviderSourceMeta,
+		sourceSupportsRemoteModels
+	} from '../lib/providerSources.ts';
 	import type { ModelProfile, PresetItem, Provider, ProviderModelItem } from '../lib/types.ts';
 	import { loadSettings, settingsStore } from '../stores/settings.svelte.ts';
 	import { toast } from '../stores/toast.svelte.ts';
@@ -16,7 +21,6 @@
 	let profiles = $state<ModelProfile[]>([]);
 	let providers = $state<Provider[]>([]);
 	let presets = $state<PresetItem[]>([]);
-	let catalogSources = $state<string[]>([]);
 	let loading = $state(true);
 
 	let profileSheetOpen = $state(false);
@@ -37,20 +41,14 @@
 	async function loadAll() {
 		loading = true;
 		try {
-			const [profs, provs, presetList, catModels] = await Promise.all([
+			const [profs, provs, presetList] = await Promise.all([
 				api.listProfiles(),
 				api.listProviders(),
-				api.listPresets(),
-				api.searchCatalogModels('').catch(() => [])
+				api.listPresets()
 			]);
 			profiles = profs;
 			providers = provs;
 			presets = presetList;
-			const srcSet = new Set<string>();
-			for (const m of catModels) {
-				if (m.provider_id) srcSet.add(m.provider_id);
-			}
-			catalogSources = Array.from(srcSet);
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.loadFailed'));
 		} finally {
@@ -200,23 +198,34 @@
 						<button type="button" class="prov-main" onclick={() => toggleProvider(prov.id)}>
 							<div class="row-title">
 								<span class="name">{prov.name}</span>
-								<span class="badge">{prov.type}</span>
-								<span class="badge">{prov.source || t('models.sourceCustom')}</span>
-								<span class="badge" class:ok-badge={prov.has_key}>
-									{prov.has_key ? t('models.keySet') : t('models.keyUnset')}
-								</span>
+								<span class="badge">{getProviderSourceMeta(prov.source).label}</span>
+								{#if prov.source === 'vertex' && prov.config?.auth_mode === 'adc'}
+									<span class="badge ok-badge">{t('models.credentialsAdc')}</span>
+								{:else if prov.has_secrets}
+									<span class="badge ok-badge">{t('models.credentialsSet')}</span>
+								{:else}
+									<span class="badge">{t('models.credentialsUnset')}</span>
+								{/if}
 								{#if models}
 									<span class="muted count">
 										{t('models.modelCount', { count: models.length })}
 									</span>
 								{/if}
 							</div>
-							<div class="row-sub muted">{prov.base_url || '—'}</div>
+							<div class="row-sub muted">
+								{formatProviderSummary(prov, {
+									intl: t('models.stationIntl'),
+									cn: t('models.stationCn'),
+									official: ''
+								})}
+							</div>
 						</button>
 						<button
 							type="button"
 							class="icon-btn"
-							title={t('models.refreshModels')}
+							title={sourceSupportsRemoteModels(prov.source)
+								? t('models.refreshModels')
+								: t('models.syncCatalogModels')}
 							disabled={refreshingIds[prov.id]}
 							onclick={() => refreshModels(prov)}
 						>
@@ -274,7 +283,6 @@
 <ProviderSheet
 	open={providerSheetOpen}
 	provider={editingProvider}
-	{catalogSources}
 	onclose={() => (providerSheetOpen = false)}
 	onsaved={(saved) => {
 		const idx = providers.findIndex((p) => p.id === saved.id);

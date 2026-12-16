@@ -116,27 +116,28 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 	runCtx, cancel := context.WithTimeout(ctx, extractTimeout)
 	defer cancel()
 
+	secrets := in.Target.SecretValues()
 	evCh, err := runFn(runCtx, in.Target, req, tb.StateTools(), extractMaxSteps, "auto")
 	if err != nil {
-		finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, nil, "", err)
-		return sanitizeError(err, in.Target.APIKey)
+		finishExtractFailed(ctx, in.Store, log, run.ID, secrets, nil, "", err)
+		return llm.SanitizeError(err, secrets...)
 	}
 
 	res, err := consumeLoopEvents(evCh, func(Event) {}, consumeOpts{})
 	if err != nil {
-		finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
-		return sanitizeError(err, in.Target.APIKey)
+		finishExtractFailed(ctx, in.Store, log, run.ID, secrets, res.summaries, res.reasoning, err)
+		return llm.SanitizeError(err, secrets...)
 	}
 
 	if ws.Dirty {
 		dataBytes, err := ws.MarshalData()
 		if err != nil {
-			finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
+			finishExtractFailed(ctx, in.Store, log, run.ID, secrets, res.summaries, res.reasoning, err)
 			return err
 		}
 		if isOwnSnapshot && curSnap != nil {
 			if err := in.Store.UpdateSnapshot(ctx, curSnap.ID, model.LongText(dataBytes)); err != nil {
-				finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
+				finishExtractFailed(ctx, in.Store, log, run.ID, secrets, res.summaries, res.reasoning, err)
 				return err
 			}
 		} else {
@@ -146,11 +147,11 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 				Data:      model.LongText(dataBytes),
 			}
 			if err := in.Store.SaveSnapshot(ctx, newSnap); err != nil {
-				finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
+				finishExtractFailed(ctx, in.Store, log, run.ID, secrets, res.summaries, res.reasoning, err)
 				return err
 			}
 			if err := in.Store.UpdateMessageSnapshot(ctx, msg.ID, &newSnap.ID); err != nil {
-				finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
+				finishExtractFailed(ctx, in.Store, log, run.ID, secrets, res.summaries, res.reasoning, err)
 				return err
 			}
 		}
@@ -159,7 +160,7 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 				ChatID: in.ChatID,
 				Schema: ws.Schema,
 			}); err != nil {
-				finishExtractFailed(ctx, in.Store, log, run.ID, in.Target.APIKey, res.summaries, res.reasoning, err)
+				finishExtractFailed(ctx, in.Store, log, run.ID, secrets, res.summaries, res.reasoning, err)
 				return err
 			}
 		}
@@ -175,7 +176,7 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 	return nil
 }
 
-func finishExtractFailed(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, apiKey string, summaries []stepSummary, reasoning string, err error) {
+func finishExtractFailed(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, secrets []string, summaries []stepSummary, reasoning string, err error) {
 	status := "error"
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		status = "cancelled"
@@ -186,7 +187,7 @@ func finishExtractFailed(ctx context.Context, st *store.Store, log *slog.Logger,
 	})
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if dbErr := st.FinishAgentRun(dbCtx, runID, status, shortError(err, apiKey), model.LongText(stepsBytes), model.TokenUsage{}); dbErr != nil {
+	if dbErr := st.FinishAgentRun(dbCtx, runID, status, shortError(err, secrets), model.LongText(stepsBytes), model.TokenUsage{}); dbErr != nil {
 		log.Warn("finish failed state_extract run error", "run_id", runID, "err", dbErr)
 	}
 }

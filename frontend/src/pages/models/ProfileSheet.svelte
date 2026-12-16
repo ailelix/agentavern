@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import Field from '../../components/Field.svelte';
 	import Modal from '../../components/Modal.svelte';
 	import Sheet from '../../components/Sheet.svelte';
@@ -29,6 +30,8 @@
 
 	let name = $state('');
 	let providerId = $state(0);
+	// Azure routes by deployment name, which only matches the catalog model ID if unchanged.
+	let isAzure = $derived(providers.find((p) => p.id === providerId)?.source === 'azure');
 	let modelId = $state('');
 	let presetId = $state<number | null>(null);
 	let tempStr = $state('');
@@ -94,12 +97,16 @@
 			stateExtractorEnabled = true;
 		}
 		showDropdown = false;
-		if (providerId > 0) {
-			void fetchModelsForProvider(providerId);
-		} else {
-			providerModels = [];
-			fallbackCatalog = false;
-		}
+		// untrack: reading providerId here would make this reset effect re-run (and snap the
+		// picker back to the first provider) whenever the user picks another provider.
+		untrack(() => {
+			if (providerId > 0) {
+				void fetchModelsForProvider(providerId);
+			} else {
+				providerModels = [];
+				fallbackCatalog = false;
+			}
+		});
 	});
 
 	async function fetchModelsForProvider(pid: number) {
@@ -287,9 +294,11 @@
 			label={t('models.model')}
 			hint={loadingModels
 				? t('models.loadingModels')
-				: fallbackCatalog
-					? t('models.modelCatalogFallback')
-					: undefined}
+				: isAzure
+					? t('models.azureDeploymentHint')
+					: fallbackCatalog
+						? t('models.modelCatalogFallback')
+						: undefined}
 		>
 			<div class="combo">
 				<input

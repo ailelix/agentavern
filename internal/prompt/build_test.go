@@ -367,9 +367,9 @@ func TestBuildAnthropicBreakpointsReplay(t *testing.T) {
 	defer srv.Close()
 
 	target := &llm.Target{
-		Type:    "anthropic",
+		Source:  model.SourceCustomAnthropic,
 		BaseURL: srv.URL,
-		APIKey:  "sk-test",
+		Secrets: model.ProviderSecrets{APIKey: "sk-test"},
 		Model:   "claude-sonnet-4",
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

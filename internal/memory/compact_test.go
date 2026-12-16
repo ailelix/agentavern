@@ -41,7 +41,11 @@ func setupMemoryTest(t *testing.T) (*store.Store, *gorm.DB, *model.Chat) {
 	}
 
 	st := store.New(db)
-	prov := &model.Provider{Name: "MemProv", Type: "openai_chat", APIKey: "sk-secret"}
+	prov := &model.Provider{
+		Name:    "MemProv",
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-secret"},
+	}
 	if err := st.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)
 	}

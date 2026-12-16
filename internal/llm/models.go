@@ -14,85 +14,99 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
-const (
-	defaultOpenAIBaseURL    = "https://api.openai.com/v1"
-	defaultAnthropicBaseURL = "https://api.anthropic.com"
-	defaultGeminiBaseURL    = "https://generativelanguage.googleapis.com"
-)
+// ErrRemoteModelListUnsupported indicates that a provider source uses catalog/manual models rather than remote listing.
+var ErrRemoteModelListUnsupported = errors.New("llm: provider does not support remote model listing")
 
 // ListModels queries the upstream provider's model listing endpoint and returns available model IDs.
-// Any returned error has p.APIKey redacted via sanitizeError.
+// Any returned error has provider secrets redacted via SanitizeError.
 func ListModels(ctx context.Context, p *model.Provider) ([]string, error) {
 	if p == nil {
 		return nil, errors.New("llm: provider is nil")
 	}
+	if !model.SourceSupportsRemoteModels(p.Source) {
+		return nil, ErrRemoteModelListUnsupported
+	}
 
+	secrets := p.Secrets.Values()
+	apiKey := p.Secrets.APIKey
 	base := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+
 	var endpoint string
-	switch p.Type {
-	case "openai_chat", "openai_responses":
+	switch p.Source {
+	case model.SourceCustomOpenAIChat, model.SourceCustomOpenAIResponses,
+		model.SourceMistral, model.SourceXAI, model.SourceDeepSeek, model.SourceGroq, model.SourceOpenRouter:
 		if base == "" {
-			base = defaultOpenAIBaseURL
+			base = model.DefaultBaseURLForSource(p.Source, p.Config)
 		}
 		endpoint = base + "/models"
-	case "anthropic":
+	case model.SourceCustomAnthropic:
 		if base == "" {
-			base = defaultAnthropicBaseURL
+			base = model.DefaultBaseURLForSource(p.Source, p.Config)
 		}
 		endpoint = base + "/v1/models"
-	case "gemini":
+	case model.SourceCustomGemini:
 		if base == "" {
-			base = defaultGeminiBaseURL
+			base = model.DefaultBaseURLForSource(p.Source, p.Config)
 		}
-		endpoint = base + "/v1beta/models?key=" + url.QueryEscape(p.APIKey)
+		endpoint = base + "/v1beta/models?key=" + url.QueryEscape(apiKey)
+	case model.SourceCohere:
+		if base == "" {
+			base = "https://api.cohere.com"
+		}
+		endpoint = base + "/v1/models?endpoint=chat"
 	default:
-		return nil, fmt.Errorf("llm: unsupported provider type %q", p.Type)
+		return nil, ErrRemoteModelListUnsupported
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, sanitizeError(err, p.APIKey)
+		return nil, SanitizeError(err, secrets...)
 	}
-	switch p.Type {
-	case "openai_chat", "openai_responses":
-		if p.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+p.APIKey)
-		}
-	case "anthropic":
-		if p.APIKey != "" {
-			req.Header.Set("x-api-key", p.APIKey)
+	switch p.Source {
+	case model.SourceCustomAnthropic:
+		if apiKey != "" {
+			req.Header.Set("x-api-key", apiKey)
 		}
 		req.Header.Set("anthropic-version", "2023-06-01")
+	case model.SourceCustomGemini:
+		// Key is passed via query string.
+	default:
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
 	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, sanitizeError(err, p.APIKey)
+		return nil, SanitizeError(err, secrets...)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, sanitizeError(err, p.APIKey)
+		return nil, SanitizeError(err, secrets...)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, sanitizeError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))), p.APIKey)
+		return nil, SanitizeError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))), secrets...)
 	}
 
-	if p.Type == "gemini" {
+	if p.Source == model.SourceCustomGemini || p.Source == model.SourceCohere {
 		var res struct {
 			Models []struct {
 				Name string `json:"name"`
 			} `json:"models"`
 		}
 		if err := json.Unmarshal(body, &res); err != nil {
-			return nil, sanitizeError(fmt.Errorf("decode gemini models: %w", err), p.APIKey)
+			return nil, SanitizeError(fmt.Errorf("decode %s models: %w", p.Source, err), secrets...)
 		}
 		out := make([]string, 0, len(res.Models))
 		seen := make(map[string]struct{}, len(res.Models))
 		for _, m := range res.Models {
-			id := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
+			id := strings.TrimSpace(m.Name)
+			if p.Source == model.SourceCustomGemini {
+				id = strings.TrimPrefix(id, "models/")
+			}
 			if id == "" {
 				continue
 			}
@@ -111,7 +125,7 @@ func ListModels(ctx context.Context, p *model.Provider) ([]string, error) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, sanitizeError(fmt.Errorf("decode models: %w", err), p.APIKey)
+		return nil, SanitizeError(fmt.Errorf("decode models: %w", err), secrets...)
 	}
 	out := make([]string, 0, len(res.Data))
 	seen := make(map[string]struct{}, len(res.Data))

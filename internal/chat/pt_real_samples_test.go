@@ -77,9 +77,9 @@ func setupRealSampleService(t *testing.T) (*Service, *store.Store, *warnRecorder
 
 	st := store.New(db)
 	prov := &model.Provider{
-		Name:   "Fake",
-		Type:   "openai_chat",
-		APIKey: "sk-sample-test",
+		Name:    "Fake",
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-sample-test"},
 	}
 	if err := st.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)

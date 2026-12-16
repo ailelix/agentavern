@@ -1,7 +1,10 @@
 package llm
 
 import (
+	"errors"
 	"slices"
+	"sort"
+	"strings"
 
 	"github.com/ailelix/AgenTavern/internal/model"
 )
@@ -17,16 +20,65 @@ type Pricing struct {
 
 // Target is the resolved, database-free LLM invocation target passed to Run and Stream.
 type Target struct {
-	Type            string // openai_chat | openai_responses | anthropic | gemini
+	Source          string
 	BaseURL         string
-	APIKey          string
+	Config          model.ProviderConfig
+	Secrets         model.ProviderSecrets
 	Model           string
 	Temperature     *float64
 	TopP            *float64
 	MaxOutputTokens *int
 	ReasoningEffort string
-	Dialect         string // "" | "deepseek"
+	Dialect         string // "" | "deepseek" (for custom_openai_chat relays)
 	Pricing         *Pricing
+}
+
+// SecretValues returns all non-empty secret strings on t for error redaction.
+func (t *Target) SecretValues() []string {
+	if t == nil {
+		return nil
+	}
+	return t.Secrets.Values()
+}
+
+// SanitizeString replaces every non-empty secret in secrets with "[REDACTED]" in msg.
+func SanitizeString(msg string, secrets ...string) string {
+	if msg == "" || len(secrets) == 0 {
+		return msg
+	}
+	filtered := make([]string, 0, len(secrets))
+	for _, s := range secrets {
+		if s != "" {
+			filtered = append(filtered, s)
+		}
+	}
+	if len(filtered) == 0 {
+		return msg
+	}
+	// Redact longer secrets first so composite secrets (e.g. ServiceAccountJSON)
+	// are replaced cleanly before any embedded substring (e.g. private_key).
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return len(filtered[i]) > len(filtered[j])
+	})
+	for _, s := range filtered {
+		if strings.Contains(msg, s) {
+			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+		}
+	}
+	return msg
+}
+
+// SanitizeError returns err with any secret values replaced by "[REDACTED]".
+func SanitizeError(err error, secrets ...string) error {
+	if err == nil || len(secrets) == 0 {
+		return err
+	}
+	orig := err.Error()
+	redacted := SanitizeString(orig, secrets...)
+	if redacted == orig {
+		return err
+	}
+	return errors.New(redacted)
 }
 
 // Resolve builds a Target from a Provider, ModelProfile, and optional CatalogModel.
@@ -35,9 +87,10 @@ func Resolve(p *model.Provider, prof *model.ModelProfile, cm *model.CatalogModel
 		return nil
 	}
 	t := &Target{
-		Type:            p.Type,
+		Source:          p.Source,
 		BaseURL:         p.BaseURL,
-		APIKey:          p.APIKey,
+		Config:          p.Config,
+		Secrets:         p.Secrets,
 		Model:           prof.ModelID,
 		Temperature:     copyFloatPtr(prof.Temperature),
 		TopP:            copyFloatPtr(prof.TopP),
@@ -47,7 +100,7 @@ func Resolve(p *model.Provider, prof *model.ModelProfile, cm *model.CatalogModel
 	if cm == nil {
 		return t
 	}
-	if cm.InterleavedField == "reasoning_content" && p.Type == "openai_chat" {
+	if cm.InterleavedField == "reasoning_content" && p.Source == model.SourceCustomOpenAIChat {
 		t.Dialect = "deepseek"
 	}
 	if !cm.Temperature {

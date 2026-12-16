@@ -87,12 +87,12 @@ func TestLiveAgentToolThenProse(t *testing.T) {
 
 	prov := &model.Provider{
 		Name:    "LiveAgent",
-		Type:    "openai_chat",
+		Source:  model.SourceCustomOpenAIChat,
 		BaseURL: baseURL,
-		APIKey:  apiKey,
+		Secrets: model.ProviderSecrets{APIKey: apiKey},
 	}
 	if os.Getenv("AGENTAVERN_LIVE_DIALECT") == "deepseek" {
-		prov.Source = "deepseek"
+		prov.Source = model.SourceDeepSeek
 	}
 	if err := st.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)

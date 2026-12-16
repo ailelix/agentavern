@@ -278,11 +278,11 @@ type Provider struct {
 	ID        uint64 `gorm:"primaryKey"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
-	Name      string `gorm:"size:255"`
-	Type      string `gorm:"size:32"` // openai_chat | openai_responses | anthropic | gemini
-	BaseURL   string `gorm:"size:512"`
-	APIKey    string `gorm:"size:512" json:"-"`
-	Source    string `gorm:"size:128"` // models.dev provider ID, "" means custom
+	Name      string          `gorm:"size:255"`
+	Source    string          `gorm:"size:64"`
+	BaseURL   string          `gorm:"size:512"`
+	Config    ProviderConfig  `gorm:"serializer:json;type:text"`
+	Secrets   ProviderSecrets `gorm:"serializer:json;type:text" json:"-"`
 }
 
 // ProviderModel is one model a provider lists (cached by "refresh"), plus the user's per-model

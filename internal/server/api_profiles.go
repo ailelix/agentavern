@@ -36,13 +36,13 @@ type profileDTO struct {
 }
 
 func (s *Server) buildProfileDTO(ctx context.Context, prof model.ModelProfile, provs map[uint64]store.ProviderView, presets map[uint64]model.Preset) profileDTO {
-	var provName, provSource string
+	var provName, catalogSource string
 	if p, ok := provs[prof.ProviderID]; ok {
 		provName = p.Name
-		provSource = p.Source
+		catalogSource = model.CatalogProviderID(p.Source, p.Config)
 	} else if p, err := s.store.GetProvider(ctx, prof.ProviderID); err == nil {
 		provName = p.Name
-		provSource = p.Source
+		catalogSource = model.CatalogProviderID(p.Source, p.Config)
 	}
 
 	var presetName string
@@ -54,7 +54,7 @@ func (s *Server) buildProfileDTO(ctx context.Context, prof model.ModelProfile, p
 		}
 	}
 
-	cm := s.effectiveModel(ctx, prof.ProviderID, provSource, prof.ModelID)
+	cm := s.effectiveModel(ctx, prof.ProviderID, catalogSource, prof.ModelID)
 
 	return profileDTO{
 		ID:                    prof.ID,

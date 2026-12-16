@@ -654,10 +654,8 @@ func (s *Server) sanitizeServerError(err error) string {
 	msg := err.Error()
 	dbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if keys, lErr := s.store.ListProviderKeys(dbCtx); lErr == nil {
-		for _, k := range keys {
-			msg = sanitizeSecretText(msg, k)
-		}
+	if secrets, lErr := s.store.ListProviderSecrets(dbCtx); lErr == nil {
+		msg = llm.SanitizeString(msg, secrets...)
 	}
 	return msg
 }

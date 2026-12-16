@@ -47,7 +47,7 @@ func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 	case errors.Is(err, chat.ErrNoProfile):
 		writeErr(c, http.StatusConflict, CodeNoProfile, "尚未配置模型方案，请先添加并设为默认方案")
 	case errors.Is(err, store.ErrKeyRequiredForURLChange):
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "修改 Base URL 时必须重新填写 API Key")
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "修改端点地址或切换来源/站点/认证方式时必须重新填写凭据")
 	case errors.Is(err, store.ErrProviderInUse):
 		writeErr(c, http.StatusConflict, CodeConflict, "仍有模型方案在使用该供应商，无法删除")
 	case errors.Is(err, store.ErrDeleteBuiltinPreset):

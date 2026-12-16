@@ -46,9 +46,9 @@ func seedCompatCharacterAndChat(t *testing.T, env *testEnv) (uint64, uint64, []u
 
 	prov := &model.Provider{
 		Name:    "test-prov",
-		Type:    "openai_chat",
+		Source:  model.SourceCustomOpenAIChat,
 		BaseURL: "http://localhost/mock",
-		APIKey:  "dummy",
+		Secrets: model.ProviderSecrets{APIKey: "dummy"},
 	}
 	if err := env.store.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)

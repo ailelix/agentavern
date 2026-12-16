@@ -53,7 +53,11 @@ func setupTurnTest(t *testing.T) (*store.Store, *gorm.DB, *model.Character, []mo
 	if err := st.CreateChat(ctx, chat); err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
-	target := &llm.Target{Type: "openai_chat", APIKey: "sk-test", Model: "gpt-test"}
+	target := &llm.Target{
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-test"},
+		Model:   "gpt-test",
+	}
 	return st, db, g.Character, g.LoreEntries, chat, target
 }
 

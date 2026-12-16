@@ -14,7 +14,7 @@ func TestBranchChatCopiesPath(t *testing.T) {
 	ctx := context.Background()
 	s, db := openTestStore(t)
 
-	prov := &model.Provider{Name: "P", Type: "openai_chat", APIKey: "sk-1"}
+	prov := &model.Provider{Name: "P", Source: model.SourceCustomOpenAIChat, Secrets: model.ProviderSecrets{APIKey: "sk-1"}}
 	_ = s.CreateProvider(ctx, prov)
 	prof := &model.ModelProfile{Name: "Prof", ProviderID: prov.ID, ModelID: "gpt-test"}
 	_ = s.CreateProfile(ctx, prof)

@@ -89,9 +89,9 @@ func TestLiveCacheHit(t *testing.T) {
 
 	prov := &model.Provider{
 		Name:    "Live",
-		Type:    "openai_chat",
+		Source:  model.SourceCustomOpenAIChat,
 		BaseURL: baseURL,
-		APIKey:  apiKey,
+		Secrets: model.ProviderSecrets{APIKey: apiKey},
 	}
 	if err := st.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)

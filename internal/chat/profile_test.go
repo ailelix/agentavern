@@ -38,7 +38,11 @@ func TestProfileResolution(t *testing.T) {
 	}
 
 	// Create provider + two profiles (defProf becomes default automatically, chatProf is chat-specific).
-	prov := &model.Provider{Name: "P", Type: "openai_chat", APIKey: "sk-1"}
+	prov := &model.Provider{
+		Name:    "P",
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-1"},
+	}
 	if err := st.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)
 	}

@@ -162,6 +162,45 @@ func TestLookupPrefersSource(t *testing.T) {
 	}
 }
 
+func TestListByProvider(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	cost1 := 1.5
+	err := st.ReplaceCatalog(ctx, []model.CatalogModel{
+		{ProviderID: "mistral", ModelID: "mistral-small", Name: "Small", Context: 32000, Output: 4096, ReasoningOptions: []string{"low", "high"}, CostInput: &cost1},
+		{ProviderID: "openai", ModelID: "gpt-4o", Name: "GPT-4o", Context: 128000, Output: 16384},
+		{ProviderID: "mistral", ModelID: "mistral-large", Name: "Large", Context: 128000, Output: 8192},
+	})
+	if err != nil {
+		t.Fatalf("ReplaceCatalog: %v", err)
+	}
+
+	svc := New(st, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	got := svc.ListByProvider("mistral")
+	if len(got) != 2 {
+		t.Fatalf("expected 2 mistral models, got %d", len(got))
+	}
+	if got[0].ModelID != "mistral-large" || got[1].ModelID != "mistral-small" {
+		t.Fatalf("expected sorted ModelIDs [mistral-large mistral-small], got [%s %s]", got[0].ModelID, got[1].ModelID)
+	}
+
+	// Mutating returned slice/element must not corrupt service state.
+	got[1].Name = "Corrupted"
+	got[1].ReasoningOptions[0] = "corrupted"
+	*got[1].CostInput = 999.0
+
+	again := svc.ListByProvider("mistral")
+	if again[1].Name != "Small" || again[1].ReasoningOptions[0] != "low" || *again[1].CostInput != 1.5 {
+		t.Fatalf("service state was mutated via returned clone: %+v", again[1])
+	}
+
+	unknown := svc.ListByProvider("no-such-provider")
+	if len(unknown) != 0 || unknown == nil {
+		t.Fatalf("expected non-nil empty slice for unknown provider, got %#v", unknown)
+	}
+}
+
 func TestRefreshFallsBackAndKeepsData(t *testing.T) {
 	ctx := context.Background()
 	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))

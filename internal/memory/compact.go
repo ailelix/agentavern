@@ -301,6 +301,7 @@ func (c *Compactor) runStructuredMemoryLLM(
 		},
 	}
 
+	secrets := target.SecretValues()
 	var totalUsage model.TokenUsage
 	attempts := 0
 	for attempt := 0; attempt < 2; attempt++ {
@@ -308,8 +309,8 @@ func (c *Compactor) runStructuredMemoryLLM(
 		reply, usage, callErr := c.invokeOnce(ctx, target, req)
 		totalUsage = addTokenUsage(totalUsage, usage)
 		if callErr != nil {
-			c.finishFailedRun(run.ID, target.APIKey, attempts, callErr)
-			return Document{}, totalUsage, sanitizeError(callErr, target.APIKey)
+			c.finishFailedRun(run.ID, secrets, attempts, callErr)
+			return Document{}, totalUsage, llm.SanitizeError(callErr, secrets...)
 		}
 
 		doc, parseErr := parseMemoryDocument(reply)
@@ -334,7 +335,7 @@ func (c *Compactor) runStructuredMemoryLLM(
 			continue
 		}
 
-		c.finishFailedRun(run.ID, target.APIKey, attempts, parseErr)
+		c.finishFailedRun(run.ID, secrets, attempts, parseErr)
 		return Document{}, totalUsage, parseErr
 	}
 
@@ -370,11 +371,11 @@ func (c *Compactor) invokeOnce(ctx context.Context, target *llm.Target, req llm.
 	return text.String(), usage, nil
 }
 
-func (c *Compactor) finishFailedRun(runID uint64, apiKey string, attempts int, err error) {
+func (c *Compactor) finishFailedRun(runID uint64, secrets []string, attempts int, err error) {
 	stepsJSON, _ := json.Marshal(struct {
 		Attempts int `json:"attempts"`
 	}{Attempts: attempts})
-	msg := sanitizeError(err, apiKey).Error()
+	msg := llm.SanitizeError(err, secrets...).Error()
 	if len(msg) > 200 {
 		msg = msg[:200]
 	}
@@ -525,15 +526,4 @@ func addTokenUsage(a, b model.TokenUsage) model.TokenUsage {
 		CacheWrite: a.CacheWrite + b.CacheWrite,
 		Reasoning:  a.Reasoning + b.Reasoning,
 	}
-}
-
-func sanitizeError(err error, apiKey string) error {
-	if err == nil || apiKey == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, apiKey) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
 }

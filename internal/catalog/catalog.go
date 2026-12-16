@@ -371,6 +371,9 @@ var homeProviders = []struct{ prefix, provider string }{
 	{"kimi", "moonshotai"},
 	{"glm", "zhipuai"},
 	{"mistral", "mistral"},
+	{"minimax", "minimax"},
+	{"codex", "openai"},
+	{"chatgpt", "openai"},
 }
 
 func homeProvider(modelID string) string {
@@ -381,6 +384,23 @@ func homeProvider(modelID string) string {
 		}
 	}
 	return ""
+}
+
+// ListByProvider returns cloned catalog entries for providerID sorted by ModelID.
+func (s *Service) ListByProvider(providerID string) []model.CatalogModel {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := []model.CatalogModel{}
+	for _, m := range s.all {
+		if m.ProviderID == providerID {
+			out = append(out, cloneCatalogModel(m))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ModelID < out[j].ModelID
+	})
+	return out
 }
 
 // Search performs a case-insensitive substring search over catalog models, returning at most limit entries.

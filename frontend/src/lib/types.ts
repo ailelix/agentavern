@@ -281,17 +281,54 @@ export interface Persona {
 	is_default: boolean;
 }
 
-export type ProviderType = 'openai_chat' | 'openai_responses' | 'anthropic' | 'gemini';
+export type ProviderSource =
+	| 'custom_openai_chat'
+	| 'custom_openai_responses'
+	| 'custom_anthropic'
+	| 'custom_gemini'
+	| 'bedrock'
+	| 'azure'
+	| 'vertex'
+	| 'mistral'
+	| 'xai'
+	| 'deepseek'
+	| 'minimax'
+	| 'cohere'
+	| 'groq'
+	| 'perplexity'
+	| 'openrouter'
+	| 'cloudflare';
+
+export interface ProviderConfig {
+	station?: 'intl' | 'cn' | string;
+	region?: string;
+	auth_mode?: string;
+	access_key_id?: string;
+	deployment_urls?: boolean;
+	api_version?: string;
+	project?: string;
+	location?: string;
+	account_id?: string;
+}
+
+export interface ProviderSecretsInput {
+	api_key?: string;
+	secret_access_key?: string;
+	session_token?: string;
+	bearer_token?: string;
+	service_account_json?: string;
+}
 
 export interface Provider {
 	id: number;
 	created_at: string;
 	updated_at: string;
 	name: string;
-	type: ProviderType;
+	source: ProviderSource;
 	base_url: string;
-	source: string;
-	has_key: boolean;
+	config: ProviderConfig;
+	has_secrets: boolean;
+	secret_fields: string[];
 }
 
 export interface CatalogModel {

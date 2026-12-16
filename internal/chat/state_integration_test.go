@@ -41,8 +41,16 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 	}
 
 	st := store.New(db)
-	mainProv := &model.Provider{Name: "MainProv", Type: "openai_chat", APIKey: "sk-main"}
-	bgProv := &model.Provider{Name: "BGProv", Type: "openai_chat", APIKey: "sk-bg"}
+	mainProv := &model.Provider{
+		Name:    "MainProv",
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-main"},
+	}
+	bgProv := &model.Provider{
+		Name:    "BGProv",
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-bg"},
+	}
 	if err := st.CreateProvider(ctx, mainProv); err != nil {
 		t.Fatalf("CreateProvider main: %v", err)
 	}

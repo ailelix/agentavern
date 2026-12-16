@@ -40,7 +40,11 @@ func setupChatTest(t *testing.T) (*Service, *store.Store, *gorm.DB, uint64) {
 	}
 
 	st := store.New(db)
-	prov := &model.Provider{Name: "FakeProv", Type: "openai_chat", APIKey: "sk-never-leak"}
+	prov := &model.Provider{
+		Name:    "FakeProv",
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-never-leak"},
+	}
 	if err := st.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)
 	}

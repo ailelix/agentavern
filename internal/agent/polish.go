@@ -159,9 +159,10 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
 	defer cancel()
 
+	secrets := in.Target.SecretValues()
 	evCh, err := runFn(streamCtx, in.Target, built.Request, tb.DraftTools(), polishMaxSteps, "auto")
 	if err != nil {
-		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, "", err, emit)
+		finishFailedPolish(ctx, in.Store, log, run.ID, secrets, original, edits, "", err, emit)
 		return
 	}
 
@@ -170,11 +171,11 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		forwardTool: true,
 	})
 	if err != nil {
-		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, res.reasoning, err, emit)
+		finishFailedPolish(ctx, in.Store, log, run.ID, secrets, original, edits, res.reasoning, err, emit)
 		return
 	}
 	if ctx.Err() != nil {
-		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, res.reasoning, ctx.Err(), emit)
+		finishFailedPolish(ctx, in.Store, log, run.ID, secrets, original, edits, res.reasoning, ctx.Err(), emit)
 		return
 	}
 
@@ -187,7 +188,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	storedContent := prompt.ApplyScripts(aiRules, draft, 0, in.Macros)
 
 	if err := in.Store.UpdateMessageContent(ctx, in.TargetMsg.ID, model.LongText(storedContent)); err != nil {
-		finishFailedPolish(ctx, in.Store, log, run.ID, in.Target.APIKey, original, edits, res.reasoning, err, emit)
+		finishFailedPolish(ctx, in.Store, log, run.ID, secrets, original, edits, res.reasoning, err, emit)
 		return
 	}
 
@@ -218,7 +219,7 @@ func isFullRewrite(final, original string) bool {
 	return float64(utf8.RuneCountInString(final)) >= rewriteMinRatio*float64(utf8.RuneCountInString(original))
 }
 
-func finishFailedPolish(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, apiKey, original string, edits []polishEdit, reasoning string, err error, emit func(Event)) {
+func finishFailedPolish(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, secrets []string, original string, edits []polishEdit, reasoning string, err error, emit func(Event)) {
 	status := "error"
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		status = "cancelled"
@@ -228,12 +229,12 @@ func finishFailedPolish(ctx context.Context, st *store.Store, log *slog.Logger, 
 		Edits:     edits,
 		Reasoning: reasoning,
 	})
-	errMsg := shortError(err, apiKey)
+	errMsg := shortError(err, secrets)
 
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if dbErr := st.FinishAgentRun(dbCtx, runID, status, errMsg, model.LongText(stepsBytes), model.TokenUsage{}); dbErr != nil {
 		log.Warn("finish failed polish run error", "run_id", runID, "err", dbErr)
 	}
-	emit(Event{Kind: "error", Err: sanitizeError(err, apiKey)})
+	emit(Event{Kind: "error", Err: llm.SanitizeError(err, secrets...)})
 }

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -10,44 +12,49 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
-// ErrKeyRequiredForURLChange enforces ADR 0001: changing BaseURL requires re-supplying APIKey.
+// ErrKeyRequiredForURLChange enforces ADR 0001: changing BaseURL or security-sensitive source/config requires re-supplying credentials.
 var ErrKeyRequiredForURLChange = errors.New("api key is required when changing base url")
 
 // ErrProviderInUse indicates a provider cannot be deleted while referenced by model profiles.
 var ErrProviderInUse = errors.New("provider is referenced by one or more model profiles")
 
-// ProviderView is the public provider representation that never exposes APIKey.
+// ProviderView is the public provider representation that never exposes secrets.
 type ProviderView struct {
-	ID        uint64    `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Name      string    `json:"name"`
-	Type      string    `json:"type"`
-	BaseURL   string    `json:"base_url"`
-	Source    string    `json:"source"`
-	HasKey    bool      `json:"has_key"`
+	ID           uint64               `json:"id"`
+	CreatedAt    time.Time            `json:"created_at"`
+	UpdatedAt    time.Time            `json:"updated_at"`
+	Name         string               `json:"name"`
+	Source       string               `json:"source"`
+	BaseURL      string               `json:"base_url"`
+	Config       model.ProviderConfig `json:"config"`
+	HasSecrets   bool                 `json:"has_secrets"`
+	SecretFields []string             `json:"secret_fields"`
 }
 
 func toProviderView(p model.Provider) ProviderView {
 	return ProviderView{
-		ID:        p.ID,
-		CreatedAt: p.CreatedAt,
-		UpdatedAt: p.UpdatedAt,
-		Name:      p.Name,
-		Type:      p.Type,
-		BaseURL:   p.BaseURL,
-		Source:    p.Source,
-		HasKey:    p.APIKey != "",
+		ID:           p.ID,
+		CreatedAt:    p.CreatedAt,
+		UpdatedAt:    p.UpdatedAt,
+		Name:         p.Name,
+		Source:       p.Source,
+		BaseURL:      p.BaseURL,
+		Config:       p.Config,
+		HasSecrets:   p.Secrets.HasAny(),
+		SecretFields: p.Secrets.SecretFields(),
 	}
 }
 
 // ProviderPatch specifies partial updates to a Provider.
 type ProviderPatch struct {
 	Name    *string
-	Type    *string
-	BaseURL *string
-	APIKey  *string
 	Source  *string
+	BaseURL *string
+	Config  *model.ProviderConfig
+	Secrets *model.ProviderSecrets
+	// ClearSecrets names secret fields to empty after Secrets is applied. Callers must only pass
+	// fields from model.ClearableSecretFields; clearing the key also satisfies the re-supply rule.
+	ClearSecrets []string
 }
 
 // CreateProvider persists a new LLM provider.
@@ -55,7 +62,7 @@ func (s *Store) CreateProvider(ctx context.Context, p *model.Provider) error {
 	return s.db.WithContext(ctx).Create(p).Error
 }
 
-// GetProvider returns a public ProviderView without the APIKey.
+// GetProvider returns a public ProviderView without secrets.
 func (s *Store) GetProvider(ctx context.Context, id uint64) (*ProviderView, error) {
 	var p model.Provider
 	if err := s.db.WithContext(ctx).First(&p, id).Error; err != nil {
@@ -65,7 +72,7 @@ func (s *Store) GetProvider(ctx context.Context, id uint64) (*ProviderView, erro
 	return &v, nil
 }
 
-// ProviderWithKey returns the Provider including its APIKey.
+// ProviderWithKey returns the Provider including its Secrets.
 // 只供后端 LLM 层使用，任何返回给前端的数据都不能经过它。
 func (s *Store) ProviderWithKey(ctx context.Context, id uint64) (*model.Provider, error) {
 	var p model.Provider
@@ -75,7 +82,7 @@ func (s *Store) ProviderWithKey(ctx context.Context, id uint64) (*model.Provider
 	return &p, nil
 }
 
-// ListProviders returns all providers as ProviderView entries without API keys.
+// ListProviders returns all providers as ProviderView entries without secrets.
 func (s *Store) ListProviders(ctx context.Context) ([]ProviderView, error) {
 	var rows []model.Provider
 	if err := s.db.WithContext(ctx).Order("id asc").Find(&rows).Error; err != nil {
@@ -88,17 +95,73 @@ func (s *Store) ListProviders(ctx context.Context) ([]ProviderView, error) {
 	return views, nil
 }
 
-// ListProviderKeys returns all non-empty provider API keys for server-side error redaction only.
-func (s *Store) ListProviderKeys(ctx context.Context) ([]string, error) {
-	var keys []string
-	err := s.db.WithContext(ctx).
-		Model(&model.Provider{}).
-		Where("api_key <> ''").
-		Pluck("api_key", &keys).Error
-	return keys, err
+// ListProviderSecrets returns all deduplicated non-empty provider secret strings for server-side error redaction only.
+func (s *Store) ListProviderSecrets(ctx context.Context) ([]string, error) {
+	var rows []model.Provider
+	if err := s.db.WithContext(ctx).Select("secrets").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	for _, p := range rows {
+		for _, v := range p.Secrets.Values() {
+			if v == "" {
+				continue
+			}
+			if _, ok := seen[v]; ok {
+				continue
+			}
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out, nil
 }
 
-// UpdateProvider updates a provider, rejecting BaseURL changes that omit a new APIKey.
+func hasRequiredSecrets(source string, cfg model.ProviderConfig, sec *model.ProviderSecrets) (needsSecret bool, provided bool) {
+	switch source {
+	case model.SourceVertex:
+		if model.NormalizeVertexAuthMode(cfg.AuthMode) == "adc" {
+			return false, true
+		}
+		return true, sec != nil && strings.TrimSpace(sec.ServiceAccountJSON) != ""
+	case model.SourceBedrock:
+		if model.NormalizeBedrockAuthMode(cfg.AuthMode) == "bearer" {
+			return true, sec != nil && sec.BearerToken != ""
+		}
+		return true, sec != nil && sec.SecretAccessKey != ""
+	default:
+		return true, sec != nil && sec.APIKey != ""
+	}
+}
+
+func filterSecretsForSource(source string, cfg model.ProviderConfig, sec model.ProviderSecrets) model.ProviderSecrets {
+	switch source {
+	case model.SourceVertex:
+		if model.NormalizeVertexAuthMode(cfg.AuthMode) == "adc" {
+			return model.ProviderSecrets{}
+		}
+		return model.ProviderSecrets{
+			ServiceAccountJSON: sec.ServiceAccountJSON,
+		}
+	case model.SourceBedrock:
+		if model.NormalizeBedrockAuthMode(cfg.AuthMode) == "bearer" {
+			return model.ProviderSecrets{
+				BearerToken: sec.BearerToken,
+			}
+		}
+		return model.ProviderSecrets{
+			SecretAccessKey: sec.SecretAccessKey,
+			SessionToken:    sec.SessionToken,
+		}
+	default:
+		return model.ProviderSecrets{
+			APIKey: sec.APIKey,
+		}
+	}
+}
+
+// UpdateProvider updates a provider, enforcing credential re-supply on security-sensitive changes.
 func (s *Store) UpdateProvider(ctx context.Context, id uint64, patch ProviderPatch) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var p model.Provider
@@ -106,27 +169,73 @@ func (s *Store) UpdateProvider(ctx context.Context, id uint64, patch ProviderPat
 			return err
 		}
 
-		if patch.BaseURL != nil && *patch.BaseURL != p.BaseURL {
-			if patch.APIKey == nil || *patch.APIKey == "" {
-				return ErrKeyRequiredForURLChange
+		nextSource := p.Source
+		if patch.Source != nil {
+			nextSource = *patch.Source
+		}
+		nextBaseURL := p.BaseURL
+		if patch.BaseURL != nil {
+			nextBaseURL = *patch.BaseURL
+		}
+		nextConfig := p.Config
+		if patch.Config != nil {
+			nextConfig = *patch.Config
+		}
+
+		sourceChanged := nextSource != p.Source
+		urlChanged := nextBaseURL != p.BaseURL
+		stationChanged := nextSource == model.SourceMiniMax &&
+			model.NormalizeMiniMaxStation(nextConfig.Station) != model.NormalizeMiniMaxStation(p.Config.Station)
+		authModeChanged := (nextSource == model.SourceBedrock && model.NormalizeBedrockAuthMode(nextConfig.AuthMode) != model.NormalizeBedrockAuthMode(p.Config.AuthMode)) ||
+			(nextSource == model.SourceVertex && model.NormalizeVertexAuthMode(nextConfig.AuthMode) != model.NormalizeVertexAuthMode(p.Config.AuthMode))
+		sensitiveChanged := sourceChanged || urlChanged || stationChanged || authModeChanged
+
+		if sensitiveChanged {
+			needsSecret, provided := hasRequiredSecrets(nextSource, nextConfig, patch.Secrets)
+			// Explicitly dropping the key (keyless relay) is a deliberate answer, not an omission.
+			if slices.Contains(patch.ClearSecrets, "api_key") && model.IsCustomProviderSource(nextSource) {
+				provided = true
 			}
+			if needsSecret {
+				if (p.Secrets.HasAny() || authModeChanged || (sourceChanged && !model.IsCustomProviderSource(nextSource))) && !provided {
+					return ErrKeyRequiredForURLChange
+				}
+			}
+			if patch.Secrets != nil {
+				p.Secrets = filterSecretsForSource(nextSource, nextConfig, *patch.Secrets)
+			} else {
+				p.Secrets = model.ProviderSecrets{}
+			}
+		} else if patch.Secrets != nil {
+			merged := p.Secrets
+			if patch.Secrets.APIKey != "" {
+				merged.APIKey = patch.Secrets.APIKey
+			}
+			if patch.Secrets.SecretAccessKey != "" {
+				merged.SecretAccessKey = patch.Secrets.SecretAccessKey
+			}
+			if patch.Secrets.SessionToken != "" {
+				merged.SessionToken = patch.Secrets.SessionToken
+			}
+			if patch.Secrets.BearerToken != "" {
+				merged.BearerToken = patch.Secrets.BearerToken
+			}
+			if patch.Secrets.ServiceAccountJSON != "" {
+				merged.ServiceAccountJSON = patch.Secrets.ServiceAccountJSON
+			}
+			p.Secrets = filterSecretsForSource(nextSource, nextConfig, merged)
+		}
+
+		for _, f := range patch.ClearSecrets {
+			p.Secrets.Clear(f)
 		}
 
 		if patch.Name != nil {
 			p.Name = *patch.Name
 		}
-		if patch.Type != nil {
-			p.Type = *patch.Type
-		}
-		if patch.BaseURL != nil {
-			p.BaseURL = *patch.BaseURL
-		}
-		if patch.APIKey != nil {
-			p.APIKey = *patch.APIKey
-		}
-		if patch.Source != nil {
-			p.Source = *patch.Source
-		}
+		p.Source = nextSource
+		p.BaseURL = nextBaseURL
+		p.Config = nextConfig
 		return tx.Save(&p).Error
 	})
 }

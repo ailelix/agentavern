@@ -25,6 +25,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/catalog"
 	"github.com/ailelix/AgenTavern/internal/chat"
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/jobs"
@@ -269,31 +270,34 @@ func TestProviderAPIKeyRules(t *testing.T) {
 
 	code, createRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
 		"name":     "TestProvider",
-		"type":     "openai_chat",
+		"source":   model.SourceCustomOpenAIChat,
 		"base_url": fakeLLM.URL,
-		"api_key":  secretKey,
-		"source":   "openai",
+		"secrets": map[string]any{
+			"api_key": secretKey,
+		},
 	})
 	if code != http.StatusCreated {
 		t.Fatalf("create provider status = %d: %s", code, createRaw)
 	}
-	if strings.Contains(string(createRaw), secretKey) || strings.Contains(string(createRaw), "api_key") {
+	if strings.Contains(string(createRaw), secretKey) || strings.Contains(string(createRaw), `"secrets"`) {
 		t.Fatalf("secret key leaked in create response: %s", createRaw)
 	}
 	var created struct {
-		ID     uint64 `json:"id"`
-		HasKey bool   `json:"has_key"`
+		ID           uint64   `json:"id"`
+		Source       string   `json:"source"`
+		HasSecrets   bool     `json:"has_secrets"`
+		SecretFields []string `json:"secret_fields"`
 	}
-	if err := json.Unmarshal(createRaw, &created); err != nil || !created.HasKey {
-		t.Fatalf("expected has_key=true, got %s", createRaw)
+	if err := json.Unmarshal(createRaw, &created); err != nil || !created.HasSecrets || created.Source != model.SourceCustomOpenAIChat || len(created.SecretFields) != 1 || created.SecretFields[0] != "api_key" {
+		t.Fatalf("expected has_secrets=true and secret_fields=[api_key], got %s", createRaw)
 	}
 
-	// List must not contain the raw API key.
+	// List must not contain the raw API key or secrets object.
 	code, listRaw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/providers", nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/providers status = %d: %s", code, listRaw)
 	}
-	if strings.Contains(string(listRaw), secretKey) || strings.Contains(string(listRaw), "api_key") {
+	if strings.Contains(string(listRaw), secretKey) || strings.Contains(string(listRaw), `"secrets"`) {
 		t.Fatalf("secret key leaked in list response: %s", listRaw)
 	}
 
@@ -373,7 +377,7 @@ func TestFirstProfileBecomesDefault(t *testing.T) {
 		t.Fatalf("CreatePreset writing: %v", err)
 	}
 
-	prov := &model.Provider{Name: "P", Type: "openai_chat", APIKey: "sk-1"}
+	prov := &model.Provider{Name: "P", Source: model.SourceCustomOpenAIChat, Secrets: model.ProviderSecrets{APIKey: "sk-1"}}
 	if err := env.store.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)
 	}
@@ -568,7 +572,7 @@ func TestSwipeOnlyLast(t *testing.T) {
 	env := setupTestServer(t, "")
 	ctx := context.Background()
 
-	prov := &model.Provider{Name: "FakeProv", Type: "openai_chat", APIKey: "sk-fake"}
+	prov := &model.Provider{Name: "FakeProv", Source: model.SourceCustomOpenAIChat, Secrets: model.ProviderSecrets{APIKey: "sk-fake"}}
 	_ = env.store.CreateProvider(ctx, prov)
 	prof := &model.ModelProfile{Name: "Fake", ProviderID: prov.ID, ModelID: "gpt-fake"}
 	_ = env.store.CreateProfile(ctx, prof)
@@ -673,7 +677,7 @@ func TestSendSSEReplayAndConcurrentBusy(t *testing.T) {
 	env := setupTestServer(t, "")
 	ctx := context.Background()
 
-	prov := &model.Provider{Name: "FakeProv", Type: "openai_chat", APIKey: "sk-fake"}
+	prov := &model.Provider{Name: "FakeProv", Source: model.SourceCustomOpenAIChat, Secrets: model.ProviderSecrets{APIKey: "sk-fake"}}
 	if err := env.store.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)
 	}
@@ -907,7 +911,7 @@ func TestSwipeSelectAndEditMemoryInvalidation(t *testing.T) {
 	env := setupTestServer(t, "")
 	ctx := context.Background()
 
-	prov := &model.Provider{Name: "FakeProv", Type: "openai_chat", APIKey: "sk-fake"}
+	prov := &model.Provider{Name: "FakeProv", Source: model.SourceCustomOpenAIChat, Secrets: model.ProviderSecrets{APIKey: "sk-fake"}}
 	if err := env.store.CreateProvider(ctx, prov); err != nil {
 		t.Fatalf("CreateProvider: %v", err)
 	}
@@ -1431,5 +1435,567 @@ func TestNewChatGreetingsSwipeOnFloorZero(t *testing.T) {
 	swiped := decode(raw)
 	if len(swiped.Messages) != 1 || swiped.Messages[0].Content != "Yo" || swiped.Messages[0].Swipe.Index != 2 {
 		t.Fatalf("after swipe expected alt greeting 2/2, got %+v", swiped.Messages)
+	}
+}
+
+func TestProviderSourcesValidationAndSecurity(t *testing.T) {
+	env := setupTestServer(t, "")
+
+	type provResp struct {
+		ID           uint64               `json:"id"`
+		Name         string               `json:"name"`
+		Source       string               `json:"source"`
+		BaseURL      string               `json:"base_url"`
+		Config       model.ProviderConfig `json:"config"`
+		HasSecrets   bool                 `json:"has_secrets"`
+		SecretFields []string             `json:"secret_fields"`
+	}
+
+	// 1. Single-key named source (deepseek): succeeds without base_url; rejects non-empty base_url on create and patch.
+	code, raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":     "DS-Bad",
+		"source":   model.SourceDeepSeek,
+		"base_url": "https://evil.example.com",
+		"secrets":  map[string]any{"api_key": "sk-ds-1"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("deepseek with base_url status = %d, want 400: %s", code, raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":    "DS",
+		"source":  model.SourceDeepSeek,
+		"secrets": map[string]any{"api_key": "sk-ds-1"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("deepseek create status = %d: %s", code, raw)
+	}
+	var ds provResp
+	_ = json.Unmarshal(raw, &ds)
+	if !ds.HasSecrets || ds.BaseURL != "" || len(ds.SecretFields) != 1 || ds.SecretFields[0] != "api_key" {
+		t.Fatalf("unexpected deepseek view: %s", raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, ds.ID), map[string]any{
+		"base_url": "https://evil.example.com",
+		"secrets":  map[string]any{"api_key": "sk-ds-2"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("deepseek patch base_url status = %d, want 400: %s", code, raw)
+	}
+
+	// 2. MiniMax: create station="cn", PATCH switching to "intl" without new api_key -> 400, with new api_key -> 200.
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":    "MM",
+		"source":  model.SourceMiniMax,
+		"config":  map[string]any{"station": "cn"},
+		"secrets": map[string]any{"api_key": "sk-mm-cn"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("minimax create status = %d: %s", code, raw)
+	}
+	var mm provResp
+	_ = json.Unmarshal(raw, &mm)
+	if mm.Config.Station != "cn" || !mm.HasSecrets {
+		t.Fatalf("unexpected minimax create: %s", raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, mm.ID), map[string]any{
+		"config": map[string]any{"station": "intl"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("minimax station switch without key status = %d, want 400: %s", code, raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, mm.ID), map[string]any{
+		"config":  map[string]any{"station": "intl"},
+		"secrets": map[string]any{"api_key": "sk-mm-intl"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("minimax station switch with key status = %d: %s", code, raw)
+	}
+	_ = json.Unmarshal(raw, &mm)
+	if mm.Config.Station != "intl" || !mm.HasSecrets {
+		t.Fatalf("unexpected minimax after switch: %s", raw)
+	}
+
+	// 3. AWS Bedrock: IAM + Bearer, no secret leaks in GET /api/providers.
+	iamSec := "bedrock-iam-secret-xyz"
+	iamSess := "bedrock-iam-session-xyz"
+	bearerTok := "bedrock-bearer-tok-xyz"
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":   "Bedrock-IAM",
+		"source": model.SourceBedrock,
+		"config": map[string]any{
+			"region":        "us-west-2",
+			"auth_mode":     "iam",
+			"access_key_id": "AKIAEXAMPLE",
+		},
+		"secrets": map[string]any{
+			"secret_access_key": iamSec,
+			"session_token":     iamSess,
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("bedrock IAM create status = %d: %s", code, raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":   "Bedrock-Bearer",
+		"source": model.SourceBedrock,
+		"config": map[string]any{
+			"auth_mode": "bearer",
+		},
+		"secrets": map[string]any{
+			"bearer_token": bearerTok,
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("bedrock Bearer create status = %d: %s", code, raw)
+	}
+
+	code, listRaw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/providers", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/providers status = %d: %s", code, listRaw)
+	}
+	listText := string(listRaw)
+	for _, secret := range []string{iamSec, iamSess, bearerTok, `"secrets"`} {
+		if strings.Contains(listText, secret) {
+			t.Fatalf("secret %q leaked in GET /api/providers: %s", secret, listText)
+		}
+	}
+	var allProvs []provResp
+	_ = json.Unmarshal(listRaw, &allProvs)
+	byName := map[string]provResp{}
+	for _, p := range allProvs {
+		byName[p.Name] = p
+	}
+	if p := byName["Bedrock-IAM"]; !p.HasSecrets || p.Config.Region != "us-west-2" ||
+		strings.Join(p.SecretFields, ",") != "secret_access_key,session_token" {
+		t.Fatalf("unexpected Bedrock-IAM view: %+v", p)
+	}
+	if p := byName["Bedrock-Bearer"]; !p.HasSecrets || p.Config.Region != "us-east-1" ||
+		strings.Join(p.SecretFields, ",") != "bearer_token" {
+		t.Fatalf("unexpected Bedrock-Bearer view: %+v", p)
+	}
+
+	// 4. Vertex AI: invalid JSON / external_account -> 400; valid service_account -> 201 (no leak); adc -> has_secrets=false.
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":    "Vtx-BadJSON",
+		"source":  model.SourceVertex,
+		"config":  map[string]any{"project": "proj-1", "auth_mode": "service_account"},
+		"secrets": map[string]any{"service_account_json": "{not-json"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("vertex invalid JSON status = %d, want 400: %s", code, raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":    "Vtx-ExtAcct",
+		"source":  model.SourceVertex,
+		"config":  map[string]any{"project": "proj-1", "auth_mode": "service_account"},
+		"secrets": map[string]any{"service_account_json": `{"type":"external_account","token":"secret"}`},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("vertex external_account status = %d, want 400: %s", code, raw)
+	}
+
+	saPrivateKey := "PRIVATE-KEY-DO-NOT-LEAK"
+	saJSON := fmt.Sprintf(`{"type":"service_account","project_id":"proj-1","private_key":%q}`, saPrivateKey)
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":    "Vtx-SA",
+		"source":  model.SourceVertex,
+		"config":  map[string]any{"project": "proj-1", "auth_mode": "service_account"},
+		"secrets": map[string]any{"service_account_json": saJSON},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("vertex SA create status = %d: %s", code, raw)
+	}
+	if strings.Contains(string(raw), saPrivateKey) || strings.Contains(string(raw), `"secrets"`) {
+		t.Fatalf("vertex SA secret leaked: %s", raw)
+	}
+	var vtxSA provResp
+	_ = json.Unmarshal(raw, &vtxSA)
+	if !vtxSA.HasSecrets || vtxSA.Config.Location != "us-central1" ||
+		strings.Join(vtxSA.SecretFields, ",") != "service_account_json" {
+		t.Fatalf("unexpected vertex SA view: %s", raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":   "Vtx-ADC",
+		"source": model.SourceVertex,
+		"config": map[string]any{"project": "proj-2", "location": "europe-west1", "auth_mode": "adc"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("vertex ADC create status = %d: %s", code, raw)
+	}
+	var vtxADC provResp
+	_ = json.Unmarshal(raw, &vtxADC)
+	if vtxADC.HasSecrets || len(vtxADC.SecretFields) != 0 || vtxADC.Config.AuthMode != "adc" {
+		t.Fatalf("unexpected vertex ADC view: %s", raw)
+	}
+
+	// 5. Azure: requires base_url and api_key; changing base_url without api_key -> 400; deployment_urls defaults api_version.
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":    "Az-NoURL",
+		"source":  model.SourceAzure,
+		"secrets": map[string]any{"api_key": "az-key-1"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("azure without base_url status = %d, want 400: %s", code, raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":     "Az-NoKey",
+		"source":   model.SourceAzure,
+		"base_url": "https://my-res.openai.azure.com",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("azure without api_key status = %d, want 400: %s", code, raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":     "Az-OK",
+		"source":   model.SourceAzure,
+		"base_url": "https://my-res.openai.azure.com",
+		"config":   map[string]any{"deployment_urls": true},
+		"secrets":  map[string]any{"api_key": "az-key-1"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("azure create status = %d: %s", code, raw)
+	}
+	var az provResp
+	_ = json.Unmarshal(raw, &az)
+	if !az.Config.DeploymentURLs || az.Config.APIVersion != "2025-03-01-preview" {
+		t.Fatalf("unexpected azure config: %s", raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, az.ID), map[string]any{
+		"base_url": "https://other-res.openai.azure.com",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("azure change base_url without api_key status = %d, want 400: %s", code, raw)
+	}
+
+	// 6. Cloudflare Workers AI: rejects missing both account_id and base_url; accepts account_id + api_key, or base_url + api_key.
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":    "CF-Bad",
+		"source":  model.SourceCloudflare,
+		"secrets": map[string]any{"api_key": "cf-tok-1"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("cloudflare missing account_id & base_url status = %d, want 400: %s", code, raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":    "CF-Acct",
+		"source":  model.SourceCloudflare,
+		"config":  map[string]any{"account_id": "acct-123"},
+		"secrets": map[string]any{"api_key": "cf-tok-1"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("cloudflare with account_id status = %d: %s", code, raw)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", map[string]any{
+		"name":     "CF-URL",
+		"source":   model.SourceCloudflare,
+		"base_url": "https://gateway.ai.cloudflare.com/v1/acct/gw/workers-ai",
+		"secrets":  map[string]any{"api_key": "cf-tok-2"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("cloudflare with base_url status = %d: %s", code, raw)
+	}
+}
+
+func TestCatalogBackedProviderModelRefreshAndOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(tmp, "catalog-test.db")), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	ctx := context.Background()
+	st := store.New(db)
+	if err := st.ReplaceCatalog(ctx, []model.CatalogModel{
+		{ProviderID: "minimax", ModelID: "MiniMax-M2.7-intl", Name: "MiniMax M2.7 Intl", Context: 128000, Output: 8192},
+		{ProviderID: "minimax-cn", ModelID: "MiniMax-M2.7", Name: "MiniMax M2.7 CN", Context: 200000, Output: 16384},
+		{ProviderID: "minimax-cn", ModelID: "MiniMax-M2.7-highspeed", Name: "MiniMax M2.7 Highspeed", Context: 200000, Output: 16384},
+		{ProviderID: "amazon-bedrock", ModelID: "anthropic.claude-sonnet-4-v1", Name: "Claude Sonnet 4 Bedrock", Context: 200000, Output: 16384},
+	}); err != nil {
+		t.Fatalf("ReplaceCatalog: %v", err)
+	}
+
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	catSvc := catalog.New(st, nil, discardLog)
+	assetStore, err := assets.New(filepath.Join(tmp, "assets"))
+	if err != nil {
+		t.Fatalf("assets.New: %v", err)
+	}
+	imp := importer.New(st, assetStore, discardLog)
+	chatSvc := chat.New(st, discardLog)
+	srv := server.New(server.Deps{
+		DB:       db,
+		Store:    st,
+		Catalog:  catSvc,
+		Importer: imp,
+		Chat:     chatSvc,
+		Jobs:     chatSvc.Jobs(),
+		Assets:   assetStore,
+		Log:      discardLog,
+	})
+	ts := httptest.NewServer(srv.Handler(false))
+	defer ts.Close()
+	client := &http.Client{}
+
+	// Create MiniMax (cn) and AWS Bedrock providers.
+	code, mmRaw := doJSON(t, client, http.MethodPost, ts.URL+"/api/providers", map[string]any{
+		"name":    "MM-CN",
+		"source":  model.SourceMiniMax,
+		"config":  map[string]any{"station": "cn"},
+		"secrets": map[string]any{"api_key": "sk-mm-cn"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create minimax cn status = %d: %s", code, mmRaw)
+	}
+	var mmProv struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(mmRaw, &mmProv)
+
+	code, brRaw := doJSON(t, client, http.MethodPost, ts.URL+"/api/providers", map[string]any{
+		"name":    "Bedrock",
+		"source":  model.SourceBedrock,
+		"config":  map[string]any{"region": "us-east-1", "auth_mode": "bearer"},
+		"secrets": map[string]any{"bearer_token": "tok-br"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create bedrock status = %d: %s", code, brRaw)
+	}
+	var brProv struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(brRaw, &brProv)
+
+	type modelListItem struct {
+		ID        string              `json:"id"`
+		Catalog   *model.CatalogModel `json:"catalog"`
+		Overrides struct {
+			Context *int `json:"context"`
+		} `json:"overrides"`
+	}
+
+	// Refresh MiniMax (cn) -> receives minimax-cn models only.
+	code, mmRefRaw := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/api/providers/%d/models/refresh", ts.URL, mmProv.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("refresh minimax models status = %d: %s", code, mmRefRaw)
+	}
+	var mmModels []modelListItem
+	_ = json.Unmarshal(mmRefRaw, &mmModels)
+	if len(mmModels) != 2 || mmModels[0].ID != "MiniMax-M2.7" || mmModels[1].ID != "MiniMax-M2.7-highspeed" {
+		t.Fatalf("unexpected minimax-cn models: %s", mmRefRaw)
+	}
+	if mmModels[0].Catalog == nil || mmModels[0].Catalog.Context != 200000 {
+		t.Fatalf("expected catalog metadata on MiniMax-M2.7, got %+v", mmModels[0].Catalog)
+	}
+
+	// Set a per-model override on MiniMax-M2.7, then refresh again -> override must survive!
+	code, patchRaw := doJSON(t, client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d/models", ts.URL, mmProv.ID), map[string]any{
+		"model_id": "MiniMax-M2.7",
+		"context":  320000,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("patch minimax model override status = %d: %s", code, patchRaw)
+	}
+
+	code, mmRef2Raw := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/api/providers/%d/models/refresh", ts.URL, mmProv.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("second refresh minimax status = %d: %s", code, mmRef2Raw)
+	}
+	var mmModels2 []modelListItem
+	_ = json.Unmarshal(mmRef2Raw, &mmModels2)
+	if len(mmModels2) != 2 || mmModels2[0].Overrides.Context == nil || *mmModels2[0].Overrides.Context != 320000 ||
+		mmModels2[0].Catalog == nil || mmModels2[0].Catalog.Context != 320000 {
+		t.Fatalf("override did not survive catalog refresh: %s", mmRef2Raw)
+	}
+
+	// Refresh Bedrock -> receives amazon-bedrock models.
+	code, brRefRaw := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/api/providers/%d/models/refresh", ts.URL, brProv.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("refresh bedrock models status = %d: %s", code, brRefRaw)
+	}
+	var brModels []modelListItem
+	_ = json.Unmarshal(brRefRaw, &brModels)
+	if len(brModels) != 1 || brModels[0].ID != "anthropic.claude-sonnet-4-v1" {
+		t.Fatalf("unexpected bedrock models: %s", brRefRaw)
+	}
+	if brModels[0].Catalog == nil || brModels[0].Catalog.ProviderID != "amazon-bedrock" {
+		t.Fatalf("expected amazon-bedrock catalog entry, got %+v", brModels[0].Catalog)
+	}
+}
+
+// Region / project / location end up in the upstream hostname, so anything that could
+// redirect the request (and its credentials) to another host must be rejected.
+func TestProviderHostIdentifierValidation(t *testing.T) {
+	env := setupTestServer(t, "")
+
+	vertex := func(project, location string) map[string]any {
+		return map[string]any{
+			"name":   "Vertex",
+			"source": model.SourceVertex,
+			"config": map[string]any{"project": project, "location": location, "auth_mode": "adc"},
+		}
+	}
+	bedrock := func(region string) map[string]any {
+		return map[string]any{
+			"name":    "Bedrock",
+			"source":  model.SourceBedrock,
+			"config":  map[string]any{"region": region, "auth_mode": "bearer"},
+			"secrets": map[string]any{"bearer_token": "tok"},
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"vertex location with path", vertex("proj-1", "evil.example.com/x#")},
+		{"vertex location with userinfo", vertex("proj-1", "x@evil.example.com")},
+		{"vertex location uppercase", vertex("proj-1", "US-CENTRAL1")},
+		{"vertex project with path", vertex("proj/../x", "us-central1")},
+		{"vertex project with traversal", vertex("proj..x", "us-central1")},
+		{"bedrock region with path", bedrock("evil.example.com/#")},
+		{"bedrock region with dot", bedrock("us-east-1.evil.example.com")},
+	} {
+		code, raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", tc.body)
+		if code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400: %s", tc.name, code, raw)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"vertex global", vertex("proj-1", "global")},
+		{"vertex regional + domain-scoped project", vertex("example.com:proj-1", "us-east5")},
+		{"bedrock regional", bedrock("eu-central-1")},
+	} {
+		code, raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", tc.body)
+		if code != http.StatusCreated {
+			t.Errorf("%s: status = %d, want 201: %s", tc.name, code, raw)
+		}
+	}
+
+	code, raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", vertex("proj-ok", "us-central1"))
+	if code != http.StatusCreated {
+		t.Fatalf("vertex create status = %d: %s", code, raw)
+	}
+	var created struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &created)
+	code, raw = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, created.ID), map[string]any{
+		"config": map[string]any{"project": "proj-ok", "location": "evil.example.com/x#", "auth_mode": "adc"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("vertex patch bad location status = %d, want 400: %s", code, raw)
+	}
+}
+
+// Optional credentials (custom api_key, Bedrock IAM session_token) can be cleared explicitly;
+// required ones cannot, and a field cannot be set and cleared in the same request.
+func TestProviderClearSecrets(t *testing.T) {
+	env := setupTestServer(t, "")
+
+	type view struct {
+		ID           uint64   `json:"id"`
+		HasSecrets   bool     `json:"has_secrets"`
+		SecretFields []string `json:"secret_fields"`
+	}
+	create := func(body map[string]any) view {
+		t.Helper()
+		code, raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/providers", body)
+		if code != http.StatusCreated {
+			t.Fatalf("create status = %d: %s", code, raw)
+		}
+		var v view
+		_ = json.Unmarshal(raw, &v)
+		return v
+	}
+	patch := func(id uint64, body map[string]any) (int, view, []byte) {
+		t.Helper()
+		code, raw := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/providers/%d", env.ts.URL, id), body)
+		var v view
+		_ = json.Unmarshal(raw, &v)
+		return code, v, raw
+	}
+
+	custom := create(map[string]any{
+		"name": "Relay", "source": model.SourceCustomOpenAIChat,
+		"base_url": "https://relay.example.com/v1",
+		"secrets":  map[string]any{"api_key": "sk-relay"},
+	})
+	if code, v, raw := patch(custom.ID, map[string]any{"clear_secrets": []string{"api_key"}}); code != http.StatusOK || v.HasSecrets || len(v.SecretFields) != 0 {
+		t.Fatalf("clear custom api_key: status=%d %s", code, raw)
+	}
+
+	keyed := create(map[string]any{
+		"name": "Relay2", "source": model.SourceCustomOpenAIChat,
+		"base_url": "https://relay.example.com/v1",
+		"secrets":  map[string]any{"api_key": "sk-relay2"},
+	})
+	if code, _, raw := patch(keyed.ID, map[string]any{"base_url": "http://127.0.0.1:8080/v1"}); code != http.StatusBadRequest {
+		t.Fatalf("url change without key or clear: status=%d, want 400: %s", code, raw)
+	}
+	if code, v, raw := patch(keyed.ID, map[string]any{
+		"base_url":      "http://127.0.0.1:8080/v1",
+		"clear_secrets": []string{"api_key"},
+	}); code != http.StatusOK || v.HasSecrets {
+		t.Fatalf("url change + clear api_key: status=%d %s", code, raw)
+	}
+
+	br := create(map[string]any{
+		"name": "BR", "source": model.SourceBedrock,
+		"config":  map[string]any{"region": "us-east-1", "auth_mode": "iam", "access_key_id": "AKIA1"},
+		"secrets": map[string]any{"secret_access_key": "sak", "session_token": "sess"},
+	})
+	if code, v, raw := patch(br.ID, map[string]any{"clear_secrets": []string{"session_token"}}); code != http.StatusOK ||
+		len(v.SecretFields) != 1 || v.SecretFields[0] != "secret_access_key" {
+		t.Fatalf("clear bedrock session_token: status=%d %s", code, raw)
+	}
+
+	ds := create(map[string]any{
+		"name": "DS", "source": model.SourceDeepSeek,
+		"secrets": map[string]any{"api_key": "sk-ds"},
+	})
+	for _, tc := range []struct {
+		name string
+		id   uint64
+		body map[string]any
+	}{
+		{"required bedrock secret", br.ID, map[string]any{"clear_secrets": []string{"secret_access_key"}}},
+		{"required named api_key", ds.ID, map[string]any{"clear_secrets": []string{"api_key"}}},
+		{"unknown field", custom.ID, map[string]any{"clear_secrets": []string{"foo"}}},
+		{"set and clear together", custom.ID, map[string]any{
+			"secrets":       map[string]any{"api_key": "sk-new"},
+			"clear_secrets": []string{"api_key"},
+		}},
+	} {
+		if code, _, raw := patch(tc.id, tc.body); code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400: %s", tc.name, code, raw)
+		}
+	}
+	if code, v, raw := patch(ds.ID, map[string]any{"name": "DS2"}); code != http.StatusOK || !v.HasSecrets {
+		t.Fatalf("deepseek key must survive rejected clear: status=%d %s", code, raw)
 	}
 }

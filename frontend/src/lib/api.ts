@@ -24,11 +24,13 @@ import type {
 	PresetEntry,
 	PresetItem,
 	Provider,
+	ProviderConfig,
 	ProviderModelItem,
 	ProviderModelOverrides,
+	ProviderSecretsInput,
+	ProviderSource,
 	PresetScript,
 	STChatCompletionSettings,
-	ProviderType,
 	RawStatePayload,
 	RegexPatch,
 	RegexScript,
@@ -365,19 +367,20 @@ export const api = {
 	listProviders: () => apiFetch<Provider[]>('/api/providers'),
 	createProvider: (data: {
 		name: string;
-		type: ProviderType;
-		base_url: string;
-		api_key: string;
-		source?: string;
+		source: ProviderSource;
+		base_url?: string;
+		config?: ProviderConfig;
+		secrets?: ProviderSecretsInput;
 	}) => apiFetch<Provider>('/api/providers', { method: 'POST', body: JSON.stringify(data) }),
 	patchProvider: (
 		id: number,
 		patch: {
 			name?: string;
-			type?: ProviderType;
+			source?: ProviderSource;
 			base_url?: string;
-			api_key?: string;
-			source?: string;
+			config?: ProviderConfig;
+			secrets?: ProviderSecretsInput;
+			clear_secrets?: string[];
 		}
 	) =>
 		apiFetch<Provider>(`/api/providers/${id}`, {

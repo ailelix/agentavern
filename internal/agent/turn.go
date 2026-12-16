@@ -301,7 +301,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	rec := newMetricsRecorder(time.Now)
 	evCh, err := runFn(streamCtx, in.Target, built.Request, mainTools, maxSteps, "auto")
 	if err != nil {
-		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, "", err, emit)
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, "", err, emit)
 		return
 	}
 
@@ -321,7 +321,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		onEvent:     rec.onEvent,
 	})
 	if err != nil {
-		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, append(stepSummaries, res.summaries...), res.reasoning, err, emit)
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, res.summaries...), res.reasoning, err, emit)
 		return
 	}
 	totalUsage = addUsage(totalUsage, res.usage)
@@ -346,7 +346,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 
 		fallbackCh, err := runFn(streamCtx, in.Target, llm.Request{Messages: draftMsgs}, mainTools, 1, "none")
 		if err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 			return
 		}
 		fbRes, err := consumeLoopEvents(fallbackCh, emit, consumeOpts{
@@ -355,7 +355,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			onEvent:     rec.onEvent,
 		})
 		if err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, append(stepSummaries, fbRes.summaries...), reasoningBuf.String()+fbRes.reasoning, err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, fbRes.summaries...), reasoningBuf.String()+fbRes.reasoning, err, emit)
 			return
 		}
 		totalUsage = addUsage(totalUsage, fbRes.usage)
@@ -388,7 +388,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 
 		revCh, err := runFn(streamCtx, in.Target, llm.Request{Messages: reviewMsgs}, tb.ReviewTools(), reviewMaxSteps, "auto")
 		if err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 			return
 		}
 		revRes, err := consumeLoopEvents(revCh, emit, consumeOpts{
@@ -398,7 +398,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			onEvent:     rec.onEvent,
 		})
 		if err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, append(stepSummaries, revRes.summaries...), reasoningBuf.String()+revRes.reasoning, err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, revRes.summaries...), reasoningBuf.String()+revRes.reasoning, err, emit)
 			return
 		}
 		totalUsage = addUsage(totalUsage, revRes.usage)
@@ -407,7 +407,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 
 	if ctx.Err() != nil {
-		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, reasoningBuf.String(), ctx.Err(), emit)
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), ctx.Err(), emit)
 		return
 	}
 
@@ -434,13 +434,13 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		assistantMsg.StateSnapshotID = in.State.BaseSnapshotID
 	}
 	if err := in.Store.AppendMessage(ctx, assistantMsg); err != nil {
-		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 		return
 	}
 	if in.State != nil && in.State.HasState() && (in.State.Dirty || in.State.BaseSnapshotID == nil) {
 		snapBytes, err := in.State.MarshalData()
 		if err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 			return
 		}
 		snap := &model.StateSnapshot{
@@ -449,11 +449,11 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			Data:      model.LongText(snapBytes),
 		}
 		if err := in.Store.SaveSnapshot(ctx, snap); err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 			return
 		}
 		if err := in.Store.UpdateMessageSnapshot(ctx, assistantMsg.ID, &snap.ID); err != nil {
-			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 			return
 		}
 		assistantMsg.StateSnapshotID = &snap.ID
@@ -462,7 +462,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 				ChatID: in.Chat.ID,
 				Schema: in.State.Schema,
 			}); err != nil {
-				finishFailedRun(ctx, in.Store, log, run.ID, in.Target.APIKey, stepSummaries, reasoningBuf.String(), err, emit)
+				finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 				return
 			}
 		}
@@ -785,7 +785,7 @@ func summarizeToolResult(tr llm.ToolResult) string {
 	return truncateRunes(strings.ReplaceAll(tr.Output, "\n", " "), 80)
 }
 
-func finishFailedRun(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, apiKey string, summaries []stepSummary, reasoning string, err error, emit func(Event)) {
+func finishFailedRun(ctx context.Context, st *store.Store, log *slog.Logger, runID uint64, secrets []string, summaries []stepSummary, reasoning string, err error, emit func(Event)) {
 	status := "error"
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		status = "cancelled"
@@ -794,7 +794,7 @@ func finishFailedRun(ctx context.Context, st *store.Store, log *slog.Logger, run
 		Steps:     summaries,
 		Reasoning: reasoning,
 	})
-	errMsg := shortError(err, apiKey)
+	errMsg := shortError(err, secrets)
 
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -802,7 +802,7 @@ func finishFailedRun(ctx context.Context, st *store.Store, log *slog.Logger, run
 		log.Warn("finish failed agent run error", "run_id", runID, "err", dbErr)
 	}
 
-	emit(Event{Kind: "error", Err: sanitizeError(err, apiKey)})
+	emit(Event{Kind: "error", Err: llm.SanitizeError(err, secrets...)})
 }
 
 func addUsage(a, b model.TokenUsage) model.TokenUsage {
@@ -815,22 +815,11 @@ func addUsage(a, b model.TokenUsage) model.TokenUsage {
 	}
 }
 
-func sanitizeError(err error, apiKey string) error {
-	if err == nil || apiKey == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, apiKey) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, apiKey, "[REDACTED]"))
-}
-
-func shortError(err error, apiKey string) string {
+func shortError(err error, secrets []string) string {
 	if err == nil {
 		return ""
 	}
-	msg := sanitizeError(err, apiKey).Error()
+	msg := llm.SanitizeError(err, secrets...).Error()
 	if len(msg) > 200 {
 		msg = msg[:200]
 	}
