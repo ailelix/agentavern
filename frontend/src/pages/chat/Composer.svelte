@@ -184,6 +184,7 @@
 		flex: 1;
 		min-width: 0;
 		resize: none;
+		min-height: 0;
 		overflow-y: auto;
 		border: none;
 		background: transparent;

@@ -125,6 +125,12 @@ textarea:focus {
 	border-color: var(--accent);
 }
 
+/* Width follows the layout; users may only drag the height, never below two lines. */
+textarea {
+	resize: vertical;
+	min-height: calc(2lh + 14px);
+}
+
 .muted {
 	color: var(--muted);
 }

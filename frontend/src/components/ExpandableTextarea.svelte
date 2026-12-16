@@ -26,7 +26,11 @@
 </script>
 
 <div class="expandable-textarea">
-	<textarea {rows} bind:value aria-label={label}></textarea>
+	<textarea
+		{rows}
+		bind:value
+		aria-label={label}
+		style:min-height={`calc(${Math.max(2, rows)}lh + 14px)`}></textarea>
 	<button
 		type="button"
 		class="expand-btn"
