@@ -13,6 +13,7 @@
 	import MemoryPanel from './chat/panels/MemoryPanel.svelte';
 	import ScriptsPanel from './chat/panels/ScriptsPanel.svelte';
 	import StatePanel from './chat/panels/StatePanel.svelte';
+	import { nextFollowBottom } from './chat/followBottom.ts';
 	import { consumeChatSSE, formatToolEventLine, type StreamMode } from './chat/stream.ts';
 	import { t } from '../i18n/index.ts';
 	import { api, ApiError, subscribeJobs } from '../lib/api.ts';
@@ -123,8 +124,12 @@
 	let messagesEl: HTMLElement | undefined = $state();
 	let workspaceEl: HTMLElement | undefined = $state();
 	let messagesInnerEl: HTMLElement | undefined = $state();
-	/** Keep the view pinned to the newest message while a freshly opened chat's content (card iframes) grows, until the user scrolls. */
-	let stickToBottom = false;
+	/**
+	 * Pin the view to the newest content while it grows (card iframes settling, streamed text)
+	 * only while the user is at the bottom; scrolling up releases it. See nextFollowBottom.
+	 */
+	let followBottom = false;
+	let lastScrollTop = 0;
 	let composerWrapEl: HTMLElement | undefined = $state();
 	let menuAnchorEl: HTMLElement | undefined = $state();
 	let toolMenuOpen = $state(false);
@@ -321,10 +326,17 @@
 	}
 
 	async function scrollToBottom() {
+		followBottom = true;
 		await tick();
 		if (messagesEl) {
 			messagesEl.scrollTop = messagesEl.scrollHeight;
 		}
+	}
+
+	function handleMessagesScroll() {
+		if (!messagesEl) return;
+		followBottom = nextFollowBottom(followBottom, lastScrollTop, messagesEl);
+		lastScrollTop = messagesEl.scrollTop;
 	}
 
 	type CompatMessageRenderType = 'normal' | 'swipe' | 'regenerate';
@@ -445,7 +457,6 @@
 			await loadScripts(detail);
 			await emitIfCompatLoaded('chat_id_changed', String(detail.id));
 			loading = false;
-			stickToBottom = true;
 			await scrollToBottom();
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 404) {
@@ -498,15 +509,11 @@
 		const inner = messagesInnerEl;
 		if (!inner) return;
 		const observer = new ResizeObserver(() => {
-			if (stickToBottom && messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+			if (followBottom && messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
 		});
 		observer.observe(inner);
 		return () => observer.disconnect();
 	});
-
-	function releaseStickToBottom() {
-		stickToBottom = false;
-	}
 
 	onDestroy(() => {
 		if (unsubCompat) unsubCompat();
@@ -652,7 +659,8 @@
 		}
 
 		abortCtrl = new AbortController();
-		await scrollToBottom();
+		// Sending shows the user's own message; other modes leave the view where the user put it.
+		if (mode === 'send') await scrollToBottom();
 		if (optimisticUserFloor !== null) {
 			await emitIfCompatLoaded('message_sent', optimisticUserFloor);
 			const optimisticUser = chat.messages[optimisticUserFloor];
@@ -676,7 +684,6 @@
 						stepOrder = [...stepOrder, step];
 					}
 					stepTexts = { ...stepTexts, [step]: (stepTexts[step] ?? '') + txt };
-					void scrollToBottom();
 				},
 				onScratch: (step, txt) => {
 					const moved = txt || stepTexts[step] || '';
@@ -719,7 +726,6 @@
 					);
 					resetStreamState();
 					regenInPlaceId = null;
-					await scrollToBottom();
 					const renderedMessage =
 						saved ?? fresh.messages.find((message) => message.floor === generatedFloor);
 					if (renderedMessage) {
@@ -967,15 +973,7 @@
 					</div>
 				</header>
 
-				<div
-					class="messages"
-					bind:this={messagesEl}
-					onwheel={releaseStickToBottom}
-					ontouchstart={releaseStickToBottom}
-					onpointerdown={releaseStickToBottom}
-					onkeydown={releaseStickToBottom}
-					role="presentation"
-				>
+				<div class="messages" bind:this={messagesEl} onscroll={handleMessagesScroll}>
 					<div id="chat" class="messages-inner" style={chatWidthStyle} bind:this={messagesInnerEl}>
 						{#each chat.messages as msg, idx (msg.id)}
 							{@const depth = chat.messages.length - 1 - idx}
