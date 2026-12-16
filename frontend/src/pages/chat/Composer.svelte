@@ -6,6 +6,7 @@
 	interface Props {
 		value: string;
 		generating: boolean;
+		activity: string;
 		noProfile: boolean;
 		onsend: () => void;
 		onstop: () => void;
@@ -18,6 +19,7 @@
 	let {
 		value = $bindable(),
 		generating,
+		activity,
 		noProfile,
 		onsend,
 		onstop,
@@ -30,7 +32,7 @@
 	let textareaEl: HTMLTextAreaElement | undefined = $state();
 
 	function autoResize() {
-		if (!textareaEl) return;
+		if (!textareaEl || generating) return;
 		textareaEl.style.height = 'auto';
 		const cs = getComputedStyle(textareaEl);
 		const lineHeight = parseFloat(cs.lineHeight) || 22;
@@ -42,7 +44,7 @@
 
 	$effect(() => {
 		const _ = value;
-		void tick().then(autoResize);
+		if (!generating) void tick().then(autoResize);
 	});
 
 	// Card scripts fill the box and click send in one go (often via `.value = ` with no input
@@ -93,10 +95,21 @@
 			id="send_textarea"
 			rows="1"
 			bind:value
+			hidden={generating}
 			disabled={generating || noProfile}
 			placeholder={t('chat.inputPlaceholder')}
 			oninput={autoResize}
 			onkeydown={handleKeydown}></textarea>
+		{#if generating}
+			<div class="gen-status" role="status" aria-live="polite">
+				<span class="gen-dots" aria-hidden="true">
+					<span class="gen-dot"></span>
+					<span class="gen-dot"></span>
+					<span class="gen-dot"></span>
+				</span>
+				<span class="gen-text">{activity}</span>
+			</div>
+		{/if}
 		{#if generating}
 			<button
 				id="send_but"
@@ -190,6 +203,80 @@
 		background: transparent;
 		line-height: 1.5;
 		padding: 7px 10px;
+	}
+
+	#send_textarea[hidden] {
+		display: none;
+	}
+
+	.gen-status {
+		flex: 1;
+		min-width: 0;
+		height: 36px;
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		padding: 0 10px;
+		color: var(--muted);
+	}
+
+	.gen-dots {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex-shrink: 0;
+	}
+
+	.gen-dot {
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		background: var(--accent);
+		animation: gen-dot-bounce 0.667s cubic-bezier(0.333, 0, 0.667, 1) infinite alternate;
+	}
+
+	.gen-dot:nth-child(1) {
+		animation-delay: -0.267s;
+	}
+
+	.gen-dot:nth-child(2) {
+		animation-delay: -0.133s;
+	}
+
+	.gen-dot:nth-child(3) {
+		animation-delay: 0s;
+	}
+
+	.gen-text {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		line-height: 36px;
+	}
+
+	@keyframes gen-dot-bounce {
+		from {
+			transform: translateY(3px) scale(0.7);
+		}
+		to {
+			transform: translateY(-3px) scale(1);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.gen-dot {
+			animation-name: gen-dot-pulse;
+		}
+	}
+
+	@keyframes gen-dot-pulse {
+		from {
+			opacity: 0.35;
+		}
+		to {
+			opacity: 1;
+		}
 	}
 
 	.stop-btn {

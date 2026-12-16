@@ -13,6 +13,7 @@
 	import MemoryPanel from './chat/panels/MemoryPanel.svelte';
 	import ScriptsPanel from './chat/panels/ScriptsPanel.svelte';
 	import StatePanel from './chat/panels/StatePanel.svelte';
+	import { activityLabel } from './chat/activity.ts';
 	import { nextFollowBottom } from './chat/followBottom.ts';
 	import { consumeChatSSE, formatToolEventLine, type StreamMode } from './chat/stream.ts';
 	import { t } from '../i18n/index.ts';
@@ -109,6 +110,7 @@
 	let stepOrder = $state<number[]>([]);
 	let streamScratches = $state<string[]>([]);
 	let streamTools = $state<string[]>([]);
+	let activityTool = $state<string | null>(null);
 	let completedToolSteps = $state(0);
 	let streamError = $state('');
 	let polishDraftText = $state('');
@@ -576,6 +578,7 @@
 		stepOrder = [];
 		streamScratches = [];
 		streamTools = [];
+		activityTool = null;
 		completedToolSteps = 0;
 		streamError = '';
 		polishDraftText = '';
@@ -680,6 +683,7 @@
 		try {
 			await consumeChatSSE(endpoint, requestBody, abortCtrl.signal, {
 				onDelta: (step, txt) => {
+					activityTool = null;
 					if (!stepOrder.includes(step)) {
 						stepOrder = [...stepOrder, step];
 					}
@@ -698,6 +702,7 @@
 					}
 				},
 				onToolCall: (_step, name, summary) => {
+					activityTool = name;
 					streamTools = [...streamTools, formatToolEventLine(name, summary)];
 				},
 				onToolResult: () => {
@@ -1082,6 +1087,7 @@
 						bind:value={inputText}
 						bind:menuButton={menuAnchorEl}
 						{generating}
+						activity={activityLabel(activityTool)}
 						{noProfile}
 						onsend={handleSend}
 						onstop={() => abortCtrl?.abort()}
