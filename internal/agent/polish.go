@@ -119,19 +119,19 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	})
 
 	built, err := buildFn(prompt.Input{
-		Character: in.Character,
-		Persona:   in.Persona,
-		Preset:    in.Preset,
-		Lore:      in.Lore,
-		Lorebooks: in.Lorebooks,
-		Regex:     in.Regex,
+		Character:   in.Character,
+		Persona:     in.Persona,
+		Preset:      in.Preset,
+		Lore:        in.Lore,
+		Lorebooks:   in.Lorebooks,
+		Regex:       in.Regex,
 		Branch:      buildBranch,
 		Memory:      in.Memory,
 		UserProfile: in.UserProfile,
 		StateView:   in.StateView,
-		Model:     in.Model,
-		Render:    in.Render,
-		Renderer:  in.Renderer,
+		Model:       in.Model,
+		Render:      in.Render,
+		Renderer:    in.Renderer,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})

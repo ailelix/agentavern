@@ -2,11 +2,7 @@
 	import Icon from '../../components/Icon.svelte';
 	import { t } from '../../i18n/index.ts';
 	import { api, ApiError } from '../../lib/api.ts';
-	import type {
-		ScopePatch,
-		UserProfileScopeCard,
-		UserProfileScopeChat
-	} from '../../lib/types.ts';
+	import type { ScopePatch, UserProfileScopeCard, UserProfileScopeChat } from '../../lib/types.ts';
 	import {
 		cardState,
 		chatConfiguredEnabled,

@@ -203,13 +203,13 @@ type StateTemplate struct {
 }
 
 type Chat struct {
-	ID            uint64 `gorm:"primaryKey"`
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	CharacterID   uint64  `gorm:"index"`
-	PersonaID     *uint64 `gorm:"index"`
-	ProfileID     *uint64 `gorm:"index"`
-	Title               string   `gorm:"size:255"`
+	ID                  uint64 `gorm:"primaryKey"`
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	CharacterID         uint64  `gorm:"index"`
+	PersonaID           *uint64 `gorm:"index"`
+	ProfileID           *uint64 `gorm:"index"`
+	Title               string  `gorm:"size:255"`
 	CurrentLeafID       *uint64
 	UserProfileMode     string   `gorm:"size:8"`
 	UserProfileSnapshot LongText `gorm:"type:text"`

@@ -306,3 +306,70 @@ func TestRunAgentBatchLimit(t *testing.T) {
 		t.Fatalf("remaining unprocessed = %d, want 5", cnt)
 	}
 }
+
+func TestProfileEditKeepsUserSaveDuringRun(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openAgentTestStore(t)
+	ch := &model.Character{Name: "Iris", FirstMes: "Hello"}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chatObj := &model.Chat{CharacterID: ch.ID, Title: "Story"}
+	_ = st.CreateChat(ctx, chatObj)
+	_ = st.AddUserSignal(ctx, &model.UserSignal{Kind: "user_message", ChatID: chatObj.ID, CharacterID: ch.ID})
+
+	fakeRun := func(ctx context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		// The user saves USER.md from the settings modal while the agent is running.
+		userDoc := strings.Replace(Template, "## 用户自述\n", "## 用户自述\n我喜欢留白\n", 1)
+		if err := st.SaveUserProfileContent(ctx, userDoc); err != nil {
+			t.Fatalf("SaveUserProfileContent: %v", err)
+		}
+		out, _ := findTool(t, tools, "profile_edit").Execute(ctx, json.RawMessage(`{"old":"## 偏好\n","new":"## 偏好\n- 慢热\n"}`))
+		if out != "ok" {
+			t.Fatalf("profile_edit = %q, want ok", out)
+		}
+		evCh := make(chan llm.Event, 1)
+		evCh <- llm.Event{Kind: llm.EventDone}
+		close(evCh)
+		return evCh, nil
+	}
+	if _, err := RunAgent(ctx, AgentInput{Store: st, Run: fakeRun, Target: &llm.Target{Model: "m"}}); err != nil {
+		t.Fatalf("RunAgent: %v", err)
+	}
+	prof, _ := st.GetUserProfile(ctx)
+	secs := Sections(string(prof.Content))
+	if secs["用户自述"] != "我喜欢留白" || secs["偏好"] != "- 慢热" {
+		t.Fatalf("user save lost or edit missing:\n%s", prof.Content)
+	}
+}
+
+func TestUserMessagesOnlyBatchChats(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openAgentTestStore(t)
+	ch := &model.Character{Name: "Iris", FirstMes: "Hello"}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	inScope := &model.Chat{CharacterID: ch.ID, Title: "in"}
+	outScope := &model.Chat{CharacterID: ch.ID, Title: "out"}
+	_ = st.CreateChat(ctx, inScope)
+	_ = st.CreateChat(ctx, outScope)
+	secret := &model.Message{ChatID: outScope.ID, Role: "user", Content: "不该被读到", Status: "committed"}
+	_ = st.AppendMessage(ctx, secret)
+	_ = st.SetCurrentLeaf(ctx, outScope.ID, &secret.ID)
+	_ = st.AddUserSignal(ctx, &model.UserSignal{Kind: "user_message", ChatID: inScope.ID, CharacterID: ch.ID})
+
+	fakeRun := func(ctx context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out, _ := findTool(t, tools, "user_messages").Execute(ctx, json.RawMessage(fmt.Sprintf(`{"chat_id":%d,"from_floor":0,"to_floor":10}`, outScope.ID)))
+		if strings.Contains(out, "不该被读到") {
+			t.Fatalf("user_messages leaked an out-of-batch chat: %q", out)
+		}
+		evCh := make(chan llm.Event, 1)
+		evCh <- llm.Event{Kind: llm.EventDone}
+		close(evCh)
+		return evCh, nil
+	}
+	if _, err := RunAgent(ctx, AgentInput{Store: st, Run: fakeRun, Target: &llm.Target{Model: "m"}}); err != nil {
+		t.Fatalf("RunAgent: %v", err)
+	}
+}

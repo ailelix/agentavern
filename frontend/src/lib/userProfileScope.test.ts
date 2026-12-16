@@ -22,10 +22,42 @@ function makeCard(
 
 describe('userProfileScope', () => {
 	it('computes cardState for all, none, some, and empty chats', () => {
-		assert.equal(cardState(makeCard(true, [{ id: 10, mode: '' }, { id: 11, mode: '' }])), 'all');
-		assert.equal(cardState(makeCard(false, [{ id: 10, mode: '' }, { id: 11, mode: '' }])), 'none');
-		assert.equal(cardState(makeCard(true, [{ id: 10, mode: '' }, { id: 11, mode: 'off' }])), 'some');
-		assert.equal(cardState(makeCard(false, [{ id: 10, mode: 'on' }, { id: 11, mode: '' }])), 'some');
+		assert.equal(
+			cardState(
+				makeCard(true, [
+					{ id: 10, mode: '' },
+					{ id: 11, mode: '' }
+				])
+			),
+			'all'
+		);
+		assert.equal(
+			cardState(
+				makeCard(false, [
+					{ id: 10, mode: '' },
+					{ id: 11, mode: '' }
+				])
+			),
+			'none'
+		);
+		assert.equal(
+			cardState(
+				makeCard(true, [
+					{ id: 10, mode: '' },
+					{ id: 11, mode: 'off' }
+				])
+			),
+			'some'
+		);
+		assert.equal(
+			cardState(
+				makeCard(false, [
+					{ id: 10, mode: 'on' },
+					{ id: 11, mode: '' }
+				])
+			),
+			'some'
+		);
 		assert.equal(cardState(makeCard(true, [])), 'all');
 		assert.equal(cardState(makeCard(false, [])), 'none');
 

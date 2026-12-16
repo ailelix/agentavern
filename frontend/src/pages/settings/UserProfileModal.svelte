@@ -150,27 +150,17 @@
 			bind:value={content}
 			disabled={loading}
 			oninput={() => (dirty = true)}
-			spellcheck="false"
-		></textarea>
+			spellcheck="false"></textarea>
 	</div>
 
 	{#snippet footer()}
 		<div class="foot-row">
 			<div class="foot-left">
 				{#if confirmingClear}
-					<button
-						type="button"
-						class="danger"
-						disabled={clearing}
-						onclick={clearProfile}
-					>
+					<button type="button" class="danger" disabled={clearing} onclick={clearProfile}>
 						{t('settings.userProfileClearConfirm')}
 					</button>
-					<button
-						type="button"
-						disabled={clearing}
-						onclick={() => (confirmingClear = false)}
-					>
+					<button type="button" disabled={clearing} onclick={() => (confirmingClear = false)}>
 						{t('common.cancel')}
 					</button>
 				{:else}

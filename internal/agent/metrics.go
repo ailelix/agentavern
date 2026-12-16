@@ -73,7 +73,7 @@ func (r *metricsRecorder) finish(draftStep int, draftText string, usage model.To
 	end := r.now()
 	out := runMetrics{
 		DurationMs: end.Sub(r.start).Milliseconds(),
-		CostUSD:    computeCostUSD(usage, pricing),
+		CostUSD:    ComputeCostUSD(usage, pricing),
 	}
 	if r.firstAny != nil {
 		v := r.firstAny.Sub(r.start).Milliseconds()
@@ -98,7 +98,8 @@ func (r *metricsRecorder) finish(draftStep int, draftText string, usage model.To
 	return out
 }
 
-func computeCostUSD(usage model.TokenUsage, pricing *llm.Pricing) *float64 {
+// ComputeCostUSD prices usage with per-million-token rates; nil when the model has no price.
+func ComputeCostUSD(usage model.TokenUsage, pricing *llm.Pricing) *float64 {
 	if pricing == nil || pricing.Input == nil || pricing.Output == nil {
 		return nil
 	}

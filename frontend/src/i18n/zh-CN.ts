@@ -388,9 +388,11 @@ export const zhCN: Record<string, string> = {
 	'settings.keepRatioHint': '压缩后保留原文的聊天历史占上下文长度的比例，必须小于触发比例',
 	'settings.userProfileTitle': '用户画像（USER.md）',
 	'settings.userProfileEnabled': '启用跨聊天用户画像',
-	'settings.userProfileHelp': '在启用的聊天中记录你在剧情外的选择与操作（切换开场白或回复、/fix 与 /polish 指令、手动修改 AI 回复、发送的消息），由后台模型增量维护 USER.md 并只发给你自己配置的模型供应商',
+	'settings.userProfileHelp':
+		'在启用的聊天中记录你在剧情外的选择与操作（切换开场白或回复、/fix 与 /polish 指令、手动修改 AI 回复、发送的消息），由后台模型增量维护 USER.md 并只发给你自己配置的模型供应商',
 	'settings.userProfileBatch': '自动分析信号阈值',
-	'settings.userProfileBatchHint': '累计达到这个数量的未处理信号（5–200）或聊天发生记忆压缩时，后台自动运行一次画像分析',
+	'settings.userProfileBatchHint':
+		'累计达到这个数量的未处理信号（5–200）或聊天发生记忆压缩时，后台自动运行一次画像分析',
 	'settings.userProfileScope': '启用范围',
 	'settings.userProfileScopeEmpty': '还没有角色卡',
 	'settings.userProfileNoChats': '暂无聊天',

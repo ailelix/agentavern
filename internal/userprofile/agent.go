@@ -13,6 +13,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"github.com/ailelix/AgenTavern/internal/agent"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/store"
@@ -148,10 +149,7 @@ func RunAgent(ctx context.Context, in AgentInput) (int, error) {
 			status = "cancelled"
 		}
 		sanitized := llm.SanitizeError(runErr, secrets...)
-		errMsg := sanitized.Error()
-		if len(errMsg) > 500 {
-			errMsg = errMsg[:500]
-		}
+		errMsg := truncateRunes(sanitized.Error(), 500)
 		stepsBytes, _ := json.Marshal(agentRunSteps{
 			Signals:   len(signals),
 			Calls:     calls,
@@ -161,7 +159,7 @@ func RunAgent(ctx context.Context, in AgentInput) (int, error) {
 		defer dbCancel()
 		if dbErr := in.Store.FinishAgentRunWithMetrics(dbCtx, runRec.ID, status, errMsg, model.LongText(stepsBytes), usage, store.AgentRunMetrics{
 			DurationMs: time.Since(start).Milliseconds(),
-			CostUSD:    computeCostUSD(usage, pricing),
+			CostUSD:    agent.ComputeCostUSD(usage, pricing),
 		}); dbErr != nil {
 			log.Warn("finish failed user_profile run error", "run_id", runRec.ID, "err", dbErr)
 		}
@@ -217,7 +215,7 @@ func RunAgent(ctx context.Context, in AgentInput) (int, error) {
 	})
 	if err := in.Store.FinishAgentRunWithMetrics(ctx, runRec.ID, "done", "", model.LongText(stepsBytes), usage, store.AgentRunMetrics{
 		DurationMs: time.Since(start).Milliseconds(),
-		CostUSD:    computeCostUSD(usage, pricing),
+		CostUSD:    agent.ComputeCostUSD(usage, pricing),
 	}); err != nil {
 		log.Warn("finish user_profile agent run failed", "run_id", runRec.ID, "err", err)
 	}
@@ -276,12 +274,19 @@ func buildAgentUserMessage(ctx context.Context, st *store.Store, doc string, sig
 }
 
 func buildAgentTools(st *store.Store, currentDoc *string, batchByID map[uint64]model.UserSignal) []llm.Tool {
+	batchChats := make(map[uint64]bool, len(batchByID))
+	for _, sig := range batchByID {
+		batchChats[sig.ChatID] = true
+	}
 	return []llm.Tool{
 		{
 			Name:        "profile_read",
 			Description: "读取当前完整的 USER.md 文档内容",
 			Schema:      json.RawMessage(`{"type":"object","properties":{}}`),
-			Execute: func(_ context.Context, _ json.RawMessage) (string, error) {
+			Execute: func(ctx context.Context, _ json.RawMessage) (string, error) {
+				if fresh, err := st.GetUserProfile(ctx); err == nil && strings.TrimSpace(string(fresh.Content)) != "" {
+					*currentDoc = string(fresh.Content)
+				}
 				return *currentDoc, nil
 			},
 		},
@@ -297,10 +302,20 @@ func buildAgentTools(st *store.Store, currentDoc *string, batchByID map[uint64]m
 				if err := json.Unmarshal(input, &args); err != nil {
 					return fmt.Sprintf("参数格式错误：%v", err), nil
 				}
-				if err := GuardEdit(*currentDoc, args.Old, args.New); err != nil {
+				// Edit the stored doc, not the copy from run start: the user may have saved
+				// USER.md from the settings modal while this run was in flight.
+				fresh, err := st.GetUserProfile(ctx)
+				if err != nil {
+					return fmt.Sprintf("读取文档失败：%v", err), nil
+				}
+				doc := string(fresh.Content)
+				if strings.TrimSpace(doc) == "" {
+					doc = Template
+				}
+				if err := GuardEdit(doc, args.Old, args.New); err != nil {
 					return err.Error(), nil
 				}
-				updated := strings.Replace(*currentDoc, args.Old, args.New, 1)
+				updated := strings.Replace(doc, args.Old, args.New, 1)
 				if err := st.SaveUserProfileContent(ctx, updated); err != nil {
 					return fmt.Sprintf("保存失败：%v", err), nil
 				}
@@ -338,6 +353,11 @@ func buildAgentTools(st *store.Store, currentDoc *string, batchByID map[uint64]m
 				}
 				if err := json.Unmarshal(input, &args); err != nil {
 					return fmt.Sprintf("参数格式错误：%v", err), nil
+				}
+				// Only chats that produced a signal in this batch: an ID guess must not reach
+				// a chat the user left out of the profile scope.
+				if !batchChats[args.ChatID] {
+					return "只能读取本批信号涉及的聊天", nil
 				}
 				return readUserMessages(ctx, st, args.ChatID, args.FromFloor, args.ToFloor), nil
 			},
@@ -472,33 +492,4 @@ func truncateRunes(s string, max int) string {
 	}
 	runes := []rune(s)
 	return string(runes[:max]) + "…"
-}
-
-func computeCostUSD(usage model.TokenUsage, pricing *llm.Pricing) *float64 {
-	if pricing == nil || pricing.Input == nil || pricing.Output == nil {
-		return nil
-	}
-	inPrice := *pricing.Input
-	outPrice := *pricing.Output
-	reasonPrice := outPrice
-	if pricing.Reasoning != nil {
-		reasonPrice = *pricing.Reasoning
-	}
-	cacheReadPrice, cacheWritePrice := inPrice, inPrice
-	if pricing.CacheRead != nil {
-		cacheReadPrice = *pricing.CacheRead
-	}
-	if pricing.CacheWrite != nil {
-		cacheWritePrice = *pricing.CacheWrite
-	}
-	nonReasoningOut := usage.Output - usage.Reasoning
-	if nonReasoningOut < 0 {
-		nonReasoningOut = 0
-	}
-	cost := (float64(usage.Input)*inPrice +
-		float64(usage.CacheRead)*cacheReadPrice +
-		float64(usage.CacheWrite)*cacheWritePrice +
-		float64(nonReasoningOut)*outPrice +
-		float64(usage.Reasoning)*reasonPrice) / 1e6
-	return &cost
 }

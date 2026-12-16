@@ -70,12 +70,12 @@ type BuildFunc func(in prompt.Input) (prompt.Built, error)
 
 // Service orchestrates chats, Agent turns, polish/fix runs, and per-chat concurrency locks.
 type Service struct {
-	store   *store.Store
-	catalog *catalog.Service
-	log     *slog.Logger
-	jobs    *jobs.Queue
-	stream  StreamFunc
-	run     agent.RunFunc
+	store         *store.Store
+	catalog       *catalog.Service
+	log           *slog.Logger
+	jobs          *jobs.Queue
+	stream        StreamFunc
+	run           agent.RunFunc
 	build         BuildFunc
 	locks         sync.Map // chatID (uint64) -> *sync.Mutex
 	userProfileMu sync.Mutex
@@ -976,23 +976,23 @@ func (r *resolvedProfile) contextTokens() int {
 }
 
 type turnContext struct {
-	chat             *model.Chat
-	char             *model.Character
-	persona          *model.Persona
-	preset           []model.PresetEntry
-	lore             []model.LoreEntry
-	lorebooks        map[uint64]string
-	regexes          []model.RegexScript
-	target           *llm.Target
-	bgTarget         *llm.Target
-	bgPresetID       *uint64
-	profileID        *uint64
-	profileName      string
-	macros           prompt.Macros
-	maxSteps         int
-	maxContextTokens int
-	reviewEnabled    bool
-	extractorEnabled bool
+	chat               *model.Chat
+	char               *model.Character
+	persona            *model.Persona
+	preset             []model.PresetEntry
+	lore               []model.LoreEntry
+	lorebooks          map[uint64]string
+	regexes            []model.RegexScript
+	target             *llm.Target
+	bgTarget           *llm.Target
+	bgPresetID         *uint64
+	profileID          *uint64
+	profileName        string
+	macros             prompt.Macros
+	maxSteps           int
+	maxContextTokens   int
+	reviewEnabled      bool
+	extractorEnabled   bool
 	stateSchema        *state.Schema
 	scriptInjects      []prompt.ScriptInject
 	userProfile        string
