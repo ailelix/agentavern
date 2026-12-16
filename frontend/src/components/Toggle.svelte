@@ -36,10 +36,20 @@
 		flex-shrink: 0;
 	}
 
+	.toggle:hover:not(:disabled) {
+		background: var(--surface-2);
+		border-color: var(--muted);
+	}
+
 	.toggle.on {
 		background: var(--accent);
 		border-color: var(--accent);
 		justify-content: flex-end;
+	}
+
+	.toggle.on:hover:not(:disabled) {
+		background: var(--accent-hover);
+		border-color: var(--accent-hover);
 	}
 
 	.thumb {

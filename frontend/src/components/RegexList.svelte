@@ -447,7 +447,7 @@
 	}
 
 	.rx-title:hover {
-		background: transparent;
+		background: var(--surface);
 	}
 
 	.disabled-text {

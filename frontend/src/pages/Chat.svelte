@@ -1282,14 +1282,14 @@
 		justify-content: center;
 		width: 28px;
 		height: 28px;
-		border-radius: var(--radius);
+		border-radius: var(--radius-pill);
 		color: var(--muted);
 		flex-shrink: 0;
 	}
 
 	.back-btn:hover {
 		color: var(--text);
-		background: var(--surface);
+		background: var(--surface-float-hover);
 	}
 
 	.head-title {

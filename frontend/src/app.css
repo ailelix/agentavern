@@ -119,6 +119,10 @@ textarea {
 	width: 100%;
 }
 
+select:hover:not(:disabled) {
+	border-color: var(--muted);
+}
+
 input:focus,
 select:focus,
 textarea:focus {

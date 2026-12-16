@@ -65,6 +65,10 @@
 			font-size: 11px;
 		}
 
+		.bottom-item:hover {
+			color: var(--text);
+		}
+
 		.bottom-item.active {
 			color: var(--accent);
 		}

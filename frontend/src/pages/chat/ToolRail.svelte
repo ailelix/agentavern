@@ -67,8 +67,8 @@
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		padding: 8px 0;
-		gap: 8px;
+		padding: 4px 0;
+		gap: 4px;
 		border-radius: var(--radius-pill);
 		background: var(--surface-float);
 		box-shadow: var(--shadow-float);
@@ -77,8 +77,8 @@
 
 	.tool-btn {
 		position: relative;
-		width: 30px;
-		height: 30px;
+		width: 36px;
+		height: 36px;
 		padding: 0;
 		border: 1px solid transparent;
 		border-radius: var(--radius-pill);
@@ -99,7 +99,7 @@
 
 	.tip {
 		position: absolute;
-		right: 38px;
+		right: 42px;
 		top: 50%;
 		transform: translateY(-50%);
 		background: var(--surface-2);

@@ -182,7 +182,7 @@
 	}
 
 	.book-toggle:hover:not(:disabled) {
-		background: transparent;
+		background: var(--surface-float-hover);
 	}
 
 	.book-name {
@@ -235,14 +235,14 @@
 		width: 100%;
 		justify-content: flex-start;
 		gap: 6px;
-		padding: 2px 0;
+		padding: 2px 4px;
 		border: none;
 		background: transparent;
 		text-align: left;
 	}
 
 	.entry-head:hover:not(:disabled) {
-		background: transparent;
+		background: var(--surface-float-hover);
 	}
 
 	.entry-title {

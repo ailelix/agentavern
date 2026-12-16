@@ -64,6 +64,10 @@
 		list-style: none;
 	}
 
+	.fold-summary:hover {
+		color: var(--text);
+	}
+
 	.fold-summary::before {
 		content: '▸ ';
 	}

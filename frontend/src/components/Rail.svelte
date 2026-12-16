@@ -111,7 +111,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		border-radius: var(--radius);
+		border-radius: var(--radius-pill);
 		color: var(--muted);
 		border: 1px solid transparent;
 		padding: 0;

@@ -182,6 +182,11 @@
 		flex-shrink: 0;
 	}
 
+	.back-btn:hover {
+		color: var(--text);
+		border-color: var(--muted);
+	}
+
 	.avatar {
 		width: 52px;
 		height: 76px;

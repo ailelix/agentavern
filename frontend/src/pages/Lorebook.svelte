@@ -311,7 +311,7 @@
 	}
 
 	.entry-toggle:hover {
-		background: transparent;
+		background: var(--surface);
 	}
 
 	.entry-title {

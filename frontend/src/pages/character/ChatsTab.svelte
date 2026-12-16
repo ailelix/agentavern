@@ -217,7 +217,15 @@
 		font-size: 13px;
 	}
 
+	.menu button:hover:not(:disabled) {
+		background: var(--surface-float-hover);
+	}
+
 	.menu button.danger-item {
 		color: var(--danger);
+	}
+
+	.menu button.danger-item:hover:not(:disabled) {
+		background: rgba(226, 93, 112, 0.14);
 	}
 </style>
