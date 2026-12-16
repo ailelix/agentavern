@@ -500,6 +500,19 @@ export const zhCN: Record<string, string> = {
 	'tool.state_get': '读取状态',
 	'tool.state_patch': '更新状态',
 
+	// 生成状态动作文字
+	'activity.default': '咬文嚼字…',
+	'activity.lore_search': '正在翻阅世界书…',
+	'activity.lore_read': '正在细读设定…',
+	'activity.history_search': '正在回想往事…',
+	'activity.history_read': '正在重温旧事…',
+	'activity.dice_roll': '正在掷骰子…',
+	'activity.state_get': '正在清点状态…',
+	'activity.state_patch': '正在记下变化…',
+	'activity.read_draft': '正在通读草稿…',
+	'activity.edit_draft': '正在斟酌修改…',
+	'activity.commit_draft': '正在定稿…',
+
 	// 占位与 404
 	'notFound.title': '页面不存在',
 	'notFound.desc': '未找到你访问的地址或资源。',
