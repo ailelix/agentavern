@@ -46,6 +46,8 @@
 	let backgroundProfileId = $state<string>('');
 	let memoryUpdateMode = $state<'compaction' | 'every_reply'>('compaction');
 	let renderDepth = $state(5);
+	let compactRatio = $state(60);
+	let keepRatio = $state(45);
 	let presetKinds = $state<Record<number, string>>({});
 	let refreshingCatalog = $state(false);
 
@@ -85,6 +87,8 @@
 		defaultProfileId = s.default_profile_id ? String(s.default_profile_id) : '';
 		backgroundProfileId = s.background_profile_id ? String(s.background_profile_id) : '';
 		memoryUpdateMode = s.memory_update_mode;
+		compactRatio = s.memory_compact_ratio;
+		keepRatio = s.memory_keep_ratio;
 		renderDepth = s.render_depth;
 	}
 
@@ -168,6 +172,16 @@
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
 		}
 		syncSettingsFields();
+	}
+
+	// bind:value on a number input yields a number, or null once cleared.
+	function commitRatio(key: 'memory_compact_ratio' | 'memory_keep_ratio', value: unknown) {
+		const n = Math.round(Number(value));
+		if (!Number.isFinite(n) || value === null || value === '' || n === settingsStore.data[key]) {
+			syncSettingsFields();
+			return;
+		}
+		void putSettings({ [key]: n });
 	}
 
 	function commitRenderDepth() {
@@ -647,6 +661,29 @@
 							<option value="compaction">{t('settings.memoryModeCompaction')}</option>
 							<option value="every_reply">{t('settings.memoryModeEveryReply')}</option>
 						</select>
+					</Field>
+				</div>
+
+				<div class="grid-two">
+					<Field label={t('settings.compactRatio')} hint={t('settings.compactRatioHint')}>
+						<input
+							type="number"
+							min="20"
+							max="95"
+							step="1"
+							bind:value={compactRatio}
+							onchange={() => commitRatio('memory_compact_ratio', compactRatio)}
+						/>
+					</Field>
+					<Field label={t('settings.keepRatio')} hint={t('settings.keepRatioHint')}>
+						<input
+							type="number"
+							min="10"
+							max="90"
+							step="1"
+							bind:value={keepRatio}
+							onchange={() => commitRatio('memory_keep_ratio', keepRatio)}
+						/>
 					</Field>
 				</div>
 			</section>

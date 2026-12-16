@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,6 +19,8 @@ var allowedSettingsKeys = []string{
 	store.SettingDefaultProfile,
 	store.SettingBackgroundProfile,
 	store.SettingMemoryUpdateMode,
+	store.SettingMemoryCompactRatio,
+	store.SettingMemoryKeepRatio,
 	store.SettingRenderDepth,
 	store.SettingAppearance,
 }
@@ -26,6 +29,8 @@ type settingsDTO struct {
 	DefaultProfileID    *uint64         `json:"default_profile_id"`
 	BackgroundProfileID *uint64         `json:"background_profile_id"`
 	MemoryUpdateMode    string          `json:"memory_update_mode"`
+	MemoryCompactRatio  int             `json:"memory_compact_ratio"`
+	MemoryKeepRatio     int             `json:"memory_keep_ratio"`
 	RenderDepth         int             `json:"render_depth"`
 	Appearance          json.RawMessage `json:"appearance"`
 }
@@ -42,6 +47,9 @@ func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
 		RenderDepth:         parsePositiveIntOr(m[store.SettingRenderDepth], 5),
 		Appearance:          appearance,
 	}
+	ratios := memory.ParseRatios(m[store.SettingMemoryCompactRatio], m[store.SettingMemoryKeepRatio])
+	dto.MemoryCompactRatio = int(math.Round(ratios.Compact * 100))
+	dto.MemoryKeepRatio = int(math.Round(ratios.Keep * 100))
 	if strings.TrimSpace(m[store.SettingMemoryUpdateMode]) == "every_reply" {
 		dto.MemoryUpdateMode = "every_reply"
 	}
@@ -73,6 +81,10 @@ func (s *Server) putSettings(c *gin.Context) {
 			return
 		}
 		updates[k] = encoded
+	}
+	if err := s.checkCompactionRatios(ctx, updates); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
+		return
 	}
 
 	for k, v := range updates {
@@ -138,6 +150,12 @@ func (s *Server) validateSettingValue(ctx context.Context, key string, val any) 
 	case store.SettingRenderDepth:
 		return validateIntSetting(key, val, 1, 9999)
 
+	case store.SettingMemoryCompactRatio:
+		return validateIntSetting(key, val, memory.MinCompactPercent, memory.MaxCompactPercent)
+
+	case store.SettingMemoryKeepRatio:
+		return validateIntSetting(key, val, memory.MinKeepPercent, memory.MaxKeepPercent)
+
 	case store.SettingMemoryUpdateMode:
 		str, ok := val.(string)
 		if !ok {
@@ -166,6 +184,29 @@ func (s *Server) validateSettingValue(ctx context.Context, key string, val any) 
 	default:
 		return "", fmt.Errorf("不允许修改设置项 %q", key)
 	}
+}
+
+// checkCompactionRatios rejects a patch that would leave the keep ratio at or above the
+// compaction trigger, using the stored (or default) value for whichever one is not patched.
+func (s *Server) checkCompactionRatios(ctx context.Context, updates map[string]string) error {
+	compact, hasCompact := updates[store.SettingMemoryCompactRatio]
+	keep, hasKeep := updates[store.SettingMemoryKeepRatio]
+	if !hasCompact && !hasKeep {
+		return nil
+	}
+	current := memory.LoadRatios(ctx, s.store)
+	c := int(math.Round(current.Compact * 100))
+	k := int(math.Round(current.Keep * 100))
+	if hasCompact {
+		c, _ = strconv.Atoi(compact)
+	}
+	if hasKeep {
+		k, _ = strconv.Atoi(keep)
+	}
+	if k >= c {
+		return fmt.Errorf("压缩后保留比例必须小于压缩触发比例")
+	}
+	return nil
 }
 
 func validateIntSetting(key string, val any, minVal, maxVal int) (string, error) {

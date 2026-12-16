@@ -40,6 +40,8 @@ export const settingsStore: {
 		default_profile_id: null,
 		background_profile_id: null,
 		memory_update_mode: 'compaction',
+		memory_compact_ratio: 60,
+		memory_keep_ratio: 45,
 		render_depth: 5,
 		appearance: {}
 	}

@@ -15,7 +15,10 @@ const (
 	SettingBackgroundProfile = "background_profile_id"
 	SettingAppearance        = "appearance"
 	SettingMemoryUpdateMode  = "memory_update_mode"
-	SettingRenderDepth       = "render_depth"
+	// SettingMemoryCompactRatio / SettingMemoryKeepRatio hold whole percents of the context window.
+	SettingMemoryCompactRatio = "memory_compact_ratio"
+	SettingMemoryKeepRatio    = "memory_keep_ratio"
+	SettingRenderDepth        = "render_depth"
 )
 
 // CreateAgentRun creates a new AgentRun record.

@@ -36,30 +36,75 @@ type Compactor struct {
 	ChunkTokens int
 }
 
-// Compaction thresholds as fractions of the chat model's context window. Raw history is
-// compacted once it exceeds triggerRatio of the window, down to keepRatio. Windows larger
-// than maxCompactionWindow are treated as that size so huge-context models don't resend
-// hundreds of thousands of tokens every turn.
+// Ratios are the compaction thresholds as fractions of the chat model's context window: raw
+// history is compacted once it exceeds Compact, down to Keep. Users bound huge windows by
+// overriding the model's context length, so there is no separate cap here.
+type Ratios struct {
+	Compact float64
+	Keep    float64
+}
+
+// DefaultRatios applies when the settings are unset or invalid.
+var DefaultRatios = Ratios{Compact: 0.60, Keep: 0.45}
+
+// Percent bounds accepted for the compaction settings; Keep must stay below Compact.
 const (
-	keepRatio           = 0.45
-	triggerRatio        = 0.60
-	maxCompactionWindow = 128000
+	MinCompactPercent = 20
+	MaxCompactPercent = 95
+	MinKeepPercent    = 10
+	MaxKeepPercent    = 90
 )
 
+func (r Ratios) valid() bool {
+	return r.Compact > 0 && r.Compact <= 1 && r.Keep > 0 && r.Keep < r.Compact
+}
+
 // Thresholds derives (keep, chunk) token counts from a context window size.
-func Thresholds(contextTokens int) (keep, chunk int) {
+func Thresholds(contextTokens int, r Ratios) (keep, chunk int) {
 	if contextTokens <= 0 {
 		contextTokens = DefaultMaxContextTokens
 	}
-	contextTokens = min(contextTokens, maxCompactionWindow)
-	keep = int(float64(contextTokens) * keepRatio)
-	chunk = int(float64(contextTokens)*triggerRatio) - keep
+	if !r.valid() {
+		r = DefaultRatios
+	}
+	keep = int(float64(contextTokens) * r.Keep)
+	chunk = int(float64(contextTokens)*r.Compact) - keep
 	return keep, chunk
 }
 
+// ParseRatios turns the stored whole-percent settings into Ratios, falling back to
+// DefaultRatios when either is missing, out of range, or Keep is not below Compact.
+func ParseRatios(compactPct, keepPct string) Ratios {
+	pct := func(raw string, lo, hi int) (int, bool) {
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		return n, err == nil && n >= lo && n <= hi
+	}
+	r := DefaultRatios
+	if n, ok := pct(compactPct, MinCompactPercent, MaxCompactPercent); ok {
+		r.Compact = float64(n) / 100
+	}
+	if n, ok := pct(keepPct, MinKeepPercent, MaxKeepPercent); ok {
+		r.Keep = float64(n) / 100
+	}
+	if !r.valid() {
+		return DefaultRatios
+	}
+	return r
+}
+
+// LoadRatios reads the compaction ratios from settings; see ParseRatios.
+func LoadRatios(ctx context.Context, st *store.Store) Ratios {
+	if st == nil {
+		return DefaultRatios
+	}
+	compact, _ := st.GetSetting(ctx, store.SettingMemoryCompactRatio)
+	keep, _ := st.GetSetting(ctx, store.SettingMemoryKeepRatio)
+	return ParseRatios(compact, keep)
+}
+
 // SetContextWindow sets KeepTokens/ChunkTokens from the chat model's context window.
-func (c *Compactor) SetContextWindow(contextTokens int) {
-	c.KeepTokens, c.ChunkTokens = Thresholds(contextTokens)
+func (c *Compactor) SetContextWindow(contextTokens int, r Ratios) {
+	c.KeepTokens, c.ChunkTokens = Thresholds(contextTokens, r)
 }
 
 // NewCompactor creates a Compactor backed by st. If run is nil, llm.Run is used.
@@ -70,7 +115,7 @@ func NewCompactor(st *store.Store, log *slog.Logger, run RunFunc) *Compactor {
 	if run == nil {
 		run = llm.Run
 	}
-	keep, chunk := Thresholds(0)
+	keep, chunk := Thresholds(0, DefaultRatios)
 	return &Compactor{
 		store:       st,
 		log:         log,

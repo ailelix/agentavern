@@ -110,7 +110,7 @@ func (s *Service) ScheduleCompaction(chatID uint64) {
 		if ch, err := s.store.GetChat(jobCtx, chatID); err == nil {
 			main, bg, err := s.resolveProfiles(jobCtx, ch)
 			if err == nil && main != nil {
-				compactor.SetContextWindow(main.contextTokens())
+				compactor.SetContextWindow(main.contextTokens(), memory.LoadRatios(jobCtx, s.store))
 			}
 			if err == nil && bg != nil {
 				compactor.Target = bg.Target
@@ -1024,7 +1024,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 					}
 					s.jobs.Submit(tc.chat.ID, jobName, func(jobCtx context.Context) error {
 						compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
-						compactor.SetContextWindow(tc.maxContextTokens)
+						compactor.SetContextWindow(tc.maxContextTokens, memory.LoadRatios(jobCtx, s.store))
 						compactor.Target = bgTarget
 						compactor.SystemPrompt = compPrompt
 						return compactor.ProcessAfterTurn(jobCtx, tc.chat.ID, msgID)

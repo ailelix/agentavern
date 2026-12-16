@@ -82,7 +82,7 @@ func (s *Server) getChatUsage(c *gin.Context) {
 	if contextWindow != nil {
 		windowForThresholds = *contextWindow
 	}
-	keep, chunk := memory.Thresholds(windowForThresholds)
+	keep, chunk := memory.Thresholds(windowForThresholds, memory.LoadRatios(ctx, s.store))
 	trigger := keep + chunk
 
 	var latestCtx *chatContextUsageDTO

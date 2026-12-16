@@ -425,6 +425,9 @@ export interface Settings {
 	default_profile_id: number | null;
 	background_profile_id: number | null;
 	memory_update_mode: 'compaction' | 'every_reply';
+	/** Whole percents of the chat model's context window. */
+	memory_compact_ratio: number;
+	memory_keep_ratio: number;
 	render_depth: number;
 	appearance: Partial<Appearance>;
 }
