@@ -1,0 +1,15 @@
+.git
+.github
+.claude
+.idea
+.vscode
+.superpowers
+.temp
+bin
+data
+config.toml
+*.db
+frontend/node_modules
+frontend/public/compat/vendor
+web/dist/*
+!web/dist/.gitkeep

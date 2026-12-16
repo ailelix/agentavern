@@ -1,0 +1,275 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend check, test, and build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - name: Backend vet and test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Upload frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          include-hidden-files: true
+          retention-days: 1
+
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.label }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: '386'
+            goarm: ''
+            label: '386'
+            ext: ''
+            archive: tar.gz
+          - goos: linux
+            goarch: amd64
+            goarm: ''
+            label: amd64
+            ext: ''
+            archive: tar.gz
+          - goos: linux
+            goarch: arm
+            goarm: '7'
+            label: armv7
+            ext: ''
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            goarm: ''
+            label: arm64
+            ext: ''
+            archive: tar.gz
+          - goos: linux
+            goarch: s390x
+            goarm: ''
+            label: s390x
+            ext: ''
+            archive: tar.gz
+          - goos: linux
+            goarch: riscv64
+            goarm: ''
+            label: riscv64
+            ext: ''
+            archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            goarm: ''
+            label: amd64
+            ext: ''
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            goarm: ''
+            label: arm64
+            ext: ''
+            archive: tar.gz
+          - goos: freebsd
+            goarch: amd64
+            goarm: ''
+            label: amd64
+            ext: ''
+            archive: tar.gz
+          - goos: freebsd
+            goarch: arm64
+            goarm: ''
+            label: arm64
+            ext: ''
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            goarm: ''
+            label: amd64
+            ext: '.exe'
+            archive: zip
+          - goos: windows
+            goarch: arm64
+            goarm: ''
+            label: arm64
+            ext: '.exe'
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Build and package
+        env:
+          VERSION: ${{ github.ref_name }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM_VAL: ${{ matrix.goarm }}
+          LABEL: ${{ matrix.label }}
+          EXT: ${{ matrix.ext }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          NAME="agentavern_${VERSION}_${GOOS}_${LABEL}"
+          STAGE="stage/${NAME}"
+          mkdir -p "${STAGE}" dist
+
+          if [ -n "${GOARM_VAL}" ]; then
+            export GOARM="${GOARM_VAL}"
+          fi
+
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X github.com/ailelix/AgenTavern/internal/version.Version=${VERSION}" \
+            -o "${STAGE}/agentavern${EXT}" .
+
+          cp LICENSE README.md README_EN.md example.toml "${STAGE}/"
+
+          if [ "${ARCHIVE}" = "zip" ]; then
+            (cd stage && zip -qr "../dist/${NAME}.zip" "${NAME}")
+          else
+            tar -C stage -czf "dist/${NAME}.tar.gz" "${NAME}"
+          fi
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.label }}
+          path: dist/*
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          LC_ALL=C sha256sum agentavern_* > checksums.txt
+          cat checksums.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_NOTES=""
+          if [ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" = "tag" ]; then
+            TAG_NOTES="$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}")"
+          fi
+          ARGS=(
+            release create "${TAG}"
+            dist/*
+            --repo "${GITHUB_REPOSITORY}"
+            --title "${TAG}"
+            --verify-tag
+          )
+          if [ -n "${TAG_NOTES}" ]; then
+            ARGS+=(--notes "${TAG_NOTES}")
+          else
+            ARGS+=(--generate-notes)
+          fi
+          if [[ "${TAG}" == *-* ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh "${ARGS[@]}"
+
+  docker:
+    name: Publish Docker image (GHCR)
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
