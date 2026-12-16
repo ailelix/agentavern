@@ -370,22 +370,22 @@ type TokenUsage struct {
 }
 
 type AgentRun struct {
-	ID           uint64 `gorm:"primaryKey"`
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
-	ChatID       uint64     `gorm:"index"`
-	MessageID    *uint64    `gorm:"index"`
-	Kind         string     `gorm:"size:32"` // turn | polish | fix | compaction | state_extract | memory_update
-	Status       string     `gorm:"size:32"`
-	Error        string     `gorm:"type:text"`
-	Steps        LongText   `gorm:"type:text"`
-	Usage        TokenUsage `gorm:"serializer:json;type:text"`
-	ProfileID    *uint64
-	ProfileName  string `gorm:"size:255"`
-	Model        string `gorm:"size:255"`
-	TTFTMs       *int64
-	FirstTokenMs *int64
-	TPS          *float64
+	ID               uint64 `gorm:"primaryKey"`
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	ChatID           uint64     `gorm:"index"`
+	MessageID        *uint64    `gorm:"index"`
+	Kind             string     `gorm:"size:32"` // turn | polish | fix | compaction | state_extract | memory_update
+	Status           string     `gorm:"size:32"`
+	Error            string     `gorm:"type:text"`
+	Steps            LongText   `gorm:"type:text"`
+	Usage            TokenUsage `gorm:"serializer:json;type:text"`
+	ProfileID        *uint64
+	ProfileName      string `gorm:"size:255"`
+	Model            string `gorm:"size:255"`
+	TTFTMs           *int64
+	FirstTokenMs     *int64
+	TPS              *float64
 	DurationMs       int64
 	CostUSD          *float64
 	ContextBreakdown LongText `gorm:"type:text"`
