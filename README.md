@@ -47,7 +47,7 @@ password = "your-access-password"
 
 ## 首次使用
 
-1. **添加供应商并创建模型方案**：打开「模型」页面，添加供应商（支持 `openai_chat` / `openai_responses` / `anthropic` / `gemini`）、填写 Base URL 与 API Key 并刷新模型列表，随后新建「模型方案」并设为默认（也可在「设置」中单独指定后台模型方案）
+1. **添加供应商并创建模型方案**：打开「模型」页面添加供应商并选择来源：4 个 Custom 协议（OpenAI Completions / OpenAI Responses / Anthropic Messages / Gemini，默认预填官方地址，也可改成中转或本地地址），或 AWS Bedrock、Azure、Vertex AI、Mistral、xAI、DeepSeek、MiniMax、Cohere、Groq、Perplexity、OpenRouter、Cloudflare Workers AI 等具名来源；填写对应凭据后刷新模型列表，随后新建「模型方案」并设为默认（也可在「设置」中单独指定后台模型方案）
 2. **导入卡和预设**：在「角色卡」页面拖放或选择 SillyTavern 角色卡（PNG/JSON）、预设 JSON、世界书或正则脚本导入；可在「预设」页面切换当前预设并编辑条目
 3. **新建聊天**：点击导入的角色进入详情页，选择开场白与人设后点击「开始新聊天」，即可在聊天界面进行对话、切换 Swipe、查看状态与记忆
 

@@ -47,7 +47,7 @@ Leaving `password` empty or omitted disables login authentication. When enabled,
 
 ## First-Time Setup
 
-1. **Add a Provider and Model Profile**: Open the **Models** page, add a provider (`openai_chat` / `openai_responses` / `anthropic` / `gemini`), enter your Base URL and API Key, and refresh the model list. Then create a **Model Profile** and set it as default (you can also assign a separate background profile in **Settings**).
+1. **Add a Provider and Model Profile**: Open the **Models** page, add a provider and pick its source: one of four Custom protocols (OpenAI Completions / OpenAI Responses / Anthropic Messages / Gemini, prefilled with the official endpoint and changeable to a relay or local server), or a named source such as AWS Bedrock, Azure, Vertex AI, Mistral, xAI, DeepSeek, MiniMax, Cohere, Groq, Perplexity, OpenRouter or Cloudflare Workers AI. Enter its credentials and refresh the model list. Then create a **Model Profile** and set it as default (you can also assign a separate background profile in **Settings**).
 2. **Import Cards and Presets**: On the **Characters** page, drag and drop or select SillyTavern character cards (PNG/JSON), preset JSON files, lorebooks, or regex scripts to import. Switch the active preset and edit entries on the **Presets** page.
 3. **Start a Chat**: Open an imported character, pick a greeting and persona, and click **Start New Chat** to chat, switch swipes, and inspect state and memory.
 
