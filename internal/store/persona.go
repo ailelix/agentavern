@@ -55,6 +55,14 @@ func (s *Store) DeletePersona(ctx context.Context, id uint64) error {
 	return s.db.WithContext(ctx).Delete(&model.Persona{}, id).Error
 }
 
+// UpdatePersonaAvatar updates AvatarPath on a persona.
+func (s *Store) UpdatePersonaAvatar(ctx context.Context, id uint64, avatarPath string) error {
+	return s.db.WithContext(ctx).
+		Model(&model.Persona{}).
+		Where("id = ?", id).
+		Update("avatar_path", avatarPath).Error
+}
+
 // DefaultPersona returns the persona marked IsDefault, or gorm.ErrRecordNotFound if none.
 func (s *Store) DefaultPersona(ctx context.Context) (*model.Persona, error) {
 	var p model.Persona

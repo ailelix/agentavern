@@ -1047,6 +1047,7 @@ type personaDTO struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
+	Avatar      string    `json:"avatar"`
 	AvatarPath  string    `json:"avatar_path"`
 	IsDefault   bool      `json:"is_default"`
 }
@@ -1058,9 +1059,43 @@ func toPersonaDTO(p model.Persona) personaDTO {
 		UpdatedAt:   p.UpdatedAt,
 		Name:        p.Name,
 		Description: p.Description,
+		Avatar:      assetURL(p.AvatarPath),
 		AvatarPath:  p.AvatarPath,
 		IsDefault:   p.IsDefault,
 	}
+}
+
+func (s *Server) putPersonaAvatar(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := s.store.GetPersona(ctx, id); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if s.assets == nil {
+		writeErr(c, http.StatusInternalServerError, CodeInternal, "资源存储未初始化")
+		return
+	}
+	data, ext, ok := s.readAvatarUpload(c)
+	if !ok {
+		return
+	}
+	relPath, err := s.assets.Save("avatars", data, ext)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if err := s.store.UpdatePersonaAvatar(ctx, id, relPath); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"avatar":      assetURL(relPath),
+		"avatar_path": relPath,
+	})
 }
 
 func (s *Server) listPersonas(c *gin.Context) {

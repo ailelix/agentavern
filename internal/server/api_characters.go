@@ -268,6 +268,49 @@ func (s *Server) patchCharacter(c *gin.Context) {
 
 const maxAvatarBytes = 10 << 20
 
+func (s *Server) readAvatarUpload(c *gin.Context) (data []byte, ext string, ok bool) {
+	fh, err := c.FormFile("file")
+	if err != nil {
+		fh, err = c.FormFile("avatar")
+	}
+	if err != nil || fh == nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请上传头像图片文件")
+		return nil, "", false
+	}
+	f, err := fh.Open()
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "无法读取上传的文件")
+		return nil, "", false
+	}
+	defer f.Close()
+
+	data, err = io.ReadAll(io.LimitReader(f, maxAvatarBytes+1))
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取上传的文件失败")
+		return nil, "", false
+	}
+	if len(data) == 0 {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "上传的图片文件为空")
+		return nil, "", false
+	}
+	if len(data) > maxAvatarBytes {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "头像文件大小不能超过 10MB")
+		return nil, "", false
+	}
+
+	ext = strings.ToLower(strings.TrimPrefix(filepath.Ext(fh.Filename), "."))
+	switch ext {
+	case "png", "jpg", "jpeg", "webp", "gif":
+	default:
+		ext, ok = sniffImageExt(data)
+		if !ok {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "仅支持 png、jpg、webp 或 gif 格式的图片")
+			return nil, "", false
+		}
+	}
+	return data, ext, true
+}
+
 func (s *Server) putCharacterAvatar(c *gin.Context) {
 	id, ok := parseUintParam(c, "id")
 	if !ok {
@@ -283,45 +326,9 @@ func (s *Server) putCharacterAvatar(c *gin.Context) {
 		return
 	}
 
-	fh, err := c.FormFile("file")
-	if err != nil {
-		fh, err = c.FormFile("avatar")
-	}
-	if err != nil || fh == nil {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请上传头像图片文件")
+	data, ext, ok := s.readAvatarUpload(c)
+	if !ok {
 		return
-	}
-	f, err := fh.Open()
-	if err != nil {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "无法读取上传的文件")
-		return
-	}
-	defer f.Close()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxAvatarBytes+1))
-	if err != nil {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取上传的文件失败")
-		return
-	}
-	if len(data) == 0 {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "上传的图片文件为空")
-		return
-	}
-	if len(data) > maxAvatarBytes {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "头像文件大小不能超过 10MB")
-		return
-	}
-
-	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(fh.Filename), "."))
-	switch ext {
-	case "png", "jpg", "jpeg", "webp", "gif":
-	default:
-		var ok bool
-		ext, ok = sniffImageExt(data)
-		if !ok {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, "仅支持 png、jpg、webp 或 gif 格式的图片")
-			return
-		}
 	}
 
 	relPath, err := s.assets.Save("avatars", data, ext)

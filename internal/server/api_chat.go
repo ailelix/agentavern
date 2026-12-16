@@ -84,6 +84,7 @@ type chatDetailDTO struct {
 	CharacterAvatar string         `json:"character_avatar"`
 	PersonaID       *uint64        `json:"persona_id"`
 	PersonaName     string         `json:"persona_name"`
+	PersonaAvatar   string         `json:"persona_avatar"`
 	ProfileID       *uint64        `json:"profile_id"`
 	ProfileName     string         `json:"profile_name"`
 	Title           string         `json:"title"`
@@ -909,9 +910,13 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 		return nil, err
 	}
 	personaName := "User"
+	var personaAvatar string
 	if ch.PersonaID != nil {
-		if p, pErr := s.store.GetPersona(ctx, *ch.PersonaID); pErr == nil && p.Name != "" {
-			personaName = p.Name
+		if p, pErr := s.store.GetPersona(ctx, *ch.PersonaID); pErr == nil {
+			if p.Name != "" {
+				personaName = p.Name
+			}
+			personaAvatar = assetURL(p.AvatarPath)
 		}
 	}
 
@@ -969,6 +974,7 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 		CharacterAvatar: assetURL(char.AvatarPath),
 		PersonaID:       ch.PersonaID,
 		PersonaName:     personaName,
+		PersonaAvatar:   personaAvatar,
 		ProfileID:       ch.ProfileID,
 		ProfileName:     profileName,
 		Title:           ch.Title,
