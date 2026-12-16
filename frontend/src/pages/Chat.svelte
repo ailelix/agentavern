@@ -4,6 +4,7 @@
 	import Modal from '../components/Modal.svelte';
 	import NotFound from './NotFound.svelte';
 	import Composer from './chat/Composer.svelte';
+	import DraftText from './chat/DraftText.svelte';
 	import MessageItem from './chat/MessageItem.svelte';
 	import RunDetails from './chat/RunDetails.svelte';
 	import ToolMenu from './chat/ToolMenu.svelte';
@@ -14,6 +15,7 @@
 	import ScriptsPanel from './chat/panels/ScriptsPanel.svelte';
 	import StatePanel from './chat/panels/StatePanel.svelte';
 	import { activityLabel } from './chat/activity.ts';
+	import { DraftEditPlayer, type EditFrame } from './chat/draftEditPlayer.ts';
 	import { nextFollowBottom } from './chat/followBottom.ts';
 	import { consumeChatSSE, formatToolEventLine, type StreamMode } from './chat/stream.ts';
 	import { t } from '../i18n/index.ts';
@@ -117,11 +119,7 @@
 	// Assistant message being regenerated in place (new swipe); its container shows the progress.
 	let regenInPlaceId = $state<number | null>(null);
 	let liveOpen = $state(true);
-
-	// 1.5s highlight for draft_edit
-	let flashText = $state('');
-	let flashMsgId = $state<number | null>(null);
-	let flashTimer: ReturnType<typeof setTimeout> | null = null;
+	let editFrame = $state<EditFrame | null>(null);
 
 	let messagesEl: HTMLElement | undefined = $state();
 	let workspaceEl: HTMLElement | undefined = $state();
@@ -358,18 +356,6 @@
 		}
 	}
 
-	function triggerFlash(text: string, msgId: number | null) {
-		if (!text) return;
-		flashText = text;
-		flashMsgId = msgId;
-		if (flashTimer) clearTimeout(flashTimer);
-		flashTimer = setTimeout(() => {
-			flashText = '';
-			flashMsgId = null;
-			flashTimer = null;
-		}, 1500);
-	}
-
 	function cleanupScripts() {
 		const compat = getLoadedCompat();
 		if (compat?.unregisterIframe) {
@@ -521,7 +507,7 @@
 		if (unsubCompat) unsubCompat();
 		if (unsubJobs) unsubJobs();
 		if (abortCtrl) abortCtrl.abort();
-		if (flashTimer) clearTimeout(flashTimer);
+		editPlayer.clear();
 		cleanupScripts();
 		// Top-level scripts (e.g. a preset's floating console) only belong on the chat page.
 		void getLoadedCompat()?.setActivePreset?.(null);
@@ -574,6 +560,7 @@
 	}
 
 	function resetStreamState() {
+		editPlayer.clear();
 		stepTexts = {};
 		stepOrder = [];
 		streamScratches = [];
@@ -599,8 +586,15 @@
 				}
 			}
 		}
-		triggerFlash(newText, polishTargetId);
 	}
+
+	const editPlayer = new DraftEditPlayer({
+		getText: () => (streamMode === 'polish' ? streamText || polishDraftText : streamText),
+		apply: applyDraftEdit,
+		onframe: (frame) => {
+			editFrame = frame;
+		}
+	});
 
 	async function runSSEStream(
 		mode: StreamMode,
@@ -709,12 +703,10 @@
 					completedToolSteps += 1;
 				},
 				onDraftEdit: (oldStr, newStr) => {
-					applyDraftEdit(oldStr, newStr);
+					editPlayer.enqueue(oldStr, newStr);
 				},
 				onDone: async (saved) => {
-					if (saved && flashText) {
-						flashMsgId = saved.id;
-					}
+					await editPlayer.whenIdle();
 					const mvuFloor = saved?.floor ?? generatedFloor;
 					const turnStartData = turnStartMvu?.[mvuBaseFloor];
 					const oldMvuData =
@@ -738,6 +730,7 @@
 					}
 				},
 				onError: async (msg, receivedAnyEvent, status, code) => {
+					editPlayer.clear();
 					failure = msg;
 					if (status === 409 && code === 'no_profile') {
 						noProfileError = true;
@@ -996,7 +989,7 @@
 								live={regenInPlaceId === msg.id && (generating || streamError)
 									? liveProgress
 									: undefined}
-								flashing={flashMsgId === msg.id && Boolean(flashText)}
+								editFrame={isPolishing ? editFrame : null}
 								editing={editingMsgId === msg.id}
 								{savingEdit}
 								promptMode={promptMsgId === msg.id ? promptMode : null}
@@ -1061,7 +1054,7 @@
 					{/if}
 
 					{#if streamText && streamMode !== 'polish'}
-						<pre class="streaming-pre">{streamText}</pre>
+						<DraftText text={streamText} frame={editFrame} />
 					{/if}
 
 					{#if streamError}
@@ -1090,7 +1083,10 @@
 						activity={activityLabel(activityTool)}
 						{noProfile}
 						onsend={handleSend}
-						onstop={() => abortCtrl?.abort()}
+						onstop={() => {
+							editPlayer.clear();
+							abortCtrl?.abort();
+						}}
 						onmenu={() => (toolMenuOpen = !toolMenuOpen)}
 						onswipePrev={swipePrev}
 						onswipeNext={swipeNext}
@@ -1454,13 +1450,6 @@
 	.live-line {
 		font-size: 12.5px;
 		white-space: pre-wrap;
-	}
-
-	.streaming-pre {
-		margin: 0;
-		white-space: pre-wrap;
-		word-break: break-word;
-		font-family: inherit;
 	}
 
 	.stream-error {

@@ -7,6 +7,8 @@
 	import { shadowHtml } from '../../lib/display/shadow.ts';
 	import type { ChatDetail, ChatMessage } from '../../lib/types.ts';
 	import { appearance, settingsStore } from '../../stores/settings.svelte.ts';
+	import DraftText from './DraftText.svelte';
+	import type { EditFrame } from './draftEditPlayer.ts';
 	import InlinePrompt from './InlinePrompt.svelte';
 	import ProcessFold from './ProcessFold.svelte';
 	import StatsLine from './StatsLine.svelte';
@@ -21,7 +23,7 @@
 		polishDraftText: string;
 		/** While this message is being regenerated in place: replaces the body, keeps header/footer. */
 		live?: Snippet;
-		flashing: boolean;
+		editFrame: EditFrame | null;
 		editing: boolean;
 		savingEdit: boolean;
 		promptMode: 'polish' | 'fix' | null;
@@ -48,7 +50,7 @@
 		isPolishing,
 		polishDraftText,
 		live,
-		flashing,
+		editFrame,
 		editing,
 		savingEdit,
 		promptMode,
@@ -140,7 +142,6 @@
 <article
 	class="msg mes"
 	class:user={msg.role === 'user'}
-	class:flash-updated={flashing}
 	class:actions-open={touchActionsOpen}
 	mesid={msg.floor}
 	is_user={String(msg.role === 'user')}
@@ -266,7 +267,7 @@
 				</div>
 			</div>
 		{:else if isPolishing}
-			<pre class="streaming-pre">{polishDraftText}</pre>
+			<DraftText text={polishDraftText} frame={editFrame} />
 		{:else}
 			<div class="msg-segments mes_text">
 				{#each segments as seg, idx (idx)}
@@ -335,19 +336,6 @@
 
 	.mes_block {
 		min-width: 0;
-	}
-
-	.msg.flash-updated {
-		animation: flashAccent 1.5s ease-out;
-	}
-
-	@keyframes flashAccent {
-		0% {
-			box-shadow: inset 0 0 0 999px var(--accent-soft);
-		}
-		100% {
-			box-shadow: inset 0 0 0 999px transparent;
-		}
 	}
 
 	.meta-row {
@@ -449,13 +437,6 @@
 
 	.shadow-host {
 		min-width: 0;
-	}
-
-	.streaming-pre {
-		margin: 0;
-		white-space: pre-wrap;
-		word-break: break-word;
-		font-family: inherit;
 	}
 
 	.edit-box {
