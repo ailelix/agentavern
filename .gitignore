@@ -2,8 +2,6 @@
 .vscode/
 .idea/
 
-
-
 # Build output
 /bin/
 /web/dist/*
