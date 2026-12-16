@@ -524,3 +524,113 @@ func TestReplayMiniMaxCustomBaseURL(t *testing.T) {
 		t.Fatalf("unexpected minimax request path=%q key=%q", gotPath, gotKey)
 	}
 }
+
+func promptInputTokens(u model.TokenUsage) int64 {
+	return u.Input + u.CacheRead + u.CacheWrite
+}
+
+func TestStepEndUsage(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests == 1 {
+			flushWrite(w, `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"fake_lookup","arguments":"{\"q\":\"tavern\"}"}}]}}]}`+"\n\n")
+			flushWrite(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":30,"completion_tokens":8}}`+"\n\n")
+			flushWrite(w, "data: [DONE]\n\n")
+			return
+		}
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{"content":"Final prose."}}]}`+"\n\n")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":6}}`+"\n\n")
+		flushWrite(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	target := &Target{
+		Source:  model.SourceCustomOpenAIChat,
+		BaseURL: srv.URL,
+		Secrets: model.ProviderSecrets{APIKey: "sk-step-usage"},
+		Model:   "gpt-4o",
+	}
+	tools := []Tool{{
+		Name:        "fake_lookup",
+		Description: "lookup",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`),
+		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
+			return "found", nil
+		},
+	}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Run(ctx, target, Request{
+		Messages: []Message{
+			{Role: "system", Parts: []Part{{Text: "sys"}}},
+			{Role: "user", Parts: []Part{{Text: "go"}}},
+		},
+	}, tools, 4, "auto")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	var stepEnds []Event
+	for ev := range ch {
+		if ev.Kind == EventError {
+			t.Fatalf("unexpected error: %v", ev.Err)
+		}
+		if ev.Kind == EventStepEnd {
+			stepEnds = append(stepEnds, ev)
+		}
+	}
+	if len(stepEnds) != 2 {
+		t.Fatalf("got %d EventStepEnd events, want 2: %+v", len(stepEnds), stepEnds)
+	}
+	if got := promptInputTokens(stepEnds[0].Usage); got != 30 {
+		t.Fatalf("step 1 input usage = %d, want 30 (%+v)", got, stepEnds[0].Usage)
+	}
+	if got := promptInputTokens(stepEnds[1].Usage); got != 50 {
+		t.Fatalf("step 2 input usage = %d, want 50 (%+v)", got, stepEnds[1].Usage)
+	}
+}
+
+func TestStepEndUsageSingleStep(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{"content":"Single step."}}]}`+"\n\n")
+		flushWrite(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":4}}`+"\n\n")
+		flushWrite(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	target := &Target{
+		Source:  model.SourceCustomOpenAIChat,
+		BaseURL: srv.URL,
+		Secrets: model.ProviderSecrets{APIKey: "sk-single-step"},
+		Model:   "gpt-4o",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, err := Stream(ctx, target, sampleLayeredRequest())
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+
+	var stepEnds []Event
+	for ev := range ch {
+		if ev.Kind == EventError {
+			t.Fatalf("unexpected error: %v", ev.Err)
+		}
+		if ev.Kind == EventStepEnd {
+			stepEnds = append(stepEnds, ev)
+		}
+	}
+	if len(stepEnds) != 1 {
+		t.Fatalf("got %d EventStepEnd events, want 1: %+v", len(stepEnds), stepEnds)
+	}
+	if got := promptInputTokens(stepEnds[0].Usage); got != 42 {
+		t.Fatalf("single step input usage = %d, want 42 (%+v)", got, stepEnds[0].Usage)
+	}
+}

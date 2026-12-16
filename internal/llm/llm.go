@@ -81,7 +81,7 @@ type Event struct {
 	HadToolCalls bool             // populated when Kind == EventStepEnd
 	ToolCall     *ToolCall        // populated when Kind == EventToolCall
 	ToolResult   *ToolResult      // populated when Kind == EventToolResult
-	Usage        model.TokenUsage // populated only when Kind == EventDone
+	Usage        model.TokenUsage // populated when Kind == EventStepEnd or Kind == EventDone
 	Finish       string           // populated only when Kind == EventDone
 	Err          error            // populated only when Kind == EventError
 }
@@ -218,13 +218,15 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 	currentStep := 1
 	var stepText strings.Builder
 	var stepToolCalls int
+	var reportedUsage model.TokenUsage
 
-	flushStepEnd := func(withTools bool) bool {
+	flushStepEnd := func(withTools bool, usage model.TokenUsage) bool {
 		ev := Event{
 			Kind:         EventStepEnd,
 			Step:         currentStep,
 			HadToolCalls: withTools,
 			Text:         stepText.String(),
+			Usage:        usage,
 		}
 		stepText.Reset()
 		stepToolCalls = 0
@@ -276,7 +278,9 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 						return
 					}
 				}
-				if !flushStepEnd(hadTools) {
+				stepUsage := mapUsage(chunk.Usage)
+				reportedUsage = addUsage(reportedUsage, stepUsage)
+				if !flushStepEnd(hadTools, stepUsage) {
 					return
 				}
 			}
@@ -289,16 +293,18 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 		return
 	}
 
+	totalUsage := mapUsage(res.TotalUsage)
+
 	// Single-step streams do not emit stepSource=="goai" ChunkStepFinish chunks.
 	if stepText.Len() > 0 || stepToolCalls > 0 || currentStep == 1 {
-		if !flushStepEnd(stepToolCalls > 0) {
+		if !flushStepEnd(stepToolCalls > 0, subtractUsage(totalUsage, reportedUsage)) {
 			return
 		}
 	}
 
 	sendEvent(ctx, out, Event{
 		Kind:   EventDone,
-		Usage:  mapUsage(res.TotalUsage),
+		Usage:  totalUsage,
 		Finish: string(res.FinishReason),
 	})
 }
@@ -692,5 +698,25 @@ func mapUsage(u provider.Usage) model.TokenUsage {
 		CacheRead:  int64(u.CacheReadTokens),
 		CacheWrite: int64(u.CacheWriteTokens),
 		Reasoning:  int64(u.ReasoningTokens),
+	}
+}
+
+func addUsage(a, b model.TokenUsage) model.TokenUsage {
+	return model.TokenUsage{
+		Input:      a.Input + b.Input,
+		Output:     a.Output + b.Output,
+		CacheRead:  a.CacheRead + b.CacheRead,
+		CacheWrite: a.CacheWrite + b.CacheWrite,
+		Reasoning:  a.Reasoning + b.Reasoning,
+	}
+}
+
+func subtractUsage(total, sub model.TokenUsage) model.TokenUsage {
+	return model.TokenUsage{
+		Input:      max(0, total.Input-sub.Input),
+		Output:     max(0, total.Output-sub.Output),
+		CacheRead:  max(0, total.CacheRead-sub.CacheRead),
+		CacheWrite: max(0, total.CacheWrite-sub.CacheWrite),
+		Reasoning:  max(0, total.Reasoning-sub.Reasoning),
 	}
 }
