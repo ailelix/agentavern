@@ -15,6 +15,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/tokens"
 )
 
 //go:embed builtin.md
@@ -65,11 +66,40 @@ type resolvedLore struct {
 	forceTail bool
 }
 
+// SectionKeys lists the fixed prompt breakdown categories in display/palette order.
+var SectionKeys = []string{"system", "character", "lore", "memory", "history", "state", "tools", "other"}
+
+// Sections maps category keys from SectionKeys to estimated token counts.
+type Sections map[string]int
+
+func categoryForLabel(label string) string {
+	switch {
+	case label == "builtin" || strings.HasPrefix(label, "preset:"):
+		return "system"
+	case strings.HasPrefix(label, "char:") || strings.HasPrefix(label, "persona:"):
+		return "character"
+	case strings.HasPrefix(label, "lore:"):
+		return "lore"
+	default:
+		return "other"
+	}
+}
+
+func (s Sections) add(cat, text string) {
+	if s == nil || text == "" {
+		return
+	}
+	if n := tokens.Estimate(text); n > 0 {
+		s[cat] += n
+	}
+}
+
 // Built holds the assembled LLM request along with rendered Prefix and Tail strings for inspection/testing.
 type Built struct {
-	Request llm.Request
-	Prefix  string
-	Tail    string
+	Request  llm.Request
+	Prefix   string
+	Tail     string
+	Sections Sections
 }
 
 // Build assembles the four-layer prompt:
@@ -100,8 +130,9 @@ func Build(in Input) (Built, error) {
 		_ = rt.RunPreprocessing()
 	}
 
+	sections := make(Sections)
 	loreBuckets := classifyLore(in, rt)
-	prefix, dynamicFromPrefix := buildPrefix(in, loreBuckets, baseMacros)
+	prefix, dynamicFromPrefix := buildPrefix(in, loreBuckets, baseMacros, sections)
 
 	sysParts := make([]llm.Part, 0, 2)
 	if prefix != "" {
@@ -109,9 +140,10 @@ func Build(in Input) (Built, error) {
 	}
 	if memText := formatMemory(in.Memory); memText != "" {
 		sysParts = append(sysParts, llm.Part{Text: memText, CacheBreak: true})
+		sections.add("memory", memText)
 	}
 
-	convMsgs, err := buildHistory(in.Branch, in.Regex, macros, baseMacros)
+	convMsgs, err := buildHistory(in.Branch, in.Regex, macros, baseMacros, sections)
 	if err != nil {
 		return Built{}, err
 	}
@@ -130,17 +162,19 @@ func Build(in Input) (Built, error) {
 	}
 
 	exactBefore, exactAfter, flatInjects := resolveInjections(in, rt, loreBuckets.injects, len(sysParts) > 0, convMsgs, lastUserConvIdx, baseMacros)
-	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, baseMacros)
+	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, baseMacros, sections)
 
 	if lastUserConvIdx >= 0 && (len(exactBefore) > 0 || len(exactAfter) > 0) {
 		origParts := convMsgs[lastUserConvIdx].Parts
 		rebuilt := make([]llm.Part, 0, len(exactBefore)+len(origParts)+len(exactAfter))
 		for _, txt := range exactBefore {
 			rebuilt = append(rebuilt, llm.Part{Text: txt, CacheBreak: false})
+			sections.add("lore", txt)
 		}
 		rebuilt = append(rebuilt, origParts...)
 		for _, txt := range exactAfter {
 			rebuilt = append(rebuilt, llm.Part{Text: txt, CacheBreak: false})
+			sections.add("lore", txt)
 		}
 		convMsgs[lastUserConvIdx].Parts = rebuilt
 	}
@@ -171,9 +205,10 @@ func Build(in Input) (Built, error) {
 	reqMsgs = append(reqMsgs, convMsgs...)
 
 	return Built{
-		Request: llm.Request{Messages: reqMsgs},
-		Prefix:  prefix,
-		Tail:    tail,
+		Request:  llm.Request{Messages: reqMsgs},
+		Prefix:   prefix,
+		Tail:     tail,
+		Sections: sections,
 	}, nil
 }
 
@@ -309,7 +344,7 @@ func presetSource(e model.PresetEntry) string {
 	return "preset:" + e.Identifier
 }
 
-func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros) (string, []dynamicSegment) {
+func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, sections Sections) (string, []dynamicSegment) {
 	var segs []string
 	var dynamic []dynamicSegment
 
@@ -330,6 +365,7 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros) (string
 		}
 		if strings.TrimSpace(expanded) != "" {
 			segs = append(segs, expanded)
+			sections.add(categoryForLabel(label), expanded)
 		}
 	}
 
@@ -355,6 +391,7 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros) (string
 		}
 		if strings.TrimSpace(expanded) != "" {
 			segs = append(segs, expanded)
+			sections.add("lore", expanded)
 		}
 	}
 
@@ -538,7 +575,7 @@ func resolveInjections(
 	return exactBefore, exactAfter, flattened
 }
 
-func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, flatInjects []string, baseMacros StaticMacros) string {
+func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, flatInjects []string, baseMacros StaticMacros, sections Sections) string {
 	var segs []string
 
 	appendExpanded := func(expanded string, label string, flaggedEJS bool) {
@@ -560,6 +597,7 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 		}
 		if strings.TrimSpace(text) != "" {
 			segs = append(segs, text)
+			sections.add(categoryForLabel(label), text)
 		}
 	}
 
@@ -577,6 +615,7 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 		if rl.hasPre {
 			if strings.TrimSpace(rl.preText) != "" {
 				segs = append(segs, rl.preText)
+				sections.add("lore", rl.preText)
 			}
 			return
 		}
@@ -591,6 +630,7 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 
 	if strings.TrimSpace(in.StateView) != "" {
 		segs = append(segs, in.StateView)
+		sections.add("state", in.StateView)
 	}
 
 	// Dynamic segments relocated from ① in their original ① order.
@@ -598,6 +638,7 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 		if d.preRendered {
 			if strings.TrimSpace(d.raw) != "" {
 				segs = append(segs, d.raw)
+				sections.add(categoryForLabel(d.label), d.raw)
 			}
 			continue
 		}
@@ -630,12 +671,14 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 	for _, s := range flatInjects {
 		if strings.TrimSpace(s) != "" {
 			segs = append(segs, s)
+			sections.add("lore", s)
 		}
 	}
 	if rt != nil {
 		for _, s := range rt.TailInjectPrompts() {
 			if strings.TrimSpace(s) != "" {
 				segs = append(segs, s)
+				sections.add("other", s)
 			}
 		}
 	}
@@ -647,7 +690,9 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 		if strings.TrimSpace(inj.Content) == "" {
 			continue
 		}
-		segs = append(segs, fmt.Sprintf("[%s]\n%s", role, inj.Content))
+		txt := fmt.Sprintf("[%s]\n%s", role, inj.Content)
+		segs = append(segs, txt)
+		sections.add("other", txt)
 	}
 
 	// 5. @@generate_after / [GENERATE:AFTER] entries at the end of ④.
@@ -666,7 +711,7 @@ func formatMemory(m *model.MemoryVersion) string {
 	return memory.Format(m)
 }
 
-func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Macros, baseMacros StaticMacros) ([]llm.Message, error) {
+func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Macros, baseMacros StaticMacros, sections Sections) ([]llm.Message, error) {
 	var turns []model.Message
 	for _, m := range branch {
 		if m.Role == "system" {
@@ -699,6 +744,7 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 			Role:  "user",
 			Parts: []llm.Part{{Text: StartNewChatPrompt}},
 		})
+		sections.add("history", StartNewChatPrompt)
 	}
 
 	// Exclude the synthetic trailing placeholder from regex depth calculation so user message stays depth 0.
@@ -714,7 +760,7 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 		}
 
 		if m.Role == "assistant" && m.ToolEvents != "" {
-			out = appendToolEventsReplay(out, string(m.ToolEvents))
+			out = appendToolEventsReplay(out, string(m.ToolEvents), sections)
 			if m.Content == "" {
 				continue
 			}
@@ -732,15 +778,22 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 			Role:  m.Role,
 			Parts: []llm.Part{{Text: text}},
 		})
+		sections.add("history", text)
 	}
 	return out, nil
 }
 
-func appendToolEventsReplay(out []llm.Message, raw string) []llm.Message {
+func appendToolEventsReplay(out []llm.Message, raw string, sections Sections) []llm.Message {
 	var te llm.ToolEvents
 	if err := json.Unmarshal([]byte(raw), &te); err != nil {
 		slog.Warn("invalid ToolEvents JSON, skipping replay", "err", err)
 		return out
+	}
+	toolEventCat := func(name string) string {
+		if strings.HasPrefix(name, "lore_") {
+			return "lore"
+		}
+		return "history"
 	}
 	for _, step := range te.Steps {
 		if len(step.Calls) > 0 {
@@ -748,6 +801,7 @@ func appendToolEventsReplay(out []llm.Message, raw string) []llm.Message {
 			for i := range step.Calls {
 				c := step.Calls[i]
 				parts[i] = llm.Part{ToolCall: &c}
+				sections.add(toolEventCat(c.Name), c.Name+string(c.Input))
 			}
 			out = append(out, llm.Message{
 				Role:  "assistant",
@@ -759,6 +813,7 @@ func appendToolEventsReplay(out []llm.Message, raw string) []llm.Message {
 			for i := range step.Results {
 				r := step.Results[i]
 				parts[i] = llm.Part{ToolResult: &r}
+				sections.add(toolEventCat(r.Name), r.Output)
 			}
 			out = append(out, llm.Message{
 				Role:  "tool",
