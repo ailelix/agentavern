@@ -386,8 +386,9 @@ type AgentRun struct {
 	TTFTMs       *int64
 	FirstTokenMs *int64
 	TPS          *float64
-	DurationMs   int64
-	CostUSD      *float64
+	DurationMs       int64
+	CostUSD          *float64
+	ContextBreakdown LongText `gorm:"type:text"`
 }
 
 type SchemaVersion struct {

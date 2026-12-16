@@ -25,11 +25,12 @@ func (s *Store) CreateAgentRun(ctx context.Context, run *model.AgentRun) error {
 
 // AgentRunMetrics holds timing and cost metrics recorded for an AgentRun.
 type AgentRunMetrics struct {
-	TTFTMs       *int64
-	FirstTokenMs *int64
-	TPS          *float64
-	DurationMs   int64
-	CostUSD      *float64
+	TTFTMs           *int64
+	FirstTokenMs     *int64
+	TPS              *float64
+	DurationMs       int64
+	CostUSD          *float64
+	ContextBreakdown model.LongText
 }
 
 // FinishAgentRun updates the status, error, steps, and token usage of an AgentRun.
@@ -42,17 +43,18 @@ func (s *Store) FinishAgentRunWithMetrics(ctx context.Context, id uint64, status
 	return s.db.WithContext(ctx).
 		Model(&model.AgentRun{}).
 		Where("id = ?", id).
-		Select("status", "error", "steps", "usage", "ttft_ms", "first_token_ms", "tps", "duration_ms", "cost_usd").
+		Select("status", "error", "steps", "usage", "ttft_ms", "first_token_ms", "tps", "duration_ms", "cost_usd", "context_breakdown").
 		Updates(&model.AgentRun{
-			Status:       status,
-			Error:        errMsg,
-			Steps:        steps,
-			Usage:        usage,
-			TTFTMs:       m.TTFTMs,
-			FirstTokenMs: m.FirstTokenMs,
-			TPS:          m.TPS,
-			DurationMs:   m.DurationMs,
-			CostUSD:      m.CostUSD,
+			Status:           status,
+			Error:            errMsg,
+			Steps:            steps,
+			Usage:            usage,
+			TTFTMs:           m.TTFTMs,
+			FirstTokenMs:     m.FirstTokenMs,
+			TPS:              m.TPS,
+			DurationMs:       m.DurationMs,
+			CostUSD:          m.CostUSD,
+			ContextBreakdown: m.ContextBreakdown,
 		}).Error
 }
 

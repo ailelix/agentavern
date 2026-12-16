@@ -307,6 +307,8 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 
 	var (
 		totalUsage       model.TokenUsage
+		draftUsage       model.TokenUsage
+		reviewUsage      model.TokenUsage
 		reasoningBuf     strings.Builder
 		scratchParts     []string
 		loopTranscript   []llm.Message
@@ -336,6 +338,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 	draft = res.finalDraft
 	draftStep = res.finalDraftStep
+	draftUsage = res.finalDraftUsage
 	lastStepHadTools = res.lastHadTools
 
 	// Step 3: If loop stopped on a tool call step (hit maxSteps), force a no-tool draft step.
@@ -363,6 +366,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		stepSummaries = append(stepSummaries, fbRes.summaries...)
 		draft = fbRes.finalDraft
 		draftStep = fbRes.finalDraftStep
+		draftUsage = fbRes.finalDraftUsage
 	}
 
 	// Step 4: Optional review loop (tool calls here are NOT written to ToolEvents).
@@ -402,6 +406,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			return
 		}
 		totalUsage = addUsage(totalUsage, revRes.usage)
+		reviewUsage = revRes.usage
 		reasoningBuf.WriteString(revRes.reasoning)
 		stepSummaries = append(stepSummaries, revRes.summaries...)
 	}
@@ -473,17 +478,19 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		pricing = in.Target.Pricing
 	}
 	metrics := rec.finish(draftStep, draft, totalUsage, pricing)
+	breakdownJSON := buildContextBreakdownJSON(built.Sections, mainTools, loopTranscript, draftUsage, stepSummaries, reviewUsage)
 
 	stepsBytes, _ := json.Marshal(turnRunSteps{
 		Steps:     stepSummaries,
 		Reasoning: reasoningBuf.String(),
 	})
 	if err := in.Store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsBytes), totalUsage, store.AgentRunMetrics{
-		TTFTMs:       metrics.TTFTMs,
-		FirstTokenMs: metrics.FirstTokenMs,
-		TPS:          metrics.TPS,
-		DurationMs:   metrics.DurationMs,
-		CostUSD:      metrics.CostUSD,
+		TTFTMs:           metrics.TTFTMs,
+		FirstTokenMs:     metrics.FirstTokenMs,
+		TPS:              metrics.TPS,
+		DurationMs:       metrics.DurationMs,
+		CostUSD:          metrics.CostUSD,
+		ContextBreakdown: breakdownJSON,
 	}); err != nil {
 		log.Warn("finish agent run failed", "run_id", run.ID, "err", err)
 	}
@@ -533,15 +540,16 @@ type consumeOpts struct {
 }
 
 type consumeResult struct {
-	finalDraft     string
-	finalDraftStep int
-	lastHadTools   bool
-	scratches      []string
-	summaries      []stepSummary
-	toolSteps      []llm.ToolStep
-	transcript     []llm.Message
-	reasoning      string
-	usage          model.TokenUsage
+	finalDraft      string
+	finalDraftStep  int
+	finalDraftUsage model.TokenUsage
+	lastHadTools    bool
+	scratches       []string
+	summaries       []stepSummary
+	toolSteps       []llm.ToolStep
+	transcript      []llm.Message
+	reasoning       string
+	usage           model.TokenUsage
 }
 
 func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) (consumeResult, error) {
@@ -558,7 +566,7 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 	curStepNum := 1
 	var gotDone bool
 
-	finalizeStep := func(step int, hadTools bool, fullText string) {
+	finalizeStep := func(step int, hadTools bool, fullText string, stepUsage model.TokenUsage) {
 		if cur.ended {
 			return
 		}
@@ -611,6 +619,7 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 			out.lastHadTools = false
 			out.finalDraft = text
 			out.finalDraftStep = opts.stepOffset + step
+			out.finalDraftUsage = stepUsage
 		}
 
 		cur = &stepAcc{}
@@ -665,12 +674,12 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 				}
 			}
 		case llm.EventStepEnd:
-			finalizeStep(step, ev.HadToolCalls, ev.Text)
+			finalizeStep(step, ev.HadToolCalls, ev.Text, ev.Usage)
 		case llm.EventDone:
 			gotDone = true
 			out.usage = ev.Usage
 			if !cur.ended && (cur.text.Len() > 0 || len(cur.calls) > 0) {
-				finalizeStep(curStepNum, len(cur.calls) > 0, cur.text.String())
+				finalizeStep(curStepNum, len(cur.calls) > 0, cur.text.String(), ev.Usage)
 			}
 		case llm.EventError:
 			out.reasoning = reasoningBuf.String()
