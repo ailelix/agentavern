@@ -2,11 +2,7 @@
 	import BreakdownBar from '../../../components/BreakdownBar.svelte';
 	import { formatCostUSD, formatPercent } from '../../../format.ts';
 	import { formatNumber, t } from '../../../i18n/index.ts';
-	import {
-		formatCompactTokens,
-		sumTokenUsage,
-		usageInsights
-	} from '../../../lib/tokenBreakdown.ts';
+	import { formatCompactTokens, sumTokenUsage } from '../../../lib/tokenBreakdown.ts';
 	import type { ChatUsage } from '../../../lib/types.ts';
 
 	interface Props {
@@ -14,8 +10,6 @@
 	}
 
 	let { usageData }: Props = $props();
-
-	let insights = $derived(usageData ? usageInsights(usageData) : []);
 </script>
 
 <div class="panel-inner">
@@ -106,11 +100,6 @@
 					<strong class="stat-val mono">{formatNumber(usageData.totals.turns)}</strong>
 				</div>
 			</div>
-			{#if usageData.totals.unpriced_runs > 0}
-				<p class="muted unpriced-note">
-					{t('usage.unpricedNote', { n: usageData.totals.unpriced_runs })}
-				</p>
-			{/if}
 		</section>
 
 		{#if usageData.by_model.length > 0}
@@ -132,17 +121,6 @@
 								{m.cost_usd !== null ? formatCostUSD(m.cost_usd) : '—'}
 							</span>
 						</li>
-					{/each}
-				</ul>
-			</section>
-		{/if}
-
-		{#if insights.length > 0}
-			<section class="sec">
-				<h4>{t('usage.insights')}</h4>
-				<ul class="insight-list">
-					{#each insights as tip, idx (idx)}
-						<li>{tip}</li>
 					{/each}
 				</ul>
 			</section>
@@ -239,8 +217,7 @@
 		background: var(--accent);
 	}
 
-	.compact-note,
-	.unpriced-note {
+	.compact-note {
 		margin: 0;
 		font-size: 11.5px;
 	}
@@ -310,15 +287,6 @@
 	.model-cost {
 		color: var(--text);
 		flex-shrink: 0;
-	}
-
-	.insight-list {
-		margin: 0;
-		padding-left: 16px;
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		color: var(--text);
 	}
 
 	.mono {

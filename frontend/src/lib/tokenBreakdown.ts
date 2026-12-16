@@ -1,5 +1,5 @@
 import { formatNumber, t } from '../i18n/index.ts';
-import type { ChatUsage, TokenUsage } from './types.ts';
+import type { TokenUsage } from './types.ts';
 
 export const SECTION_KEYS = [
 	'system',
@@ -56,7 +56,13 @@ export function segments(categories: Record<string, number>): BreakdownSegment[]
 
 export function sumTokenUsage(u: TokenUsage | null | undefined): number {
 	if (!u) return 0;
-	return (u.input ?? 0) + (u.output ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0) + (u.reasoning ?? 0);
+	return (
+		(u.input ?? 0) +
+		(u.output ?? 0) +
+		(u.cache_read ?? 0) +
+		(u.cache_write ?? 0) +
+		(u.reasoning ?? 0)
+	);
 }
 
 export function formatCompactTokens(n: number): string {
@@ -71,64 +77,4 @@ export function formatCompactTokens(n: number): string {
 
 export function formatPct(ratio: number): string {
 	return `${Math.round(ratio * 100)}%`;
-}
-
-export function usageInsights(u: ChatUsage): string[] {
-	const insights: string[] = [];
-
-	if (u.context) {
-		const segs = segments(u.context.breakdown.categories);
-		if (segs.length > 0 && segs[0].share >= 0.4) {
-			insights.push(
-				t('usage.insightTopCategory', {
-					name: categoryLabel(segs[0].key),
-					pct: formatPct(segs[0].share)
-				})
-			);
-		}
-
-		const trigger = u.context.compaction_trigger;
-		if (trigger != null && trigger > 0) {
-			const historyTokens = u.context.breakdown.categories.history ?? 0;
-			if (historyTokens >= trigger) {
-				insights.push(t('usage.insightCompactionSoon'));
-			} else {
-				insights.push(
-					t('usage.insightCompactionDist', {
-						n: formatCompactTokens(trigger - historyTokens)
-					})
-				);
-			}
-		}
-	}
-
-	const reviewTotal = sumTokenUsage(u.review_usage);
-	const turnKind = u.by_kind.find((k) => k.kind === 'turn');
-	const turnTotal = sumTokenUsage(turnKind?.usage);
-	if (turnTotal > 0 && reviewTotal / turnTotal >= 0.3) {
-		insights.push(
-			t('usage.insightReview', {
-				pct: formatPct(reviewTotal / turnTotal)
-			})
-		);
-	}
-
-	if (u.totals.cache_hit_rate != null && u.totals.cache_hit_rate < 0.3) {
-		insights.push(
-			t('usage.insightLowCache', {
-				pct: formatPct(u.totals.cache_hit_rate)
-			})
-		);
-	}
-
-	if (u.by_model.length >= 2) {
-		insights.push(
-			t('usage.insightModels', {
-				n: u.by_model.length,
-				model: u.by_model[0].model
-			})
-		);
-	}
-
-	return insights.slice(0, 3);
 }

@@ -549,12 +549,8 @@ export const zhCN: Record<string, string> = {
 	'usage.cat.other': '其他',
 	'usage.segmentTooltip': '{name} · {tokens} · {pct}',
 	'usage.emptyBreakdown': '暂无构成数据',
-	'usage.insightTopCategory': '{name}占上下文 {pct}',
 	'usage.insightCompactionDist': '距离记忆压缩还有约 {n}',
 	'usage.insightCompactionSoon': '下一回合会压缩记忆',
-	'usage.insightReview': '审稿占本聊天回合用量 {pct}',
-	'usage.insightLowCache': '缓存命中偏低（{pct}）',
-	'usage.insightModels': '用过 {n} 个模型，花费最多的是 {model}',
 	'panel.usageTitle': '用量',
 	'usage.promptTokens': '总输入 Token',
 	'usage.estimated': '估算',
@@ -579,10 +575,8 @@ export const zhCN: Record<string, string> = {
 	'usage.totalTokens': '总 Token',
 	'usage.cacheHitRate': '缓存命中率',
 	'usage.turnsCount': '回合数',
-	'usage.unpricedNote': '{n} 次运行无价格',
 	'usage.byModel': '按模型',
 	'usage.modelMeta': '{turns} 回合 · {tokens} tokens',
-	'usage.insights': '提示',
 	'usage.emptyChat': '当前聊天暂无用量记录',
 	'usage.noContext': '当前分支暂无上下文构成数据'
 };
