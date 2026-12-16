@@ -171,6 +171,13 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/settings", s.getSettings)
 	api.PUT("/settings", s.putSettings)
 
+	api.GET("/user-profile", s.getUserProfile)
+	api.PUT("/user-profile", s.putUserProfile)
+	api.DELETE("/user-profile", s.deleteUserProfile)
+	api.POST("/user-profile/run", s.runUserProfile)
+	api.GET("/user-profile/scope", s.getUserProfileScope)
+	api.PUT("/user-profile/scope", s.putUserProfileScope)
+
 	api.GET("/characters/:id/chats", s.listCharacterChats)
 	api.POST("/characters/:id/chats", s.createCharacterChat)
 	api.GET("/chats/:id", s.getChat)

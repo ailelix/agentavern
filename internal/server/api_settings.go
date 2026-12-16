@@ -23,6 +23,8 @@ var allowedSettingsKeys = []string{
 	store.SettingMemoryKeepRatio,
 	store.SettingRenderDepth,
 	store.SettingAppearance,
+	store.SettingUserProfileEnabled,
+	store.SettingUserProfileBatch,
 }
 
 type settingsDTO struct {
@@ -33,6 +35,8 @@ type settingsDTO struct {
 	MemoryKeepRatio     int             `json:"memory_keep_ratio"`
 	RenderDepth         int             `json:"render_depth"`
 	Appearance          json.RawMessage `json:"appearance"`
+	UserProfileEnabled  bool            `json:"user_profile_enabled"`
+	UserProfileBatch    int             `json:"user_profile_batch"`
 }
 
 func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
@@ -46,6 +50,8 @@ func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
 		MemoryUpdateMode:    memory.DefaultMemoryUpdateMode,
 		RenderDepth:         parsePositiveIntOr(m[store.SettingRenderDepth], 5),
 		Appearance:          appearance,
+		UserProfileEnabled:  strings.TrimSpace(m[store.SettingUserProfileEnabled]) == "1",
+		UserProfileBatch:    parseIntInRangeOr(m[store.SettingUserProfileBatch], 5, 200, 20),
 	}
 	ratios := memory.ParseRatios(m[store.SettingMemoryCompactRatio], m[store.SettingMemoryKeepRatio])
 	dto.MemoryCompactRatio = int(math.Round(ratios.Compact * 100))
@@ -181,6 +187,19 @@ func (s *Server) validateSettingValue(ctx context.Context, key string, val any) 
 		}
 		return string(encoded), nil
 
+	case store.SettingUserProfileEnabled:
+		b, ok := val.(bool)
+		if !ok {
+			return "", fmt.Errorf("%s 必须为布尔值", key)
+		}
+		if b {
+			return "1", nil
+		}
+		return "0", nil
+
+	case store.SettingUserProfileBatch:
+		return validateIntSetting(key, val, 5, 200)
+
 	default:
 		return "", fmt.Errorf("不允许修改设置项 %q", key)
 	}
@@ -249,6 +268,14 @@ func parseOptionalUint(raw string) *uint64 {
 func parsePositiveIntOr(raw string, def int) int {
 	v, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || v <= 0 {
+		return def
+	}
+	return v
+}
+
+func parseIntInRangeOr(raw string, minVal, maxVal, def int) int {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < minVal || v > maxVal {
 		return def
 	}
 	return v

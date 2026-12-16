@@ -73,6 +73,22 @@ func (s *Store) ListRunsForChat(ctx context.Context, chatID uint64) ([]model.Age
 	return runs, err
 }
 
+// LatestAgentRunByKind returns the most recent AgentRun with the given kind, or nil if none exists.
+func (s *Store) LatestAgentRunByKind(ctx context.Context, kind string) (*model.AgentRun, error) {
+	var run model.AgentRun
+	err := s.db.WithContext(ctx).
+		Where("kind = ?", kind).
+		Order("id desc").
+		First(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
 // TurnRunForMessage returns the kind=turn AgentRun that produced an assistant message, or nil if none exists.
 func (s *Store) TurnRunForMessage(ctx context.Context, msg *model.Message) (*model.AgentRun, error) {
 	if msg == nil || msg.Role != "assistant" || msg.ParentID == nil {
