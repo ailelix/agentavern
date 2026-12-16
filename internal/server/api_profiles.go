@@ -157,7 +157,7 @@ func (s *Server) createProfile(c *gin.Context) {
 
 	maxSteps := req.MaxSteps
 	if maxSteps <= 0 {
-		maxSteps = 6
+		maxSteps = 16
 	}
 	prof := &model.ModelProfile{
 		Name:                  name,

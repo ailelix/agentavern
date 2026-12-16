@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	defaultMaxSteps    = 6
+	defaultMaxSteps    = 16
 	reviewMaxSteps     = 6
 	streamTimeout      = 10 * time.Minute
 	callInputMaxRunes  = 300

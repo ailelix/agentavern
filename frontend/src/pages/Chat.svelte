@@ -144,7 +144,7 @@
 		return profiles.find((p) => p.id === targetId) ?? null;
 	});
 
-	let maxSteps = $derived(activeProfile?.max_steps ?? 6);
+	let maxSteps = $derived(activeProfile?.max_steps ?? 16);
 	let noProfile = $derived(profiles.length === 0 || noProfileError);
 	let lastMessage = $derived(
 		chat && chat.messages.length > 0 ? chat.messages[chat.messages.length - 1] : null

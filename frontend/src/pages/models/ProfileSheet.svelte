@@ -39,7 +39,7 @@
 	let topPStr = $state('');
 	let maxOutStr = $state('');
 	let reasoningEffort = $state('');
-	let maxSteps = $state(6);
+	let maxSteps = $state(16);
 	let reviewEnabled = $state(false);
 	let stateExtractorEnabled = $state(true);
 	let advancedOpen = $state(false);
@@ -84,7 +84,7 @@
 			topPStr = profile.top_p !== null ? String(profile.top_p) : '';
 			maxOutStr = profile.max_output_tokens !== null ? String(profile.max_output_tokens) : '';
 			reasoningEffort = profile.reasoning_effort || '';
-			maxSteps = profile.max_steps || 6;
+			maxSteps = profile.max_steps || 16;
 			reviewEnabled = profile.review_enabled;
 			stateExtractorEnabled = profile.state_extractor_enabled;
 		} else {
@@ -97,7 +97,7 @@
 			topPStr = '';
 			maxOutStr = '';
 			reasoningEffort = '';
-			maxSteps = 6;
+			maxSteps = 16;
 			reviewEnabled = false;
 			stateExtractorEnabled = true;
 		}
@@ -260,7 +260,7 @@
 				top_p: parseOptFloat(topPStr),
 				max_output_tokens: parseOptInt(maxOutStr),
 				reasoning_effort: reasoningEffort,
-				max_steps: Math.max(1, Math.min(50, Math.round(maxSteps) || 6)),
+				max_steps: Math.max(1, Math.min(50, Math.round(maxSteps) || 16)),
 				review_enabled: reviewEnabled,
 				state_extractor_enabled: stateExtractorEnabled
 			};
