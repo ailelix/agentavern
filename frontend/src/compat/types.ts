@@ -59,10 +59,16 @@ export interface CallGenerateOptions {
 	orderedPrompts?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
 }
 
+/** SillyTavern generate() types we can run: a reply to the user's latest message, or a new swipe. */
+export type GenerateTurnType = 'normal' | 'regenerate' | 'swipe';
+
 export interface CompatHostHooks {
 	onToast?: (level: 'info' | 'success' | 'warning' | 'error', text: string) => void;
 	onRefreshChat?: () => Promise<void>;
 	onTriggerTurn?: () => Promise<void>;
+	onNewChat?: () => Promise<void>;
+	/** Runs a turn and resolves once the reply is saved; rejects with the reason otherwise. */
+	onGenerate?: (type: GenerateTurnType) => Promise<void>;
 	onScriptButtonsChange?: (scriptId: string, buttons: ScriptButton[]) => void;
 }
 

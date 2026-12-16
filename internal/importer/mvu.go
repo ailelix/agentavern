@@ -29,11 +29,10 @@ type rawTavernHelper struct {
 }
 
 type rawCardScript struct {
-	ID      string          `json:"id"`
-	Name    string          `json:"name"`
-	Content string          `json:"content"`
-	Enabled *bool           `json:"enabled"`
-	Buttons json.RawMessage `json:"buttons"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	Enabled *bool  `json:"enabled"`
 }
 
 // mvuResult holds all MVU-related outputs extracted from a card.
@@ -219,15 +218,11 @@ func extractCardScripts(exts map[string]json.RawMessage) []model.CardScript {
 		if s.Enabled != nil {
 			enabled = *s.Enabled
 		}
-		var buttons json.RawMessage
-		if trimmed := bytes.TrimSpace(s.Buttons); len(trimmed) > 0 && string(trimmed) != "null" {
-			buttons = trimmed
-		}
 		out = append(out, model.CardScript{
 			Name:    s.Name,
 			Content: model.LongText(s.Content),
 			Enabled: enabled,
-			Buttons: buttons,
+			Buttons: ScriptButtons(rawObj),
 			Raw:     bytes.TrimSpace(rawObj),
 		})
 	}
@@ -1234,6 +1229,34 @@ func extractLiteralTagFromRegex(findRegex string) string {
 		return "<" + m[1] + "></" + m[1] + ">"
 	}
 	return ""
+}
+
+// ScriptButtons returns a 酒馆助手 script's buttons as a JSON array (never nil). Current
+// scripts keep them under `button: {enabled, buttons}`, where enabled=false hides them all;
+// older ones have a top-level `buttons` array.
+func ScriptButtons(rawScript json.RawMessage) json.RawMessage {
+	var s struct {
+		Button *struct {
+			Enabled *bool           `json:"enabled"`
+			Buttons json.RawMessage `json:"buttons"`
+		} `json:"button"`
+		Buttons json.RawMessage `json:"buttons"`
+	}
+	empty := json.RawMessage("[]")
+	if err := json.Unmarshal(rawScript, &s); err != nil {
+		return empty
+	}
+	list := s.Buttons
+	if s.Button != nil {
+		if s.Button.Enabled != nil && !*s.Button.Enabled {
+			return empty
+		}
+		list = s.Button.Buttons
+	}
+	if trimmed := bytes.TrimSpace(list); len(trimmed) > 0 && trimmed[0] == '[' {
+		return trimmed
+	}
+	return empty
 }
 
 // ExtractScripts returns the 酒馆助手 scripts stored in a card's or preset's `extensions`

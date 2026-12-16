@@ -4,6 +4,8 @@ import type { CompatSyncCache } from './cache.ts';
 import { deepClone } from './cache.ts';
 import type { CompatEventBus, EventListenerFn } from './events.ts';
 import { tavern_events } from './events.ts';
+import type { GenerateTurnType } from './types.ts';
+import { t } from '../i18n/index.ts';
 
 /**
  * A `window.SillyTavern` on the app's own (top) window.
@@ -12,8 +14,9 @@ import { tavern_events } from './events.ts';
  * console carried by a preset) look for the top-most window that has `SillyTavern` and run there,
  * so they can draw UI over the whole page. This exposes the slice of
  * `SillyTavern.getContext()` those scripts use: the active preset as chatCompletionSettings
- * (toggles are saved back to our preset entries), chat metadata, extension settings, events,
- * and a silent chat-completion call.
+ * (toggles are saved back to our preset entries), the current character as the only entry of
+ * `characters` (so `characterId` is "0", as in SillyTavern it indexes that list), chat metadata,
+ * extension settings, events, slash commands, and a silent chat-completion call.
  */
 
 const OWNER = 'host-top';
@@ -32,6 +35,32 @@ export const st_event_types = {
 } as const;
 
 type RawPrompt = { role: 'system' | 'user' | 'assistant'; content: string };
+
+/** What the top-level context needs from the compat host. */
+export interface TopSillyTavernHost {
+	/** A silent chat completion over the given messages. */
+	generateRaw: (prompts: RawPrompt[]) => Promise<string>;
+	/** Runs a slash-command pipeline and returns its final pipe value. */
+	runSlash: (text: string) => Promise<string>;
+	/** Expands {{char}}/{{user}}/variable macros. */
+	substituteParams: (text: string) => string;
+	/** Runs a chat turn like pressing send/regenerate; resolves when the reply is saved. */
+	generate: (type: GenerateTurnType) => Promise<void>;
+}
+
+const GENERATE_TYPES = new Set<string>(['normal', 'regenerate', 'swipe']);
+
+/** What SillyTavern's executeSlashCommandsWithOptions resolves to. */
+interface SlashCommandResult {
+	interrupt: boolean;
+	pipe: string;
+	isBreak: boolean;
+	isAborted: boolean;
+	isQuietlyAborted: boolean;
+	abortReason: string;
+	isError: boolean;
+	errorMessage: string;
+}
 
 function emptySettings(): STChatCompletionSettings {
 	return { preset_settings_openai: '', prompts: [], prompt_order: [] };
@@ -80,8 +109,28 @@ export class TopSillyTavern {
 	constructor(
 		private bus: CompatEventBus,
 		private cache: CompatSyncCache,
-		private generateRaw: (prompts: RawPrompt[]) => Promise<string>
+		private host: TopSillyTavernHost
 	) {}
+
+	private async executeSlash(text: string): Promise<SlashCommandResult> {
+		const result: SlashCommandResult = {
+			interrupt: false,
+			pipe: '',
+			isBreak: false,
+			isAborted: false,
+			isQuietlyAborted: false,
+			abortReason: '',
+			isError: false,
+			errorMessage: ''
+		};
+		try {
+			result.pipe = await this.host.runSlash(String(text ?? ''));
+		} catch (err) {
+			result.isError = true;
+			result.errorMessage = err instanceof Error ? err.message : String(err);
+		}
+		return result;
+	}
 
 	install() {
 		const w = window as unknown as { SillyTavern?: unknown };
@@ -180,7 +229,10 @@ export class TopSillyTavern {
 			})),
 			name1: cache.chatDetail?.display?.user_name ?? cache.chatDetail?.persona_name ?? 'User',
 			name2: cache.chatDetail?.display?.char_name ?? cache.chatDetail?.character_name ?? '',
-			characterId: cache.characterId,
+			// Not cloned: the card can be large and scripts call getContext() often (SillyTavern
+			// hands out its live object too).
+			characters: cache.stCharacter ? [cache.stCharacter] : [],
+			characterId: cache.stCharacter ? '0' : undefined,
 			chatId: String(this.chatId || ''),
 			getCurrentChatId: () => (this.chatId ? String(this.chatId) : undefined),
 			mainApi: 'openai',
@@ -195,12 +247,23 @@ export class TopSillyTavern {
 			}),
 			ChatCompletionService: {
 				processRequest: async (body: { messages?: RawPrompt[] }) => ({
-					content: await this.generateRaw(Array.isArray(body?.messages) ? body.messages : [])
+					content: await this.host.generateRaw(Array.isArray(body?.messages) ? body.messages : [])
 				})
 			},
 			getTokenCountAsync: async (text: string) => estimateTokens(String(text ?? '')),
 			getTokenizerModel: () => 'estimate',
 			getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+			substituteParams: (text: string) => this.host.substituteParams(String(text ?? '')),
+			// SillyTavern's main generation entry. `quiet`/`continue`/`impersonate` have no
+			// counterpart in our turn model, so they reject instead of doing something else.
+			generate: async (type = 'normal') => {
+				if (!GENERATE_TYPES.has(type)) {
+					throw new Error(t('chat.generateUnsupported', { type: String(type) }));
+				}
+				await this.host.generate(type as GenerateTurnType);
+			},
+			executeSlashCommandsWithOptions: (text: string) => this.executeSlash(text),
+			executeSlashCommands: (text: string) => this.executeSlash(text),
 			eventSource: {
 				on,
 				once: (ev: string, fn: EventListenerFn) => bus.once(OWNER, ev, fn),

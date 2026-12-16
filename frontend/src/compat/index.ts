@@ -65,9 +65,15 @@ class CompatHostRuntime implements CompatGlobal {
 	>();
 	private initPromise: Promise<void> | null = null;
 	private loadedChatId = 0;
-	readonly topST = new TopSillyTavern(this.bus, this.cache, (prompts) =>
-		this.runGenerateRaw({ ordered_prompts: prompts })
-	);
+	readonly topST = new TopSillyTavern(this.bus, this.cache, {
+		generateRaw: (prompts) => this.runGenerateRaw({ ordered_prompts: prompts }),
+		runSlash: (text) => executeSlashCommand(text, this.buildSlashContext(undefined)),
+		substituteParams: (text) => this.substitudeMacros(text),
+		generate: async (type) => {
+			if (!this.hooks.onGenerate) throw new Error('generate is unavailable outside a chat');
+			await this.hooks.onGenerate(type);
+		}
+	});
 
 	[key: string]: unknown;
 
@@ -795,6 +801,11 @@ class CompatHostRuntime implements CompatGlobal {
 			trigger: async () => {
 				if (this.hooks.onTriggerTurn) {
 					await this.hooks.onTriggerTurn();
+				}
+			},
+			newChat: async () => {
+				if (this.hooks.onNewChat) {
+					await this.hooks.onNewChat();
 				}
 			},
 			gen: async (prompt) => {

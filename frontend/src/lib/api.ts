@@ -458,6 +458,9 @@ export const api = {
 			method: 'DELETE'
 		}),
 
+	/** The character as SillyTavern's getContext().characters entry (original card JSON). */
+	getSTCharacter: (charId: number) =>
+		apiFetch<Record<string, unknown>>(`/api/characters/${charId}/st-character`),
 	listCharacterChats: (charId: number) =>
 		apiFetch<ChatListItem[]>(`/api/characters/${charId}/chats`),
 	createCharacterChat: (

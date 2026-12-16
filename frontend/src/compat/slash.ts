@@ -8,6 +8,8 @@ export interface SlashExecContext {
 	send: (text: string) => Promise<void>;
 	sendAs: (name: string, text: string) => Promise<void>;
 	trigger: () => Promise<void>;
+	/** Starts a new chat with the current character and opens it. */
+	newChat: () => Promise<void>;
 	gen: (prompt: string) => Promise<string>;
 	genraw: (prompt: string) => Promise<string>;
 	substitudeMacros: (text: string) => string;
@@ -355,6 +357,10 @@ export async function executeSlashCommand(
 			}
 			case 'trigger': {
 				await ctx.trigger();
+				break;
+			}
+			case 'newchat': {
+				await ctx.newChat();
 				break;
 			}
 			case 'gen':

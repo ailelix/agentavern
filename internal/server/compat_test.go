@@ -320,3 +320,86 @@ func TestPutCharacterStateSchemaAPI(t *testing.T) {
 		t.Fatalf("expected existing chat schema untouched, got %#v", chatHP)
 	}
 }
+
+func TestCardScriptButtonsAndSTCharacter(t *testing.T) {
+	env := setupTestServer(t, "")
+	card := `{"spec":"chara_card_v3","spec_version":"3.0","name":"Ark","data":{
+		"name":"Ark","first_mes":"hi","character_version":"V1.0",
+		"extensions":{
+			"story_stage":{"format":"ark-v1"},
+			"tavern_helper":{"scripts":[
+				{"type":"script","enabled":true,"id":"a","name":"Player","content":"console.log(1)",
+				 "button":{"enabled":true,"buttons":[{"name":"Open","visible":true}]}},
+				{"type":"script","enabled":true,"id":"b","name":"Hidden","content":"console.log(2)",
+				 "button":{"enabled":false,"buttons":[{"name":"Nope","visible":true}]}}
+			]}
+		}}}`
+	_, charID := importTestFile(t, env, "ark.json", []byte(card))
+
+	type scriptDTO struct {
+		ID      uint64          `json:"id"`
+		Name    string          `json:"name"`
+		Buttons json.RawMessage `json:"buttons"`
+	}
+	listScripts := func() []scriptDTO {
+		t.Helper()
+		code, raw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/characters/"+strconv.FormatUint(charID, 10)+"/scripts", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET scripts status = %d: %s", code, raw)
+		}
+		var out []scriptDTO
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal scripts: %v", err)
+		}
+		return out
+	}
+	want := map[string]string{"Player": `[{"name":"Open","visible":true}]`, "Hidden": `[]`}
+	check := func(scripts []scriptDTO) {
+		t.Helper()
+		if len(scripts) != 2 {
+			t.Fatalf("want 2 scripts, got %d", len(scripts))
+		}
+		for _, sc := range scripts {
+			if string(sc.Buttons) != want[sc.Name] {
+				t.Fatalf("script %s buttons = %s, want %s", sc.Name, sc.Buttons, want[sc.Name])
+			}
+		}
+	}
+	check(listScripts())
+
+	// Rows imported before button.buttons was read have NULL buttons; they are derived from raw.
+	if err := env.db.Exec("UPDATE card_scripts SET buttons = NULL").Error; err != nil {
+		t.Fatalf("clear buttons: %v", err)
+	}
+	check(listScripts())
+
+	code, raw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/characters/"+strconv.FormatUint(charID, 10)+"/st-character", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET st-character status = %d: %s", code, raw)
+	}
+	var stChar struct {
+		Name string `json:"name"`
+		Data struct {
+			CharacterVersion string `json:"character_version"`
+			Extensions       struct {
+				StoryStage   map[string]any `json:"story_stage"`
+				TavernHelper struct {
+					Scripts []struct {
+						Content string `json:"content"`
+					} `json:"scripts"`
+				} `json:"tavern_helper"`
+			} `json:"extensions"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &stChar); err != nil {
+		t.Fatalf("unmarshal st-character: %v", err)
+	}
+	if stChar.Name != "Ark" || stChar.Data.CharacterVersion != "V1.0" || stChar.Data.Extensions.StoryStage["format"] != "ark-v1" {
+		t.Fatalf("unexpected st-character: %s", raw)
+	}
+	for _, sc := range stChar.Data.Extensions.TavernHelper.Scripts {
+		if sc.Content != "" {
+			t.Fatalf("script content should be stripped: %s", raw)
+		}
+	}
+}

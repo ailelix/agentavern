@@ -58,6 +58,7 @@ function makeHarness() {
 		trigger: async () => {
 			triggers++;
 		},
+		newChat: async () => {},
 		gen: async (prompt) => `gen:${prompt}`,
 		genraw: async (prompt) => `raw:${prompt}`,
 		substitudeMacros: (text) =>

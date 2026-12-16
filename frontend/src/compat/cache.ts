@@ -160,6 +160,8 @@ export class CompatSyncCache {
 	characterId = 0;
 	chatDetail: ChatDetail | null = null;
 	characterDetail: CharacterDetail | null = null;
+	/** The card as SillyTavern stores it, for getContext().characters; null if unavailable. */
+	stCharacter: Record<string, unknown> | null = null;
 	chatLorebooks: ChatLorebook[] = [];
 	lorebooks: LorebookItem[] = [];
 	floors: CachedFloor[] = [];
@@ -179,22 +181,32 @@ export class CompatSyncCache {
 		this.chatDetail = chat;
 		this.characterId = chat.character_id;
 
-		const [charDetail, globalVars, charVars, chatVars, chatLorebooks, lorebooks, rawStates] =
-			await Promise.all([
-				api.getCharacter(chat.character_id),
-				api.getVariables('global', 0),
-				api.getVariables('character', chat.character_id),
-				api.getVariables('chat', chat.id),
-				api.getChatLorebooks(chat.id),
-				api.listLorebooks(),
-				Promise.all(
-					chat.messages.map((m) =>
-						api.getMessageRawState(m.id).catch(() => ({ data: {}, schema: null }))
-					)
+		const [
+			charDetail,
+			stCharacter,
+			globalVars,
+			charVars,
+			chatVars,
+			chatLorebooks,
+			lorebooks,
+			rawStates
+		] = await Promise.all([
+			api.getCharacter(chat.character_id),
+			api.getSTCharacter(chat.character_id).catch(() => null),
+			api.getVariables('global', 0),
+			api.getVariables('character', chat.character_id),
+			api.getVariables('chat', chat.id),
+			api.getChatLorebooks(chat.id),
+			api.listLorebooks(),
+			Promise.all(
+				chat.messages.map((m) =>
+					api.getMessageRawState(m.id).catch(() => ({ data: {}, schema: null }))
 				)
-			]);
+			)
+		]);
 
 		this.characterDetail = charDetail;
+		this.stCharacter = stCharacter;
 		this.chatLorebooks = chatLorebooks;
 		this.lorebooks = lorebooks;
 		this.variables = {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -206,6 +207,23 @@ func (s *Store) ListCardScriptsWithContent(ctx context.Context, charID uint64) (
 		return nil, err
 	}
 	return scripts, nil
+}
+
+// CardScriptRaw returns a card script's original 酒馆助手 JSON object.
+func (s *Store) CardScriptRaw(ctx context.Context, id uint64) (json.RawMessage, error) {
+	var sc model.CardScript
+	if err := s.db.WithContext(ctx).Select("id", "raw").First(&sc, id).Error; err != nil {
+		return nil, err
+	}
+	return sc.Raw, nil
+}
+
+// SetCardScriptButtons stores a card script's buttons (a JSON array).
+func (s *Store) SetCardScriptButtons(ctx context.Context, id uint64, buttons json.RawMessage) error {
+	return s.db.WithContext(ctx).
+		Model(&model.CardScript{ID: id}).
+		Select("Buttons").
+		Updates(model.CardScript{Buttons: buttons}).Error
 }
 
 // SetCardScriptEnabled toggles whether a character's card script runs in chat.

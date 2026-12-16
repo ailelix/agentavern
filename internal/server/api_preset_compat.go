@@ -54,16 +54,12 @@ func (s *Server) listPresetScripts(c *gin.Context) {
 		if strings.Contains(string(sc.Content), presetRegexBindingMarker) {
 			continue
 		}
-		buttons := sc.Buttons
-		if len(buttons) == 0 {
-			buttons = json.RawMessage("[]")
-		}
 		out = append(out, presetScriptDTO{
 			Key:     fmt.Sprintf("preset-%d-%d", p.ID, i),
 			Name:    sc.Name,
 			Content: string(sc.Content),
 			Enabled: sc.Enabled,
-			Buttons: buttons,
+			Buttons: sc.Buttons,
 		})
 	}
 	c.JSON(http.StatusOK, out)

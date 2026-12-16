@@ -244,6 +244,39 @@
 			onTriggerTurn: async () => {
 				handleRegenerate();
 			},
+			onGenerate: async (type: CompatMessageRenderType) => {
+				if (!chat) throw new Error(t('chat.streamError'));
+				if (noProfile) throw new Error(t('chat.noProfileBanner'));
+				if (generating) throw new Error(t('chat.generationBusy'));
+				// Pick up messages the script just added (e.g. its createChatMessages user turn).
+				chat = await api.getChat(chat.id);
+				const last = chat.messages[chat.messages.length - 1];
+				if (type === 'normal' && last?.role !== 'user') {
+					throw new Error(t('chat.generateNeedsUserLast'));
+				}
+				const chatId = chat.id;
+				const run = () =>
+					runSSEStream(
+						'regenerate',
+						`/api/chats/${chatId}/regenerate`,
+						undefined,
+						undefined,
+						undefined,
+						type
+					);
+				lastRetryAction = () => void run();
+				const failure = await run();
+				if (failure) throw new Error(failure);
+			},
+			onNewChat: async () => {
+				if (!chat) return;
+				const created = await api.createCharacterChat(chat.character_id, {
+					persona_id: chat.persona_id,
+					profile_id: chat.profile_id,
+					greeting: 0
+				});
+				navigate(`/chats/${created.id}`);
+			},
 			onScriptButtonsChange: () => {
 				syncScriptButtons();
 			}
@@ -559,8 +592,9 @@
 		optimisticUserText?: string,
 		targetMsgForPolish?: ChatMessage,
 		requestedCompatType?: CompatMessageRenderType
-	) {
-		if (!chat || generating) return;
+	): Promise<string | null> {
+		if (!chat || generating) return t('chat.generationBusy');
+		let failure: string | null = null;
 		const chatId = chat.id;
 		const prevMessages = chat.messages;
 		const previousLastMessage = prevMessages[prevMessages.length - 1];
@@ -686,6 +720,7 @@
 					}
 				},
 				onError: async (msg, receivedAnyEvent, status, code) => {
+					failure = msg;
 					if (status === 409 && code === 'no_profile') {
 						noProfileError = true;
 					}
@@ -702,6 +737,7 @@
 					streamError = msg;
 				},
 				onAbort: async (receivedAnyEvent) => {
+					failure = t('chat.generationAborted');
 					if (!receivedAnyEvent && optimisticUserText !== undefined && chat) {
 						chat = { ...chat, messages: prevMessages };
 					}
@@ -720,6 +756,7 @@
 			streamMode = null;
 			polishTargetId = null;
 		}
+		return failure;
 	}
 
 	function handleSend() {

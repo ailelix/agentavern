@@ -13,6 +13,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/ailelix/AgenTavern/internal/chat"
+	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
 )
@@ -352,8 +353,18 @@ func (s *Server) listCharacterScripts(c *gin.Context) {
 	out := make([]cardScriptFullDTO, len(scripts))
 	for i, sc := range scripts {
 		buttons := sc.Buttons
-		if len(bytes.TrimSpace(buttons)) == 0 {
-			buttons = json.RawMessage("[]")
+		if t := bytes.TrimSpace(buttons); len(t) == 0 || string(t) == "null" {
+			// Imported before the `button.buttons` shape was read: derive once and keep it.
+			raw, err := s.store.CardScriptRaw(ctx, sc.ID)
+			if err != nil {
+				s.mapAndWriteErr(c, err)
+				return
+			}
+			buttons = importer.ScriptButtons(raw)
+			if err := s.store.SetCardScriptButtons(ctx, sc.ID, buttons); err != nil {
+				s.mapAndWriteErr(c, err)
+				return
+			}
 		}
 		out[i] = cardScriptFullDTO{
 			ID:          sc.ID,
@@ -367,6 +378,72 @@ func (s *Server) listCharacterScripts(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, out)
+}
+
+// stCharacter returns the character the way scripts read it from SillyTavern's
+// getContext().characters: the original card JSON (spec v2/v3 `data` included) with our
+// current field values. 酒馆助手 script code is left out; those scripts are already running.
+func (s *Server) stCharacter(c *gin.Context) {
+	id, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	ch, err := s.store.GetCharacter(c.Request.Context(), id)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	card := map[string]any{}
+	dec := json.NewDecoder(strings.NewReader(string(ch.RawJSON)))
+	dec.UseNumber()
+	if err := dec.Decode(&card); err != nil || card == nil {
+		card = map[string]any{}
+	}
+	data, _ := card["data"].(map[string]any)
+	if data == nil {
+		data = map[string]any{}
+		card["data"] = data
+	}
+	for _, m := range []map[string]any{card, data} {
+		m["name"] = ch.Name
+		m["description"] = ch.Description
+		m["personality"] = ch.Personality
+		m["scenario"] = ch.Scenario
+		m["first_mes"] = ch.FirstMes
+		m["mes_example"] = ch.MesExample
+		m["tags"] = nonNilStrings(ch.Tags)
+	}
+	card["avatar"] = assetURL(ch.AvatarPath)
+	card["creatorcomment"] = ch.CreatorNotes
+	data["creator_notes"] = ch.CreatorNotes
+	data["alternate_greetings"] = nonNilStrings(ch.AltGreetings)
+	data["system_prompt"] = ch.SystemPrompt
+	data["post_history_instructions"] = ch.PostHistoryInstructions
+	exts, _ := data["extensions"].(map[string]any)
+	if exts == nil {
+		exts = map[string]any{}
+		data["extensions"] = exts
+	}
+	stripScriptContent := func(list any) {
+		items, _ := list.([]any)
+		for _, it := range items {
+			if sc, ok := it.(map[string]any); ok {
+				sc["content"] = ""
+			}
+		}
+	}
+	if th, ok := exts["tavern_helper"].(map[string]any); ok {
+		stripScriptContent(th["scripts"])
+	}
+	stripScriptContent(exts["TavernHelper_scripts"])
+	c.JSON(http.StatusOK, card)
+}
+
+func nonNilStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
 }
 
 type patchCardScriptReq struct {
