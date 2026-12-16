@@ -391,7 +391,7 @@ export const zhCN: Record<string, string> = {
 	'chat.goToModels': '前往模型页设置',
 	'chat.send': '发送',
 	'chat.stop': '停止',
-	'chat.inputPlaceholder': '输入消息…（Enter 发送，Shift+Enter 换行）',
+	'chat.inputPlaceholder': 'Enter 发送，Shift+Enter 换行',
 	'chat.generatingCompact': '生成中…（{k}/{max}）',
 	'chat.generatingWaiting': '生成中…',
 	'chat.toolCallsProgress': '工具调用（{k}/{max}）',
