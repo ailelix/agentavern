@@ -132,7 +132,7 @@ func TestPTRealSampleLord(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil, 0)
+	chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestPTRealSampleTauriCards(t *testing.T) {
 			}
 
 			ctx := context.Background()
-			chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil, 0)
+			chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil)
 			if err != nil {
 				t.Fatalf("CreateChat(%s): %v", fn, err)
 			}

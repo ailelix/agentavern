@@ -72,11 +72,12 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 
 	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-	// 1. Create chat with alt greeting (greeting=1): overrides applied and <UpdateVariable> stripped.
-	chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil, 1)
+	// 1. Create chat and swipe floor 0 to the alt greeting: overrides applied and <UpdateVariable> stripped.
+	chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
+	selectGreeting(t, st, chatObj, 1)
 	if chatObj.CurrentLeafID == nil {
 		t.Fatalf("expected greeting leaf message")
 	}
@@ -378,10 +379,11 @@ func TestCreateChatGreetingEJSRendered(t *testing.T) {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
 
-	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil, 1)
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
+	selectGreeting(t, st, chatObj, 1)
 	msg, err := st.GetMessage(ctx, *chatObj.CurrentLeafID)
 	if err != nil {
 		t.Fatalf("GetMessage: %v", err)
@@ -398,7 +400,7 @@ func TestCreateChatGreetingEJSRendered(t *testing.T) {
 	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: chDyn}); err != nil {
 		t.Fatalf("CreateCharacterGraph dyn: %v", err)
 	}
-	chatDyn, err := svc.CreateChat(ctx, chDyn.ID, nil, nil, 0)
+	chatDyn, err := svc.CreateChat(ctx, chDyn.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat dyn: %v", err)
 	}
@@ -416,7 +418,7 @@ func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _, charID := setupChatTest(t)
 
-	chatObj, err := svc.CreateChat(ctx, charID, nil, nil, 0)
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -473,5 +475,104 @@ func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {
 	}
 	if len(branch) != 5 {
 		t.Fatalf("expected all 5 messages preserved in DB branch, got %d", len(branch))
+	}
+}
+
+// selectGreeting swipes floor 0 to the idx-th greeting (in creation order) and updates chatObj.
+func selectGreeting(t *testing.T, st *store.Store, chatObj *model.Chat, idx int) {
+	t.Helper()
+	ctx := context.Background()
+	roots, err := st.Children(ctx, nil, chatObj.ID)
+	if err != nil {
+		t.Fatalf("Children: %v", err)
+	}
+	if idx >= len(roots) {
+		t.Fatalf("greeting %d not found, chat has %d", idx, len(roots))
+	}
+	id := roots[idx].ID
+	if err := st.SetCurrentLeaf(ctx, chatObj.ID, &id); err != nil {
+		t.Fatalf("SetCurrentLeaf: %v", err)
+	}
+	chatObj.CurrentLeafID = &id
+}
+
+func TestCreateChatAddsEveryGreetingAsFloorZeroSwipe(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := setupChatTest(t)
+
+	ch := &model.Character{
+		Name:         "SwipeGreetChar",
+		FirstMes:     "first",
+		AltGreetings: []string{"second", "", "fourth"},
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{
+		Character: ch,
+		StateTemplate: &model.StateTemplate{
+			Schema: state.Schema{Root: &state.Node{
+				Type:       "object",
+				Extensible: true,
+				Order:      []string{"好感度"},
+				Properties: map[string]*state.Node{"好感度": {Type: "number"}},
+			}},
+			Initial: `{"好感度":10}`,
+			GreetingOverrides: map[int][]state.PatchOp{
+				3: {
+					{Op: "set", Path: "好感度", Value: json.RawMessage("45")},
+					{Op: "set", Path: "心情", Value: json.RawMessage(`"好"`)},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	roots, err := st.Children(ctx, nil, chatObj.ID)
+	if err != nil {
+		t.Fatalf("Children: %v", err)
+	}
+	var got []string
+	for _, m := range roots {
+		got = append(got, string(m.Content))
+	}
+	if strings.Join(got, "|") != "first|second|fourth" {
+		t.Fatalf("floor-0 swipes = %q, want first|second|fourth (empty greeting skipped)", got)
+	}
+	persisted, err := st.GetChat(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("GetChat: %v", err)
+	}
+	if chatObj.CurrentLeafID == nil || persisted.CurrentLeafID == nil ||
+		*chatObj.CurrentLeafID != roots[0].ID || *persisted.CurrentLeafID != roots[0].ID {
+		t.Fatalf("expected first greeting selected, got %v / %v", chatObj.CurrentLeafID, persisted.CurrentLeafID)
+	}
+
+	snapOf := func(m model.Message) string {
+		t.Helper()
+		if m.StateSnapshotID == nil {
+			t.Fatalf("greeting %d has no snapshot", m.ID)
+		}
+		snap, err := st.GetSnapshotByID(ctx, *m.StateSnapshotID)
+		if err != nil {
+			t.Fatalf("GetSnapshotByID: %v", err)
+		}
+		return string(snap.Data)
+	}
+	if got := snapOf(roots[0]); got != `{"好感度":10}` {
+		t.Fatalf("first greeting state = %s", got)
+	}
+	if got := snapOf(roots[2]); !strings.Contains(got, `"好感度":45`) || !strings.Contains(got, `"心情":"好"`) {
+		t.Fatalf("fourth greeting state = %s, want its overrides applied", got)
+	}
+
+	ss, err := st.GetStateSchema(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("GetStateSchema: %v", err)
+	}
+	if ss.Schema.Root == nil || ss.Schema.Root.Properties["好感度"] == nil || ss.Schema.Root.Properties["心情"] == nil {
+		t.Fatalf("chat schema should union every greeting's paths, got %+v", ss.Schema.Root)
 	}
 }

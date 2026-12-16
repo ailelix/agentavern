@@ -465,7 +465,7 @@ export const api = {
 		apiFetch<ChatListItem[]>(`/api/characters/${charId}/chats`),
 	createCharacterChat: (
 		charId: number,
-		data: { persona_id?: number | null; profile_id?: number | null; greeting: number }
+		data: { persona_id?: number | null; profile_id?: number | null } = {}
 	) =>
 		apiFetch<ChatDetail>(`/api/characters/${charId}/chats`, {
 			method: 'POST',

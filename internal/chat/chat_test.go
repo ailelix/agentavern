@@ -91,7 +91,7 @@ func TestChatCreateSendAndAgentRun(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(ctx, charID, nil, nil, 0)
+	chat, err := svc.CreateChat(ctx, charID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestChatRegenerateSwipe(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(ctx, charID, nil, nil, 0)
+	chat, err := svc.CreateChat(ctx, charID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestChatCancelDuringStream(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(baseCtx, charID, nil, nil, 0)
+	chat, err := svc.CreateChat(baseCtx, charID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -248,16 +248,16 @@ func TestChatCancelDuringStream(t *testing.T) {
 	for range evCh {
 	}
 
-	// Only greeting + user message should exist; no assistant reply saved.
+	// Only the floor-0 greetings + user message should exist; no assistant reply saved.
 	var msgs []model.Message
-	if err := db.Where("chat_id = ?", chat.ID).Find(&msgs).Error; err != nil {
+	if err := db.Where("chat_id = ? AND parent_id IS NOT NULL", chat.ID).Find(&msgs).Error; err != nil {
 		t.Fatalf("query messages: %v", err)
 	}
-	if len(msgs) != 2 || msgs[1].Role != "user" {
-		t.Fatalf("expected only greeting and user message after cancel, got %+v", msgs)
+	if len(msgs) != 1 || msgs[0].Role != "user" {
+		t.Fatalf("expected only the user message after the greetings after cancel, got %+v", msgs)
 	}
 	updatedChat, _ := st.GetChat(baseCtx, chat.ID)
-	if updatedChat.CurrentLeafID == nil || *updatedChat.CurrentLeafID != msgs[1].ID {
+	if updatedChat.CurrentLeafID == nil || *updatedChat.CurrentLeafID != msgs[0].ID {
 		t.Fatalf("expected CurrentLeafID to stay on user message")
 	}
 
@@ -289,7 +289,7 @@ func TestChatConcurrentSendBusy(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(ctx, charID, nil, nil, 0)
+	chat, err := svc.CreateChat(ctx, charID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestPTInjectPromptStickyAcrossTurns(t *testing.T) {
 		return chEv, nil
 	}
 
-	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil, 0)
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -416,7 +416,7 @@ func TestRegenerateRetriesFailedTurn(t *testing.T) {
 		return ch, nil
 	}
 
-	chat, err := svc.CreateChat(ctx, charID, nil, nil, 0)
+	chat, err := svc.CreateChat(ctx, charID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}

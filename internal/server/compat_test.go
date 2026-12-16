@@ -65,7 +65,7 @@ func seedCompatCharacterAndChat(t *testing.T, env *testEnv) (uint64, uint64, []u
 		t.Fatalf("PutSetting: %v", err)
 	}
 
-	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}

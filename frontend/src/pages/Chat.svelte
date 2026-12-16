@@ -272,8 +272,7 @@
 				if (!chat) return;
 				const created = await api.createCharacterChat(chat.character_id, {
 					persona_id: chat.persona_id,
-					profile_id: chat.profile_id,
-					greeting: 0
+					profile_id: chat.profile_id
 				});
 				navigate(`/chats/${created.id}`);
 			},

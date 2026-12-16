@@ -26,7 +26,6 @@
 	let loading = $state(true);
 	let notFound = $state(false);
 	let activeTab = $state<'chats' | 'profile' | 'lorebook' | 'regex'>('chats');
-	let selectedGreeting = $state(0);
 	let creatingChat = $state(false);
 
 	const summaryParts = $derived.by(() => {
@@ -64,7 +63,6 @@
 			chats = chatList;
 			lorebooks = books;
 			regexScripts = rxList;
-			selectedGreeting = 0;
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 404) {
 				notFound = true;
@@ -86,9 +84,7 @@
 		if (!character || creatingChat) return;
 		creatingChat = true;
 		try {
-			const created = await api.createCharacterChat(character.id, {
-				greeting: selectedGreeting
-			});
+			const created = await api.createCharacterChat(character.id);
 			navigate(`/chats/${created.id}`);
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
@@ -122,18 +118,6 @@
 				{/if}
 			</div>
 			<div class="hero-actions">
-				{#if character.alt_greetings.length > 0}
-					<select
-						class="greeting-select"
-						aria-label={t('char.greetingSelect')}
-						bind:value={selectedGreeting}
-					>
-						<option value={0}>{t('char.mainGreeting')}</option>
-						{#each character.alt_greetings as _, idx (idx)}
-							<option value={idx + 1}>{t('char.altGreetingN', { n: idx + 1 })}</option>
-						{/each}
-					</select>
-				{/if}
 				<button type="button" class="primary" disabled={creatingChat} onclick={startNewChat}>
 					{creatingChat ? t('char.startingChat') : t('char.startChat')}
 				</button>
@@ -240,10 +224,6 @@
 		align-items: center;
 		gap: 8px;
 		flex-wrap: wrap;
-	}
-
-	.greeting-select {
-		width: auto;
 	}
 
 	.tab-body {

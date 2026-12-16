@@ -491,11 +491,11 @@ func TestCopyAndReplace(t *testing.T) {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
 
-	c1, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	c1, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat 1: %v", err)
 	}
-	c2, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	c2, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat 2: %v", err)
 	}
@@ -534,7 +534,7 @@ func TestBranchFromGreetingAndForeignID(t *testing.T) {
 	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
-	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -575,7 +575,7 @@ func TestSwipeOnlyLast(t *testing.T) {
 
 	ch := &model.Character{Name: "SwipeChar", FirstMes: "Greet"}
 	_ = env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch})
-	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, &prof.ID, 0)
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, &prof.ID)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -876,7 +876,7 @@ func TestPatchCharacterLorebook(t *testing.T) {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
 
-	c1, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	c1, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat 1: %v", err)
 	}
@@ -888,7 +888,7 @@ func TestPatchCharacterLorebook(t *testing.T) {
 		t.Fatalf("PATCH /api/characters/%d status = %d: %s", ch.ID, code, patchRaw)
 	}
 
-	c2, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	c2, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat 2: %v", err)
 	}
@@ -922,7 +922,7 @@ func TestSwipeSelectAndEditMemoryInvalidation(t *testing.T) {
 	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
-	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -1069,7 +1069,7 @@ func TestJobsEventsSSETransitions(t *testing.T) {
 	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
-	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil, 0)
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -1380,5 +1380,56 @@ func TestEditFieldsForNewFrontend(t *testing.T) {
 	if gotTpl.Schema.Root == nil || gotTpl.Schema.Root.Properties["hp"] == nil ||
 		gotTpl.Schema.Root.Properties["hp"].Rule != "0..100" || gotTpl.Initial["hp"] != float64(80) {
 		t.Fatalf("unexpected state-template response: %s", body)
+	}
+}
+
+func TestNewChatGreetingsSwipeOnFloorZero(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	ch := &model.Character{Name: "GreetSwipeChar", FirstMes: "Hi", AltGreetings: []string{"Yo"}}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	type detail struct {
+		ID       uint64 `json:"id"`
+		Messages []struct {
+			ID      uint64 `json:"id"`
+			Content string `json:"content"`
+			Swipe   struct {
+				Index    int      `json:"index"`
+				Total    int      `json:"total"`
+				Siblings []uint64 `json:"siblings"`
+			} `json:"swipe"`
+		} `json:"messages"`
+	}
+	decode := func(raw []byte) detail {
+		t.Helper()
+		var d detail
+		if err := json.Unmarshal(raw, &d); err != nil {
+			t.Fatalf("decode chat detail: %v", err)
+		}
+		return d
+	}
+
+	code, raw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/characters/%d/chats", env.ts.URL, ch.ID), map[string]any{})
+	if code != http.StatusCreated {
+		t.Fatalf("create chat status = %d: %s", code, raw)
+	}
+	created := decode(raw)
+	if len(created.Messages) != 1 || created.Messages[0].Content != "Hi" ||
+		created.Messages[0].Swipe.Index != 1 || created.Messages[0].Swipe.Total != 2 {
+		t.Fatalf("new chat should show first greeting as swipe 1/2, got %+v", created.Messages)
+	}
+
+	alt := created.Messages[0].Swipe.Siblings[1]
+	code, raw = doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/messages/%d/select", env.ts.URL, alt), nil)
+	if code != http.StatusOK {
+		t.Fatalf("select alt greeting status = %d: %s", code, raw)
+	}
+	swiped := decode(raw)
+	if len(swiped.Messages) != 1 || swiped.Messages[0].Content != "Yo" || swiped.Messages[0].Swipe.Index != 2 {
+		t.Fatalf("after swipe expected alt greeting 2/2, got %+v", swiped.Messages)
 	}
 }

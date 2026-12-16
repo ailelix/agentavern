@@ -137,7 +137,6 @@ func (s *Server) createCharacterChat(c *gin.Context) {
 	var req struct {
 		PersonaID *uint64 `json:"persona_id"`
 		ProfileID *uint64 `json:"profile_id"`
-		Greeting  int     `json:"greeting"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
@@ -145,14 +144,10 @@ func (s *Server) createCharacterChat(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	ch, err := s.chat.CreateChat(ctx, charID, req.PersonaID, req.ProfileID, req.Greeting)
+	ch, err := s.chat.CreateChat(ctx, charID, req.PersonaID, req.ProfileID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			s.mapAndWriteErr(c, err)
-			return
-		}
-		if strings.Contains(err.Error(), "invalid greeting index") {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, "无效的开场白编号")
 			return
 		}
 		s.mapAndWriteErr(c, err)

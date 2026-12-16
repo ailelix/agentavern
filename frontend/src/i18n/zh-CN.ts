@@ -127,9 +127,6 @@ export const zhCN: Record<string, string> = {
 	// 角色卡页
 	'char.startChat': '开始新聊天',
 	'char.startingChat': '创建中…',
-	'char.greetingSelect': '选择开场白',
-	'char.mainGreeting': '主开场白',
-	'char.altGreetingN': '备选开场白 #{n}',
 	'char.summaryMvu': 'MVU',
 	'char.summaryLore': '{count} 条世界书',
 	'char.summaryScripts': '{count} 个脚本',

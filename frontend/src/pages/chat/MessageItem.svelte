@@ -86,7 +86,8 @@
 	let renderDepth = $derived(settingsStore.data.render_depth || chat.display?.render_depth || 5);
 
 	// Swipes live on the last reply. Going right past the last swipe regenerates a new one,
-	// which the greeting (#0) can't do, so it only shows arrows when it has alternatives.
+	// which the greeting (#0) can't do: its swipes are the card's alternate greetings, created
+	// with the chat, so it only shows arrows when the card has some.
 	let canRegenerateSwipe = $derived(msg.floor > 0 && msg.id > 0);
 	let showSwipe = $derived(
 		isLastMessage &&

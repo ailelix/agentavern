@@ -110,7 +110,7 @@ func TestLiveAgentToolThenProse(t *testing.T) {
 	}
 
 	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	chat, err := svc.CreateChat(ctx, cardRes.ID, nil, nil, 0)
+	chat, err := svc.CreateChat(ctx, cardRes.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}

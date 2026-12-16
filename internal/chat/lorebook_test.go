@@ -31,7 +31,7 @@ func TestChatLoreUnion(t *testing.T) {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
 
-	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil, 0)
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestDeleteLorebookCleansBindings(t *testing.T) {
 	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
 		t.Fatalf("CreateCharacterGraph: %v", err)
 	}
-	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil, 0)
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}

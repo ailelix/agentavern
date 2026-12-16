@@ -74,6 +74,13 @@ func MergeInferred(existing Schema, val *OrderedValue) Schema {
 	return Schema{Root: mergeNode(existing.Root, inferred)}
 }
 
+// MergeSchemas returns the union of two schemas: paths only in extra are added, and
+// existing keeps its metadata wherever both define a path. Inputs are not modified.
+func MergeSchemas(existing, extra Schema) Schema {
+	existing, extra = existing.Clone(), extra.Clone()
+	return Schema{Root: mergeNode(existing.Root, extra.Root)}
+}
+
 func mergeNode(dst, src *Node) *Node {
 	if src == nil {
 		return dst

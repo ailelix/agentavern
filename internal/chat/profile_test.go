@@ -29,7 +29,7 @@ func TestProfileResolution(t *testing.T) {
 	}
 
 	// 1. No profiles at all -> ErrNoProfile.
-	chatNoProf, err := svc.CreateChat(ctx, charID, nil, nil, 0)
+	chatNoProf, err := svc.CreateChat(ctx, charID, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateChat: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestProfileResolution(t *testing.T) {
 	}
 
 	// 2. Chat with its own profile uses it; without background_profile_id, bg uses main model + builtin bg preset.
-	chatWithOwn, err := svc.CreateChat(ctx, charID, nil, &chatProf.ID, 0)
+	chatWithOwn, err := svc.CreateChat(ctx, charID, nil, &chatProf.ID)
 	if err != nil {
 		t.Fatalf("CreateChat with profile: %v", err)
 	}

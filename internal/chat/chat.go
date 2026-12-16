@@ -145,22 +145,13 @@ func (s *Service) waitPendingJobs(ctx context.Context, chatID uint64) {
 	}
 }
 
-// CreateChat creates a new chat and appends the chosen greeting (0 = first_mes, 1.. = alt greetings)
-// as the initial committed assistant message with macros preserved verbatim.
-func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID *uint64, profileID *uint64, greeting int) (*model.Chat, error) {
+// CreateChat creates a new chat with every greeting (first_mes, then the alternate greetings) as
+// floor-0 Swipes, SillyTavern style: the first one is selected and the user swipes floor 0 to pick
+// another. Each greeting gets its own initial state snapshot (template + its greeting overrides).
+func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID *uint64, profileID *uint64) (*model.Chat, error) {
 	ch, err := s.store.GetCharacter(ctx, characterID)
 	if err != nil {
 		return nil, fmt.Errorf("load character: %w", err)
-	}
-
-	var greetingText string
-	switch {
-	case greeting == 0:
-		greetingText = ch.FirstMes
-	case greeting > 0 && greeting-1 < len(ch.AltGreetings):
-		greetingText = ch.AltGreetings[greeting-1]
-	default:
-		return nil, fmt.Errorf("invalid greeting index %d", greeting)
 	}
 
 	resolvedPersonaID := personaID
@@ -209,65 +200,52 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 		}
 	}
 
-	var initStateData *state.OrderedValue
 	tpl, err := s.store.GetStateTemplate(ctx, ch.ID)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, fmt.Errorf("load state template: %w", err)
 	}
+	var baseData *state.OrderedValue
+	var chatSchema state.Schema
 	if tpl != nil {
-		schema := tpl.Schema.Clone()
 		rawInitial := strings.TrimSpace(string(tpl.Initial))
 		if rawInitial == "" {
 			rawInitial = "{}"
 		}
-		data, err := state.ParseJSON([]byte(rawInitial))
+		baseData, err = state.ParseJSON([]byte(rawInitial))
 		if err != nil {
 			return nil, fmt.Errorf("parse initial state: %w", err)
 		}
-		if ops := tpl.GreetingOverrides[greeting]; len(ops) > 0 {
-			data, schema, _ = state.Apply(data, schema, ops)
-		}
-		if err := s.store.SaveStateSchema(ctx, &model.StateSchema{
-			ChatID: chat.ID,
-			Schema: schema,
-		}); err != nil {
-			return nil, fmt.Errorf("save state schema: %w", err)
-		}
-		initStateData = data
+		chatSchema = tpl.Schema.Clone()
 	}
 
-	if greetingText != "" {
-		rewritten := prompt.ExpandDynamicMacros(greetingText, "char:greeting")
-		if strings.Contains(rewritten, "<%") {
-			lore, lbBooks, _ := s.store.ChatLoreEntries(ctx, chat.ID)
-			userName := "User"
-			if resolvedPersonaID != nil {
-				if p, pErr := s.store.GetPersona(ctx, *resolvedPersonaID); pErr == nil && p.Name != "" {
-					userName = p.Name
-				}
-			}
-			renderer, _, rErr := s.buildRenderer(ctx, ch.ID, chat.ID, userName, ch.Name, initStateData, nil)
-			if rErr != nil {
-				s.log.Warn("init greeting ejs renderer failed", "chat_id", chat.ID, "err", rErr)
-				greetingText = ""
-			} else {
-				if len(lore) > 0 {
-					rt := prompt.NewPTRuntime(renderer, lbBooks, lore, prompt.StaticMacros{Char: ch.Name, User: userName})
-					rt.RunPreload()
-				}
-				rendered, rErr := renderer.Render(rewritten)
-				if rErr != nil {
-					s.log.Warn("render greeting ejs failed", "chat_id", chat.ID, "greeting", greeting, "err", rErr)
-					greetingText = ""
-				} else {
-					greetingText = rendered
-				}
+	userName := "User"
+	if resolvedPersonaID != nil {
+		if p, pErr := s.store.GetPersona(ctx, *resolvedPersonaID); pErr == nil && p.Name != "" {
+			userName = p.Name
+		}
+	}
+
+	greetings := append([]string{ch.FirstMes}, ch.AltGreetings...)
+	var firstID *uint64
+	for idx, text := range greetings {
+		if text == "" {
+			continue
+		}
+		var initStateData *state.OrderedValue
+		if tpl != nil {
+			initStateData = baseData
+			if ops := tpl.GreetingOverrides[idx]; len(ops) > 0 {
+				var schema state.Schema
+				initStateData, schema, _ = state.Apply(baseData, tpl.Schema.Clone(), ops)
+				// The chat has one schema: keep the union of what every greeting introduces.
+				chatSchema = state.MergeSchemas(chatSchema, schema)
 			}
 		}
+		content := s.renderGreeting(ctx, ch, chat.ID, userName, idx, text, initStateData)
 		msg := &model.Message{
 			ChatID:  chat.ID,
 			Role:    "assistant",
-			Content: model.LongText(greetingText),
+			Content: model.LongText(content),
 			Status:  "committed",
 		}
 		if err := s.store.AppendMessage(ctx, msg); err != nil {
@@ -290,10 +268,53 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 				return nil, fmt.Errorf("link greeting snapshot: %w", err)
 			}
 		}
-		chat.CurrentLeafID = &msg.ID
+		if firstID == nil {
+			id := msg.ID
+			firstID = &id
+		}
+	}
+
+	if tpl != nil {
+		if err := s.store.SaveStateSchema(ctx, &model.StateSchema{
+			ChatID: chat.ID,
+			Schema: chatSchema,
+		}); err != nil {
+			return nil, fmt.Errorf("save state schema: %w", err)
+		}
+	}
+	if firstID != nil {
+		if err := s.store.SetCurrentLeaf(ctx, chat.ID, firstID); err != nil {
+			return nil, fmt.Errorf("select first greeting: %w", err)
+		}
+		chat.CurrentLeafID = firstID
 	}
 
 	return chat, nil
+}
+
+// renderGreeting evaluates a greeting's dynamic macros and EJS against its initial state.
+// A failed EJS render yields an empty greeting rather than leaking template code.
+func (s *Service) renderGreeting(ctx context.Context, ch *model.Character, chatID uint64, userName string, idx int, text string, initStateData *state.OrderedValue) string {
+	rewritten := prompt.ExpandDynamicMacros(text, "char:greeting")
+	if !strings.Contains(rewritten, "<%") {
+		// Dynamic macros expand to EJS; with none of either the greeting is stored verbatim.
+		return text
+	}
+	renderer, _, err := s.buildRenderer(ctx, ch.ID, chatID, userName, ch.Name, initStateData, nil)
+	if err != nil {
+		s.log.Warn("init greeting ejs renderer failed", "chat_id", chatID, "err", err)
+		return ""
+	}
+	if lore, lbBooks, _ := s.store.ChatLoreEntries(ctx, chatID); len(lore) > 0 {
+		rt := prompt.NewPTRuntime(renderer, lbBooks, lore, prompt.StaticMacros{Char: ch.Name, User: userName})
+		rt.RunPreload()
+	}
+	rendered, err := renderer.Render(rewritten)
+	if err != nil {
+		s.log.Warn("render greeting ejs failed", "chat_id", chatID, "greeting", idx, "err", err)
+		return ""
+	}
+	return rendered
 }
 
 // Send applies storage-side user regexes, appends the user message, and runs an Agent turn.
