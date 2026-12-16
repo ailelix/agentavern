@@ -377,11 +377,15 @@ func (s *Server) patchMessage(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
+	before := string(msg.Content)
 	if err := s.store.UpdateMessageContent(ctx, msg.ID, model.LongText(*req.Content)); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
 	msg.Content = model.LongText(*req.Content)
+	if s.chat != nil {
+		s.chat.RecordEditSignal(ctx, msg, before, *req.Content)
+	}
 
 	// Invalidate affected memory versions on the active branch and schedule compaction check.
 	ch, err := s.store.GetChat(ctx, msg.ChatID)

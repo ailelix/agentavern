@@ -649,3 +649,258 @@ func TestUserProfileBackfill(t *testing.T) {
 		t.Fatalf("expected snapshot persisted on chat, got %q", after.UserProfileSnapshot)
 	}
 }
+
+func stubSimpleReply(svc *Service, reply string) {
+	svc.run = func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 2)
+		ch <- llm.Event{Kind: llm.EventText, Text: reply}
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	}
+}
+
+func drainTurn(t *testing.T, evCh <-chan Event) *model.Message {
+	t.Helper()
+	var msg *model.Message
+	for ev := range evCh {
+		if ev.Kind == "error" {
+			t.Fatalf("turn error: %v", ev.Err)
+		}
+		if ev.Kind == "done" {
+			msg = ev.Message
+		}
+	}
+	return msg
+}
+
+func TestSignalSwipeChoice(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	// Enable profile on card; create a single-greeting character so floor 0 doesn't trigger swipe_choice.
+	singleCh := &model.Character{Name: "Single", FirstMes: "Only greeting"}
+	_ = st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: singleCh})
+	_ = charID
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.ApplyUserProfileScope(ctx, map[uint64]bool{singleCh.ID: true}, nil)
+
+	chatObj, err := svc.CreateChat(ctx, singleCh.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	stubSimpleReply(svc, "Reply 1")
+	evCh, err := svc.Send(ctx, chatObj.ID, "First user msg")
+	if err != nil {
+		t.Fatalf("Send 1: %v", err)
+	}
+	r1 := drainTurn(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	stubSimpleReply(svc, "Reply 2")
+	evCh, err = svc.Regenerate(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("Regenerate 1: %v", err)
+	}
+	r2 := drainTurn(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	stubSimpleReply(svc, "Reply 3")
+	evCh, err = svc.Regenerate(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("Regenerate 2: %v", err)
+	}
+	r3 := drainTurn(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	// Clear earlier user_message signal so we inspect only the turn after selecting r2.
+	_ = st.ClearUserProfile(ctx)
+
+	// Select r2 and send a new message.
+	if err := st.SetCurrentLeaf(ctx, chatObj.ID, &r2.ID); err != nil {
+		t.Fatalf("SetCurrentLeaf: %v", err)
+	}
+	stubSimpleReply(svc, "Reply 4")
+	evCh, err = svc.Send(ctx, chatObj.ID, "Continue from r2")
+	if err != nil {
+		t.Fatalf("Send 2: %v", err)
+	}
+	_ = drainTurn(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	sigs, err := st.ListUnprocessedSignals(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListUnprocessedSignals: %v", err)
+	}
+	if len(sigs) != 2 {
+		t.Fatalf("expected 2 signals (swipe_choice + user_message), got %d: %+v", len(sigs), sigs)
+	}
+	if sigs[0].Kind != "swipe_choice" || sigs[0].MessageID != r2.ID {
+		t.Fatalf("sigs[0] = %+v, want swipe_choice on r2 (%d)", sigs[0], r2.ID)
+	}
+	if len(sigs[0].RejectedIDs) != 2 || sigs[0].RejectedIDs[0] != r1.ID || sigs[0].RejectedIDs[1] != r3.ID {
+		t.Fatalf("RejectedIDs = %v, want [%d %d]", sigs[0].RejectedIDs, r1.ID, r3.ID)
+	}
+	if sigs[1].Kind != "user_message" {
+		t.Fatalf("sigs[1].Kind = %q, want user_message", sigs[1].Kind)
+	}
+}
+
+func TestSignalSwipeChoiceGreeting(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t) // Alice has FirstMes + 1 AltGreeting (2 greetings)
+
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.ApplyUserProfileScope(ctx, map[uint64]bool{charID: true}, nil)
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	greetings, err := st.Children(ctx, nil, chatObj.ID)
+	if err != nil || len(greetings) != 2 {
+		t.Fatalf("expected 2 greetings, got %v (err=%v)", greetings, err)
+	}
+	if err := st.SetCurrentLeaf(ctx, chatObj.ID, &greetings[1].ID); err != nil {
+		t.Fatalf("SetCurrentLeaf greeting 2: %v", err)
+	}
+
+	stubSimpleReply(svc, "Nice!")
+	evCh, err := svc.Send(ctx, chatObj.ID, "Hello alt greeting")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	_ = drainTurn(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	sigs, err := st.ListUnprocessedSignals(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListUnprocessedSignals: %v", err)
+	}
+	if len(sigs) != 2 {
+		t.Fatalf("expected 2 signals, got %d: %+v", len(sigs), sigs)
+	}
+	if sigs[0].Kind != "swipe_choice" || sigs[0].MessageID != greetings[1].ID {
+		t.Fatalf("sigs[0] = %+v, want swipe_choice on greeting 2 (%d)", sigs[0], greetings[1].ID)
+	}
+	if len(sigs[0].RejectedIDs) != 1 || sigs[0].RejectedIDs[0] != greetings[0].ID {
+		t.Fatalf("RejectedIDs = %v, want [%d]", sigs[0].RejectedIDs, greetings[0].ID)
+	}
+	if sigs[1].Kind != "user_message" {
+		t.Fatalf("sigs[1].Kind = %q, want user_message", sigs[1].Kind)
+	}
+}
+
+func TestSignalNoSwipeSingleReply(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := setupChatTest(t)
+
+	singleCh := &model.Character{Name: "Single", FirstMes: "Only greeting"}
+	_ = st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: singleCh})
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.ApplyUserProfileScope(ctx, map[uint64]bool{singleCh.ID: true}, nil)
+
+	chatObj, err := svc.CreateChat(ctx, singleCh.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	stubSimpleReply(svc, "Reply 1")
+	evCh, err := svc.Send(ctx, chatObj.ID, "Hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	_ = drainTurn(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	sigs, err := st.ListUnprocessedSignals(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListUnprocessedSignals: %v", err)
+	}
+	if len(sigs) != 1 || sigs[0].Kind != "user_message" {
+		t.Fatalf("expected only 1 user_message signal, got %+v", sigs)
+	}
+}
+
+func TestSignalsSkippedWhenDisabled(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	// Master is off by default, even if card is enabled.
+	_ = st.ApplyUserProfileScope(ctx, map[uint64]bool{charID: true}, nil)
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	stubSimpleReply(svc, "Reply 1")
+	evCh, err := svc.Send(ctx, chatObj.ID, "Hello")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	_ = drainTurn(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	cnt, err := st.CountUnprocessedSignals(ctx)
+	if err != nil {
+		t.Fatalf("CountUnprocessedSignals: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected 0 signals when master disabled, got %d", cnt)
+	}
+}
+
+func TestSignalPolishFix(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.ApplyUserProfileScope(ctx, map[uint64]bool{charID: true}, nil)
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	targetMsgID := *chatObj.CurrentLeafID
+
+	stubSimpleReply(svc, "Polished text")
+	// Polish without instruction -> should NOT record signal.
+	evCh, err := svc.Polish(ctx, targetMsgID, "polish", "")
+	if err != nil {
+		t.Fatalf("Polish empty: %v", err)
+	}
+	_ = drainTurn(t, evCh)
+
+	cnt, _ := st.CountUnprocessedSignals(ctx)
+	if cnt != 0 {
+		t.Fatalf("expected 0 signals for polish without instruction, got %d", cnt)
+	}
+
+	// Polish with instruction -> records polish signal.
+	evCh, err = svc.Polish(ctx, targetMsgID, "polish", "节奏慢一点")
+	if err != nil {
+		t.Fatalf("Polish with inst: %v", err)
+	}
+	_ = drainTurn(t, evCh)
+
+	// Fix -> always records fix signal.
+	evCh, err = svc.Polish(ctx, targetMsgID, "fix", "不要重复上一段")
+	if err != nil {
+		t.Fatalf("Fix: %v", err)
+	}
+	_ = drainTurn(t, evCh)
+
+	sigs, err := st.ListUnprocessedSignals(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListUnprocessedSignals: %v", err)
+	}
+	if len(sigs) != 2 {
+		t.Fatalf("expected 2 signals, got %+v", sigs)
+	}
+	if sigs[0].Kind != "polish" || string(sigs[0].Text) != "节奏慢一点" || sigs[0].MessageID != targetMsgID {
+		t.Fatalf("sigs[0] = %+v, want polish with instruction", sigs[0])
+	}
+	if sigs[1].Kind != "fix" || string(sigs[1].Text) != "不要重复上一段" || sigs[1].MessageID != targetMsgID {
+		t.Fatalf("sigs[1] = %+v, want fix with instruction", sigs[1])
+	}
+}

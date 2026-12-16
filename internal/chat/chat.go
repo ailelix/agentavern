@@ -174,6 +174,78 @@ func (s *Service) onCompactionCommitted(ctx context.Context, chatID uint64) {
 
 func (s *Service) maybeScheduleUserProfile(_ context.Context, _ bool) {}
 
+func (s *Service) recordUserSignal(ctx context.Context, sig *model.UserSignal) {
+	if err := s.store.AddUserSignal(ctx, sig); err != nil {
+		s.log.Warn("record user signal failed", "kind", sig.Kind, "chat_id", sig.ChatID, "err", err)
+		return
+	}
+	s.maybeScheduleUserProfile(ctx, false)
+}
+
+func (s *Service) recordSendSignals(ctx context.Context, chat *model.Chat, charID, userMsgID uint64) {
+	if chat.CurrentLeafID != nil {
+		prevLeaf, err := s.store.GetMessage(ctx, *chat.CurrentLeafID)
+		if err != nil {
+			s.log.Warn("load previous leaf for swipe signal failed", "chat_id", chat.ID, "err", err)
+		} else if prevLeaf.Role == "assistant" {
+			siblings, err := s.store.Children(ctx, prevLeaf.ParentID, chat.ID)
+			if err != nil {
+				s.log.Warn("load sibling replies for swipe signal failed", "chat_id", chat.ID, "err", err)
+			} else {
+				var rejected []uint64
+				for _, sib := range siblings {
+					if sib.Role == "assistant" && sib.ID != prevLeaf.ID {
+						rejected = append(rejected, sib.ID)
+					}
+				}
+				if len(rejected) > 0 {
+					s.recordUserSignal(ctx, &model.UserSignal{
+						Kind:        "swipe_choice",
+						ChatID:      chat.ID,
+						CharacterID: charID,
+						MessageID:   prevLeaf.ID,
+						RejectedIDs: rejected,
+					})
+				}
+			}
+		}
+	}
+	s.recordUserSignal(ctx, &model.UserSignal{
+		Kind:        "user_message",
+		ChatID:      chat.ID,
+		CharacterID: charID,
+		MessageID:   userMsgID,
+	})
+}
+
+// RecordEditSignal records an "edit" user profile signal when an assistant message's content changed.
+func (s *Service) RecordEditSignal(ctx context.Context, msg *model.Message, before, after string) {
+	if msg == nil || msg.Role != "assistant" || before == after {
+		return
+	}
+	ch, err := s.store.GetChat(ctx, msg.ChatID)
+	if err != nil {
+		s.log.Warn("load chat for edit signal failed", "chat_id", msg.ChatID, "err", err)
+		return
+	}
+	enabled, err := s.userProfileEnabledFor(ctx, ch)
+	if err != nil {
+		s.log.Warn("check user profile enabled for edit signal failed", "chat_id", msg.ChatID, "err", err)
+		return
+	}
+	if !enabled {
+		return
+	}
+	s.recordUserSignal(ctx, &model.UserSignal{
+		Kind:        "edit",
+		ChatID:      ch.ID,
+		CharacterID: ch.CharacterID,
+		MessageID:   msg.ID,
+		Before:      model.LongText(before),
+		After:       model.LongText(after),
+	})
+}
+
 // WaitJobs blocks until all pending background jobs for chatID complete or ctx expires.
 func (s *Service) WaitJobs(ctx context.Context, chatID uint64) error {
 	if s.jobs == nil {
@@ -418,6 +490,9 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects 
 	if err := s.store.AppendMessage(ctx, userMsg); err != nil {
 		return nil, fmt.Errorf("append user message: %w", err)
 	}
+	if turnCtx.userProfileEnabled {
+		s.recordSendSignals(ctx, turnCtx.chat, turnCtx.char.ID, userMsg.ID)
+	}
 
 	ch, err := s.startTurn(ctx, mu, turnCtx, userMsg.ID)
 	if err != nil {
@@ -533,6 +608,19 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	renderer, _, err := s.buildRenderer(ctx, turnCtx.char.ID, targetMsg.ChatID, turnCtx.macros.User, turnCtx.char.Name, initData, branch)
 	if err != nil {
 		return nil, err
+	}
+
+	if turnCtx.userProfileEnabled {
+		trimmedInst := strings.TrimSpace(instruction)
+		if mode == "fix" || (mode == "polish" && trimmedInst != "") {
+			s.recordUserSignal(ctx, &model.UserSignal{
+				Kind:        mode,
+				ChatID:      turnCtx.chat.ID,
+				CharacterID: turnCtx.char.ID,
+				MessageID:   targetMsg.ID,
+				Text:        model.LongText(trimmedInst),
+			})
+		}
 	}
 
 	out := make(chan Event, 64)

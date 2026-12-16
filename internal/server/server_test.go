@@ -1999,3 +1999,54 @@ func TestProviderClearSecrets(t *testing.T) {
 		t.Fatalf("deepseek key must survive rejected clear: status=%d %s", code, raw)
 	}
 }
+
+func TestPatchMessageRecordsEdit(t *testing.T) {
+	ctx := context.Background()
+	env := setupTestServer(t, "")
+
+	ch := &model.Character{Name: "Alice", FirstMes: "Original reply"}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	_ = env.store.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = env.store.ApplyUserProfileScope(ctx, map[uint64]bool{ch.ID: true}, nil)
+
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	msgID := *chatObj.CurrentLeafID
+
+	// PATCH with identical content should NOT record a signal.
+	status, raw := doJSON(t, env.client, http.MethodPatch,
+		fmt.Sprintf("%s/api/messages/%d", env.ts.URL, msgID),
+		map[string]string{"content": "Original reply"},
+	)
+	if status != http.StatusOK {
+		t.Fatalf("PATCH identical status=%d body=%s", status, raw)
+	}
+	cnt, err := env.store.CountUnprocessedSignals(ctx)
+	if err != nil || cnt != 0 {
+		t.Fatalf("expected 0 signals for unchanged edit, got cnt=%d err=%v", cnt, err)
+	}
+
+	// PATCH with changed content should record an edit signal with Before/After.
+	status, raw = doJSON(t, env.client, http.MethodPatch,
+		fmt.Sprintf("%s/api/messages/%d", env.ts.URL, msgID),
+		map[string]string{"content": "Edited reply"},
+	)
+	if status != http.StatusOK {
+		t.Fatalf("PATCH changed status=%d body=%s", status, raw)
+	}
+	sigs, err := env.store.ListUnprocessedSignals(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListUnprocessedSignals: %v", err)
+	}
+	if len(sigs) != 1 {
+		t.Fatalf("expected 1 edit signal, got %+v", sigs)
+	}
+	if sigs[0].Kind != "edit" || sigs[0].MessageID != msgID ||
+		string(sigs[0].Before) != "Original reply" || string(sigs[0].After) != "Edited reply" {
+		t.Fatalf("unexpected edit signal: %+v", sigs[0])
+	}
+}
