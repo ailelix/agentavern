@@ -155,6 +155,8 @@
 					<div class="avatar" class:square={appearance.avatarShape === 'square'}>
 						{#if msg.role === 'assistant' && chat.character_avatar}
 							<img src={chat.character_avatar} alt={speaker} />
+						{:else if msg.role === 'user' && chat.persona_avatar}
+							<img src={chat.persona_avatar} alt={speaker} />
 						{:else}
 							<span>{speaker.slice(0, 1).toUpperCase()}</span>
 						{/if}
@@ -281,6 +283,7 @@
 							{depth}
 							{renderDepth}
 							charAvatar={chat.character_avatar}
+							userAvatar={chat.persona_avatar}
 						/>
 					{/if}
 				{/each}
