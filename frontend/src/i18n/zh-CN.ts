@@ -368,6 +368,8 @@ export const zhCN: Record<string, string> = {
 	'settings.newPersona': '新建人设',
 	'settings.personaName': '人设名称',
 	'settings.personaDesc': '人设描述',
+	'settings.personaAvatarUpload': '点击更换头像',
+	'settings.personaAvatarUpdated': '头像已更新',
 	'settings.setDefaultPersona': '设为默认人设',
 	'settings.emptyPersonas': '还没有人设',
 	'settings.defaultProfile': '默认模型方案',

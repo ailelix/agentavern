@@ -277,6 +277,7 @@ export interface Persona {
 	updated_at: string;
 	name: string;
 	description: string;
+	avatar: string;
 	avatar_path: string;
 	is_default: boolean;
 }
@@ -496,6 +497,7 @@ export interface ChatDetail {
 	character_avatar: string;
 	persona_id: number | null;
 	persona_name: string;
+	persona_avatar: string;
 	profile_id: number | null;
 	profile_name: string;
 	title: string;

@@ -57,6 +57,7 @@
 	let editingPersonaId = $state<number | null>(null);
 	let editPersonaName = $state('');
 	let editPersonaDesc = $state('');
+	let uploadingPersonaAvatarId = $state<number | null>(null);
 
 	const statItems: Array<{ key: keyof AppearanceStats; labelKey: string; noteKey?: string }> = [
 		{ key: 'profile', labelKey: 'settings.statProfile' },
@@ -226,6 +227,23 @@
 			toast('ok', t('common.deleted'));
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		}
+	}
+
+	async function uploadPersonaAvatar(p: Persona, e: Event) {
+		const input = e.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file) return;
+		uploadingPersonaAvatarId = p.id;
+		try {
+			await api.uploadPersonaAvatar(p.id, file);
+			personas = await api.listPersonas();
+			toast('ok', t('settings.personaAvatarUpdated'));
+		} catch (err) {
+			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
+		} finally {
+			uploadingPersonaAvatarId = null;
 		}
 	}
 
@@ -505,6 +523,28 @@
 					<div class="persona-list">
 						{#each personas as p (p.id)}
 							<div class="persona-row">
+								<button
+									type="button"
+									class="persona-avatar-btn"
+									class:square={appearance.avatarShape === 'square'}
+									disabled={uploadingPersonaAvatarId === p.id}
+									title={t('settings.personaAvatarUpload')}
+									aria-label={t('settings.personaAvatarUpload')}
+									onclick={(e) =>
+										(e.currentTarget.nextElementSibling as HTMLInputElement | null)?.click()}
+								>
+									{#if p.avatar}
+										<img src={p.avatar} alt={p.name} />
+									{:else}
+										<span>{p.name.slice(0, 1).toUpperCase()}</span>
+									{/if}
+								</button>
+								<input
+									type="file"
+									accept="image/png,image/jpeg,image/webp,image/gif"
+									hidden
+									onchange={(e) => uploadPersonaAvatar(p, e)}
+								/>
 								{#if editingPersonaId === p.id}
 									<div class="persona-edit">
 										<Field label={t('settings.personaName')}>
@@ -936,7 +976,37 @@
 	}
 
 	.persona-edit {
+		flex: 1;
+		min-width: 220px;
+	}
+
+	.persona-avatar-btn {
+		width: 40px;
+		height: 40px;
+		padding: 0;
+		border-radius: 50%;
+		background: var(--surface-2);
+		border: 1px solid var(--line);
+		overflow: hidden;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		font-size: 14px;
+		font-weight: 600;
+		color: var(--muted);
+		flex-shrink: 0;
+		cursor: pointer;
+	}
+
+	.persona-avatar-btn.square {
+		border-radius: var(--radius);
+	}
+
+	.persona-avatar-btn img {
 		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		display: block;
 	}
 
 	.badge {

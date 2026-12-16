@@ -201,6 +201,15 @@ export function subscribeJobs(chatId: number, onUpdate: (jobs: JobInfo[]) => voi
 	};
 }
 
+function uploadImageForm(url: string, file: File) {
+	const fd = new FormData();
+	fd.append('file', file);
+	return apiFetch<{ avatar: string; avatar_path: string }>(url, {
+		method: 'PUT',
+		body: fd
+	});
+}
+
 export const api = {
 	authStatus: () => apiFetch<AuthStatus>('/api/auth/status'),
 	login: (password: string) =>
@@ -223,14 +232,10 @@ export const api = {
 			method: 'PATCH',
 			body: JSON.stringify(patch)
 		}),
-	uploadAvatar: (charId: number, file: File) => {
-		const fd = new FormData();
-		fd.append('file', file);
-		return apiFetch<{ avatar: string; avatar_path: string }>(`/api/characters/${charId}/avatar`, {
-			method: 'PUT',
-			body: fd
-		});
-	},
+	uploadAvatar: (charId: number, file: File) =>
+		uploadImageForm(`/api/characters/${charId}/avatar`, file),
+	uploadPersonaAvatar: (personaId: number, file: File) =>
+		uploadImageForm(`/api/personas/${personaId}/avatar`, file),
 	deleteCharacter: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/characters/${id}`, { method: 'DELETE' }),
 
