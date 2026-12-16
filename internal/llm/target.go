@@ -110,7 +110,8 @@ func Resolve(p *model.Provider, prof *model.ModelProfile, cm *model.CatalogModel
 		capped := cm.Output
 		t.MaxOutputTokens = &capped
 	}
-	if t.ReasoningEffort != "" && !slices.Contains(cm.ReasoningOptions, t.ReasoningEffort) {
+	// A catalog without reasoning options says nothing either way, so a manual choice stands.
+	if t.ReasoningEffort != "" && len(cm.ReasoningOptions) > 0 && !slices.Contains(cm.ReasoningOptions, t.ReasoningEffort) {
 		t.ReasoningEffort = ""
 	}
 	if cm.CostInput != nil || cm.CostOutput != nil || cm.CostReasoning != nil || cm.CostCacheRead != nil || cm.CostCacheWrite != nil {

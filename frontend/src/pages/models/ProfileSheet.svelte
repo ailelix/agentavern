@@ -42,6 +42,10 @@
 	let maxSteps = $state(6);
 	let reviewEnabled = $state(false);
 	let stateExtractorEnabled = $state(true);
+	let advancedOpen = $state(false);
+	// Context override lives on the provider's model (shared by every profile using it).
+	let ctxStr = $state('');
+	let ctxDirty = false;
 
 	let providerModels = $state<ProviderModelItem[]>([]);
 	let catalogMatches = $state<CatalogModel[]>([]);
@@ -98,6 +102,8 @@
 			stateExtractorEnabled = true;
 		}
 		showDropdown = false;
+		advancedOpen = false;
+		ctxDirty = false;
 		// untrack: reading providerId here would make this reset effect re-run (and snap the
 		// picker back to the first provider) whenever the user picks another provider.
 		untrack(() => {
@@ -175,12 +181,35 @@
 	let tempUnsupported = $derived(selectedCatalog !== null && selectedCatalog.temperature === false);
 
 	let maxOutError = $derived.by(() => {
-		if (!selectedCatalog || !selectedCatalog.output || maxOutStr.trim() === '') return '';
+		if (!selectedCatalog || !selectedCatalog.output || fieldText(maxOutStr) === '') return '';
 		const n = Number(maxOutStr);
 		if (Number.isFinite(n) && n > selectedCatalog.output) {
 			return t('models.maxOutputExceeded', { max: selectedCatalog.output });
 		}
 		return '';
+	});
+
+	let ctxOverride = $derived(
+		providerModels.find((m) => m.id === modelId.trim())?.overrides?.context ?? null
+	);
+
+	$effect(() => {
+		const v = ctxOverride;
+		if (!ctxDirty) ctxStr = v !== null ? String(v) : '';
+	});
+
+	let ctxError = $derived.by(() => {
+		if (fieldText(ctxStr) === '') return '';
+		const n = Number(ctxStr);
+		return Number.isFinite(n) && n >= 1 ? '' : t('models.ctxOverrideInvalid');
+	});
+
+	// Without catalog options any common effort can be set by hand; keep a saved odd value visible.
+	let reasoningOptions = $derived.by(() => {
+		const opts = selectedCatalog?.reasoning_options?.length
+			? selectedCatalog.reasoning_options
+			: ['low', 'medium', 'high'];
+		return reasoningEffort && !opts.includes(reasoningEffort) ? [...opts, reasoningEffort] : opts;
 	});
 
 	function formatContext(ctx: number): string {
@@ -194,15 +223,20 @@
 		return String(ctx);
 	}
 
-	function parseOptFloat(s: string): number | null {
-		const trimmed = s.trim();
+	// bind:value on a number input yields a number, or null once cleared, not the string it starts as.
+	function fieldText(v: unknown): string {
+		return v == null ? '' : String(v).trim();
+	}
+
+	function parseOptFloat(s: unknown): number | null {
+		const trimmed = fieldText(s);
 		if (!trimmed) return null;
 		const n = Number(trimmed);
 		return Number.isFinite(n) ? n : null;
 	}
 
-	function parseOptInt(s: string): number | null {
-		const trimmed = s.trim();
+	function parseOptInt(s: unknown): number | null {
+		const trimmed = fieldText(s);
 		if (!trimmed) return null;
 		const n = Number(trimmed);
 		return Number.isFinite(n) ? Math.round(n) : null;
@@ -210,7 +244,11 @@
 
 	async function handleSave(e: SubmitEvent) {
 		e.preventDefault();
-		if (!name.trim() || !providerId || !modelId.trim() || maxOutError) return;
+		if (!name.trim() || !providerId || !modelId.trim()) return;
+		if (maxOutError || ctxError) {
+			advancedOpen = true;
+			return;
+		}
 		saving = true;
 		try {
 			const payload = {
@@ -221,11 +259,15 @@
 				temperature: tempUnsupported ? null : parseOptFloat(tempStr),
 				top_p: parseOptFloat(topPStr),
 				max_output_tokens: parseOptInt(maxOutStr),
-				reasoning_effort: selectedCatalog?.reasoning ? reasoningEffort : '',
+				reasoning_effort: reasoningEffort,
 				max_steps: Math.max(1, Math.min(50, Math.round(maxSteps) || 6)),
 				review_enabled: reviewEnabled,
 				state_extractor_enabled: stateExtractorEnabled
 			};
+			const ctxValue = parseOptInt(ctxStr);
+			if (ctxDirty && ctxValue !== ctxOverride) {
+				await api.patchProviderModel(providerId, payload.model_id, { context: ctxValue });
+			}
 			if (profile) {
 				const updated = await api.patchProfile(profile.id, payload);
 				onsaved(updated, false);
@@ -393,60 +435,7 @@
 			</select>
 		</Field>
 
-		<h4 class="sec-title">{t('models.sectionParams')}</h4>
-		<div class="grid-two">
-			<Field
-				label={t('models.temperature')}
-				hint={tempUnsupported ? t('models.temperatureUnsupported') : undefined}
-			>
-				<input
-					type="number"
-					step="0.05"
-					min="0"
-					max="2"
-					placeholder={t('common.omitDefault')}
-					disabled={tempUnsupported}
-					bind:value={tempStr}
-				/>
-			</Field>
-			<Field label={t('models.topP')}>
-				<input
-					type="number"
-					step="0.05"
-					min="0.01"
-					max="1"
-					placeholder={t('common.omitDefault')}
-					bind:value={topPStr}
-				/>
-			</Field>
-		</div>
-
-		<div class="grid-two">
-			<Field label={t('models.maxOutput')} error={maxOutError || undefined}>
-				<input
-					type="number"
-					min="1"
-					max={selectedCatalog?.output || undefined}
-					placeholder={t('common.omitDefault')}
-					bind:value={maxOutStr}
-				/>
-			</Field>
-			{#if selectedCatalog?.reasoning && selectedCatalog.reasoning_options?.length}
-				<Field label={t('models.reasoningEffort')}>
-					<select bind:value={reasoningEffort}>
-						<option value="">{t('common.omitDefault')}</option>
-						{#each selectedCatalog.reasoning_options as opt (opt)}
-							<option value={opt}>{opt}</option>
-						{/each}
-					</select>
-				</Field>
-			{/if}
-		</div>
-
 		<h4 class="sec-title">{t('models.sectionAgent')}</h4>
-		<Field label={t('models.maxSteps')}>
-			<input type="number" min="1" max="50" bind:value={maxSteps} />
-		</Field>
 		<div class="toggle-row">
 			<span class="toggle-label">
 				{t('models.reviewEnabled')}
@@ -458,6 +447,78 @@
 			<span>{t('models.stateExtractorEnabled')}</span>
 			<Toggle checked={stateExtractorEnabled} onchange={(v) => (stateExtractorEnabled = v)} />
 		</div>
+
+		<details class="advanced" bind:open={advancedOpen}>
+			<summary class="advanced-summary">{t('models.sectionAdvanced')}</summary>
+			<div class="advanced-body">
+				<Field label={t('models.maxSteps')}>
+					<input type="number" min="1" max="50" bind:value={maxSteps} />
+				</Field>
+
+				<div class="grid-two">
+					<Field
+						label={t('models.temperature')}
+						hint={tempUnsupported ? t('models.temperatureUnsupported') : undefined}
+					>
+						<input
+							type="number"
+							step="0.05"
+							min="0"
+							max="2"
+							placeholder={t('common.omitDefault')}
+							disabled={tempUnsupported}
+							bind:value={tempStr}
+						/>
+					</Field>
+					<Field label={t('models.topP')}>
+						<input
+							type="number"
+							step="0.05"
+							min="0.01"
+							max="1"
+							placeholder={t('common.omitDefault')}
+							bind:value={topPStr}
+						/>
+					</Field>
+				</div>
+
+				<div class="grid-two">
+					<Field label={t('models.maxOutput')} error={maxOutError || undefined}>
+						<input
+							type="number"
+							min="1"
+							max={selectedCatalog?.output || undefined}
+							placeholder={t('common.omitDefault')}
+							bind:value={maxOutStr}
+						/>
+					</Field>
+					<Field label={t('models.reasoningEffort')}>
+						<select bind:value={reasoningEffort}>
+							<option value="">{t('common.omitDefault')}</option>
+							{#each reasoningOptions as opt (opt)}
+								<option value={opt}>{opt}</option>
+							{/each}
+						</select>
+					</Field>
+				</div>
+
+				<Field
+					label={t('models.ctxOverride')}
+					hint={t('models.ctxOverrideHint')}
+					error={ctxError || undefined}
+				>
+					<input
+						type="number"
+						min="1"
+						placeholder={ctxOverride === null && selectedCatalog?.context
+							? formatContext(selectedCatalog.context)
+							: t('common.omitDefault')}
+						bind:value={ctxStr}
+						oninput={() => (ctxDirty = true)}
+					/>
+				</Field>
+			</div>
+		</details>
 
 		{#if profile}
 			<div class="role-actions">
@@ -582,6 +643,41 @@
 		justify-content: space-between;
 		padding: 6px 0;
 		border-bottom: 1px solid var(--line);
+	}
+
+	.advanced {
+		margin-top: 14px;
+	}
+
+	.advanced-summary {
+		cursor: pointer;
+		list-style: none;
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--muted);
+	}
+
+	.advanced-summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.advanced-summary::before {
+		content: '▸ ';
+	}
+
+	.advanced[open] .advanced-summary::before {
+		content: '▾ ';
+	}
+
+	.advanced-summary:hover {
+		color: var(--text);
+	}
+
+	.advanced-body {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		margin-top: 10px;
 	}
 
 	.toggle-label {

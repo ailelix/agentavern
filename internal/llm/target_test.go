@@ -142,6 +142,20 @@ func TestResolveTarget(t *testing.T) {
 			},
 		},
 		{
+			name: "keeps a manual reasoning_effort when the catalog lists no options",
+			prov: &model.Provider{
+				Source:  model.SourceCustomOpenAIChat,
+				Secrets: model.ProviderSecrets{APIKey: "sk-1"},
+			},
+			prof: &model.ModelProfile{ModelID: "relay/x", ReasoningEffort: "medium"},
+			cm:   &model.CatalogModel{ModelID: "x", Temperature: true},
+			check: func(t *testing.T, got *Target) {
+				if got.ReasoningEffort != "medium" {
+					t.Fatalf("ReasoningEffort = %q, want the manual medium kept", got.ReasoningEffort)
+				}
+			},
+		},
+		{
 			name: "keeps supported reasoning_effort and copies pricing",
 			prov: &model.Provider{
 				Source:  model.SourceDeepSeek,

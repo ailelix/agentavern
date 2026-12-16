@@ -199,7 +199,6 @@ export const zhCN: Record<string, string> = {
 	'models.loadingModels': '正在拉取模型列表…',
 	'models.modelCatalogFallback': '供应商的模型列表为空，已改用模型目录搜索',
 	'models.preset': '预设',
-	'models.sectionParams': '参数',
 	'models.temperature': '温度',
 	'models.temperatureUnsupported': '当前模型不支持调整温度',
 	'models.topP': 'top_p',
@@ -207,6 +206,11 @@ export const zhCN: Record<string, string> = {
 	'models.maxOutputExceeded': '最大输出不能超过模型上限 {max}',
 	'models.reasoningEffort': '推理强度',
 	'models.sectionAgent': 'Agent 设置',
+	'models.sectionAdvanced': '高级设置',
+	'models.ctxOverride': '上下文长度',
+	'models.ctxOverrideHint':
+		'留空则用模型目录的数值；与供应商页面的「最大上下文」是同一个设置，用这个模型的方案都会生效',
+	'models.ctxOverrideInvalid': '上下文长度必须是正整数',
 	'models.maxSteps': '最大步数',
 	'models.reviewEnabled': '启用审稿',
 	'models.reviewHelp':
