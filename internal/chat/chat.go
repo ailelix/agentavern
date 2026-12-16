@@ -461,8 +461,8 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 
 	out := make(chan Event, 64)
 	go func() {
-		defer mu.Unlock()
 		defer close(out)
+		defer mu.Unlock()
 		agent.RunPolish(ctx, agent.PolishInput{
 			Store:        s.store,
 			Log:          s.log,
@@ -944,8 +944,8 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 
 	out := make(chan Event, 64)
 	go func() {
-		defer mu.Unlock()
 		defer close(out)
+		defer mu.Unlock()
 		agent.RunTurn(ctx, agent.TurnInput{
 			Store:            s.store,
 			Log:              s.log,
