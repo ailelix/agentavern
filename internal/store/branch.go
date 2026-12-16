@@ -36,10 +36,12 @@ func (s *Store) BranchChat(ctx context.Context, messageID uint64) (*model.Chat, 
 		}
 
 		newChat := model.Chat{
-			CharacterID: origChat.CharacterID,
-			PersonaID:   copyUint64Ptr(origChat.PersonaID),
-			ProfileID:   copyUint64Ptr(origChat.ProfileID),
-			Title:       fmt.Sprintf("%s（分支自 #%d）", origChat.Title, floor),
+			CharacterID:         origChat.CharacterID,
+			PersonaID:           copyUint64Ptr(origChat.PersonaID),
+			ProfileID:           copyUint64Ptr(origChat.ProfileID),
+			Title:               fmt.Sprintf("%s（分支自 #%d）", origChat.Title, floor),
+			UserProfileMode:     origChat.UserProfileMode,
+			UserProfileSnapshot: origChat.UserProfileSnapshot,
 		}
 		if err := tx.Create(&newChat).Error; err != nil {
 			return err

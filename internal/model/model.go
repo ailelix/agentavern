@@ -88,6 +88,7 @@ type Character struct {
 	LorebookID              *uint64      `gorm:"index"`
 	FooterWidget            string       `gorm:"size:255"`
 	Report                  ImportReport `gorm:"serializer:json;type:text"`
+	UserProfileEnabled      bool
 }
 
 type Lorebook struct {
@@ -208,8 +209,10 @@ type Chat struct {
 	CharacterID   uint64  `gorm:"index"`
 	PersonaID     *uint64 `gorm:"index"`
 	ProfileID     *uint64 `gorm:"index"`
-	Title         string  `gorm:"size:255"`
-	CurrentLeafID *uint64
+	Title               string   `gorm:"size:255"`
+	CurrentLeafID       *uint64
+	UserProfileMode     string   `gorm:"size:8"`
+	UserProfileSnapshot LongText `gorm:"type:text"`
 }
 
 type ChatLorebook struct {
@@ -375,7 +378,7 @@ type AgentRun struct {
 	UpdatedAt        time.Time
 	ChatID           uint64     `gorm:"index"`
 	MessageID        *uint64    `gorm:"index"`
-	Kind             string     `gorm:"size:32"` // turn | polish | fix | compaction | state_extract | memory_update
+	Kind             string     `gorm:"size:32"` // turn | polish | fix | compaction | state_extract | memory_update | user_profile
 	Status           string     `gorm:"size:32"`
 	Error            string     `gorm:"type:text"`
 	Steps            LongText   `gorm:"type:text"`
@@ -416,4 +419,28 @@ type CatalogModel struct {
 	CostReasoning    *float64 `json:"cost_reasoning"`
 	CostCacheRead    *float64 `json:"cost_cache_read"`
 	CostCacheWrite   *float64 `json:"cost_cache_write"`
+}
+
+// UserProfile stores the single global USER.md document maintained for the user.
+type UserProfile struct {
+	ID        uint64 `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Content   LongText `gorm:"type:text"`
+	LastRunAt *time.Time
+}
+
+// UserSignal records an out-of-story user signal used to incrementally update UserProfile.
+type UserSignal struct {
+	ID          uint64 `gorm:"primaryKey"`
+	CreatedAt   time.Time
+	Kind        string   `gorm:"size:32"` // swipe_choice | fix | polish | edit | user_message
+	ChatID      uint64   `gorm:"index"`
+	CharacterID uint64   `gorm:"index"`
+	MessageID   uint64   `gorm:"index"`
+	RejectedIDs []uint64 `gorm:"serializer:json;type:text"`
+	Text        LongText `gorm:"type:text"`
+	Before      LongText `gorm:"type:text"`
+	After       LongText `gorm:"type:text"`
+	Processed   bool     `gorm:"index"`
 }

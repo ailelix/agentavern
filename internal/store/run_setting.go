@@ -19,6 +19,8 @@ const (
 	SettingMemoryCompactRatio = "memory_compact_ratio"
 	SettingMemoryKeepRatio    = "memory_keep_ratio"
 	SettingRenderDepth        = "render_depth"
+	SettingUserProfileEnabled = "user_profile_enabled"
+	SettingUserProfileBatch   = "user_profile_batch"
 )
 
 // CreateAgentRun creates a new AgentRun record.
