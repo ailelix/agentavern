@@ -14,6 +14,8 @@
 		menuButton: HTMLElement | undefined;
 		onswipePrev?: () => void;
 		onswipeNext?: () => void;
+		/** Called when send is pressed with an empty box and the chat ends on an unanswered user message. */
+		oncontinue?: () => void;
 	}
 
 	let {
@@ -26,7 +28,8 @@
 		onmenu,
 		menuButton = $bindable(),
 		onswipePrev,
-		onswipeNext
+		onswipeNext,
+		oncontinue
 	}: Props = $props();
 
 	let textareaEl: HTMLTextAreaElement | undefined = $state();
@@ -51,7 +54,9 @@
 	// event), so read the textarea itself instead of trusting the bound value or disabled state.
 	function send() {
 		if (textareaEl && textareaEl.value !== value) value = textareaEl.value;
-		if (!noProfile && !generating && value.trim()) onsend();
+		if (noProfile || generating) return;
+		if (value.trim()) onsend();
+		else oncontinue?.();
 	}
 
 	function handleKeydown(e: KeyboardEvent) {

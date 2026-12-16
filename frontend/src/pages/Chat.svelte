@@ -149,6 +149,8 @@
 	let lastMessage = $derived(
 		chat && chat.messages.length > 0 ? chat.messages[chat.messages.length - 1] : null
 	);
+	// The last turn was stopped or failed before a reply: an empty send answers that user message.
+	let endsOnUnansweredUser = $derived(lastMessage?.role === 'user' && lastMessage.id > 0);
 	let streamText = $derived(stepOrder.map((s) => stepTexts[s] ?? '').join(''));
 	let chatWidthStyle = $derived(
 		appearance.chatWidth > 0 ? `max-width:${appearance.chatWidth}px` : ''
@@ -1090,6 +1092,7 @@
 						onmenu={() => (toolMenuOpen = !toolMenuOpen)}
 						onswipePrev={swipePrev}
 						onswipeNext={swipeNext}
+						oncontinue={endsOnUnansweredUser ? () => handleRegenerate() : undefined}
 					/>
 				</div>
 
