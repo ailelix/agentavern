@@ -741,8 +741,10 @@
 					</div>
 
 					<div class="sub-block">
-						<span class="sub-label muted">{t('settings.userProfileScope')}</span>
-						<UserProfileScope enabled={userProfileEnabled} />
+						<UserProfileScope
+							enabled={userProfileEnabled}
+							label={t('settings.userProfileScope')}
+						/>
 					</div>
 				</div>
 			</section>

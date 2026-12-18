@@ -14,9 +14,10 @@
 
 	interface Props {
 		enabled: boolean;
+		label: string;
 	}
 
-	let { enabled }: Props = $props();
+	let { enabled, label }: Props = $props();
 
 	let cards = $state<UserProfileScopeCard[]>([]);
 	let loading = $state(true);
@@ -71,6 +72,7 @@
 </script>
 
 <div class="scope-toolbar">
+	<span class="scope-label muted">{label}</span>
 	<button
 		type="button"
 		class="scope-bulk-btn"
@@ -157,8 +159,12 @@
 	.scope-toolbar {
 		display: flex;
 		align-items: center;
-		justify-content: flex-end;
 		gap: 6px;
+	}
+
+	.scope-label {
+		flex: 1;
+		font-size: 12.5px;
 	}
 
 	.scope-bulk-btn {
