@@ -3,9 +3,13 @@ import assert from 'node:assert/strict';
 import {
 	CARDS_PATH_KEY,
 	cardsNavHref,
+	chatDraftKey,
+	clearChatDraft,
+	getChatDraft,
 	isCardsSection,
 	isNavActive,
 	rememberCardsPath,
+	setChatDraft,
 	type StorageLike
 } from './navMemory.ts';
 
@@ -86,5 +90,32 @@ describe('navMemory', () => {
 		const broken = createThrowingStorage();
 		assert.doesNotThrow(() => rememberCardsPath('/chats/1', broken));
 		assert.equal(cardsNavHref('settings', broken), '/');
+	});
+
+	it('stores, restores, and clears per-chat drafts independently', () => {
+		const storage = createFakeStorage();
+		assert.equal(chatDraftKey(7), 'at.draft.7');
+		assert.equal(getChatDraft(7, storage), '');
+
+		setChatDraft(7, '你好', storage);
+		setChatDraft(8, '再见', storage);
+		assert.equal(storage.data.get('at.draft.7'), '你好');
+		assert.equal(getChatDraft(7, storage), '你好');
+		assert.equal(getChatDraft(8, storage), '再见');
+
+		// Setting empty text removes the key
+		setChatDraft(7, '', storage);
+		assert.equal(storage.data.has('at.draft.7'), false);
+		assert.equal(getChatDraft(7, storage), '');
+		assert.equal(getChatDraft(8, storage), '再见');
+
+		clearChatDraft(8, storage);
+		assert.equal(storage.data.has('at.draft.8'), false);
+		assert.equal(getChatDraft(8, storage), '');
+
+		const broken = createThrowingStorage();
+		assert.equal(getChatDraft(7, broken), '');
+		assert.doesNotThrow(() => setChatDraft(7, 'x', broken));
+		assert.doesNotThrow(() => clearChatDraft(7, broken));
 	});
 });

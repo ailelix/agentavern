@@ -22,6 +22,7 @@
 	import { t } from '../i18n/index.ts';
 	import { api, ApiError, subscribeJobs } from '../lib/api.ts';
 	import { compatReport, type CompatReportSnapshot } from '../lib/compatReport.ts';
+	import { clearChatDraft, getChatDraft, setChatDraft } from '../lib/navMemory.ts';
 	import { overlayIn, overlayOut, toolPanelIn, toolPanelOut } from '../lib/motion.ts';
 	import {
 		captureMvuDataIfLoaded,
@@ -434,6 +435,7 @@
 		streamError = '';
 		activeJobs = [];
 		usageData = null;
+		inputText = getChatDraft(targetChatId);
 		compatReport.reset();
 		configureCompatHooks();
 
@@ -748,6 +750,7 @@
 					if (!receivedAnyEvent && optimisticUserText !== undefined && chat) {
 						chat = { ...chat, messages: prevMessages };
 						inputText = optimisticUserText;
+						setChatDraft(chatId, optimisticUserText);
 					} else if (receivedAnyEvent) {
 						try {
 							chat = await api.getChat(chatId);
@@ -785,6 +788,7 @@
 		const text = inputText.trim();
 		if (!text) return;
 		inputText = '';
+		clearChatDraft(chat.id);
 		lastRetryAction = () => {
 			if (!chat) return;
 			void runSSEStream('send', `/api/chats/${chat.id}/send`, { text }, text);
@@ -1093,6 +1097,9 @@
 						activity={activityLabel(activityTool)}
 						{noProfile}
 						onsend={handleSend}
+						oninput={(text) => {
+							if (chat) setChatDraft(chat.id, text);
+						}}
 						onstop={() => {
 							editPlayer.clear();
 							abortCtrl?.abort();

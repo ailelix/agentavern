@@ -11,6 +11,7 @@
 		onsend: () => void;
 		onstop: () => void;
 		onmenu: () => void;
+		oninput?: (value: string) => void;
 		menuButton: HTMLElement | undefined;
 		onswipePrev?: () => void;
 		onswipeNext?: () => void;
@@ -26,6 +27,7 @@
 		onsend,
 		onstop,
 		onmenu,
+		oninput,
 		menuButton = $bindable(),
 		onswipePrev,
 		onswipeNext,
@@ -43,6 +45,11 @@
 		const padBottom = parseFloat(cs.paddingBottom) || 0;
 		const maxHeight = lineHeight * 8 + padTop + padBottom + 2;
 		textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, maxHeight)}px`;
+	}
+
+	function handleInput() {
+		autoResize();
+		oninput?.(textareaEl?.value ?? value);
 	}
 
 	$effect(() => {
@@ -103,7 +110,7 @@
 			hidden={generating}
 			disabled={generating || noProfile}
 			placeholder={t('chat.inputPlaceholder')}
-			oninput={autoResize}
+			oninput={handleInput}
 			onkeydown={handleKeydown}></textarea>
 		{#if generating}
 			<div class="gen-status" role="status" aria-live="polite">

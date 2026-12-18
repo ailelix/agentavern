@@ -56,3 +56,48 @@ export function cardsNavHref(
 		return '/';
 	}
 }
+
+export function chatDraftKey(chatId: number): string {
+	return `at.draft.${chatId}`;
+}
+
+export function getChatDraft(
+	chatId: number,
+	storage: StorageLike | null = defaultSessionStorage()
+): string {
+	if (!storage) return '';
+	try {
+		return storage.getItem(chatDraftKey(chatId)) ?? '';
+	} catch {
+		return '';
+	}
+}
+
+export function setChatDraft(
+	chatId: number,
+	text: string,
+	storage: StorageLike | null = defaultSessionStorage()
+): void {
+	if (!storage) return;
+	try {
+		if (!text) {
+			storage.removeItem(chatDraftKey(chatId));
+		} else {
+			storage.setItem(chatDraftKey(chatId), text);
+		}
+	} catch {
+		// ignore storage errors (quota, private mode)
+	}
+}
+
+export function clearChatDraft(
+	chatId: number,
+	storage: StorageLike | null = defaultSessionStorage()
+): void {
+	if (!storage) return;
+	try {
+		storage.removeItem(chatDraftKey(chatId));
+	} catch {
+		// ignore storage errors (quota, private mode)
+	}
+}
