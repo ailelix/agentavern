@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Icon, { type IconName } from './Icon.svelte';
 	import { t } from '../i18n/index.ts';
+	import { cardsNavHref, isNavActive } from '../lib/navMemory.ts';
 	import { currentRoute } from '../router.svelte.ts';
 
 	const navItems: Array<{ id: string; href: string; icon: IconName; labelKey: string }> = [
@@ -9,22 +10,15 @@
 		{ id: 'presets', href: '/presets', icon: 'presets', labelKey: 'nav.presets' },
 		{ id: 'settings', href: '/settings', icon: 'settings', labelKey: 'nav.settings' }
 	];
-
-	function isActive(id: string): boolean {
-		const r = currentRoute.name;
-		if (id === 'cards') {
-			return r === 'home' || r === 'character' || r === 'chat' || r === 'lorebook';
-		}
-		return r === id;
-	}
 </script>
 
 {#if currentRoute.name !== 'chat'}
 	<nav class="bottom-nav" aria-label={t('app.name')}>
 		{#each navItems as item (item.id)}
-			{@const active = isActive(item.id)}
+			{@const active = isNavActive(item.id, currentRoute.name)}
+			{@const href = item.id === 'cards' ? cardsNavHref(currentRoute.name) : item.href}
 			<a
-				href={item.href}
+				{href}
 				class="bottom-item"
 				class:active
 				aria-current={active ? 'page' : undefined}

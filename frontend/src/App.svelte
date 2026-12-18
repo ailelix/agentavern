@@ -5,6 +5,7 @@
 	import Toasts from './components/Toasts.svelte';
 	import { t } from './i18n/index.ts';
 	import { api } from './lib/api.ts';
+	import { isCardsSection, rememberCardsPath } from './lib/navMemory.ts';
 	import Character from './pages/Character.svelte';
 	import Chat from './pages/Chat.svelte';
 	import Home from './pages/Home.svelte';
@@ -39,6 +40,14 @@
 
 	onMount(() => {
 		void refreshAuthAndSettings();
+	});
+
+	$effect(() => {
+		const name = currentRoute.name;
+		void currentRoute.params.id;
+		if (typeof window !== 'undefined' && isCardsSection(name)) {
+			rememberCardsPath(window.location.pathname);
+		}
 	});
 
 	async function handleLogout() {
