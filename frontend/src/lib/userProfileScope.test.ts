@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { cardState, toggleCard, toggleChat } from './userProfileScope.ts';
+import { cardState, setAllScope, toggleCard, toggleChat } from './userProfileScope.ts';
 import type { UserProfileScopeCard } from './types.ts';
 
 function makeCard(
@@ -127,5 +127,50 @@ describe('userProfileScope', () => {
 			cards: [],
 			chats: [{ id: 10, mode: '' }]
 		});
+	});
+
+	it('setAllScope sets every card and clears all per-chat overrides', () => {
+		const card1 = makeCard(false, [
+			{ id: 10, mode: 'on' },
+			{ id: 11, mode: '' }
+		]);
+		const card2: UserProfileScopeCard = {
+			...makeCard(true, [{ id: 20, mode: 'off' }]),
+			id: 2,
+			name: 'Bob'
+		};
+		const card3: UserProfileScopeCard = {
+			...makeCard(false, []),
+			id: 3,
+			name: 'Carol'
+		};
+
+		assert.deepEqual(setAllScope([card1, card2, card3], true), {
+			cards: [
+				{ id: 1, enabled: true },
+				{ id: 2, enabled: true },
+				{ id: 3, enabled: true }
+			],
+			chats: [
+				{ id: 10, mode: '' },
+				{ id: 11, mode: '' },
+				{ id: 20, mode: '' }
+			]
+		});
+
+		assert.deepEqual(setAllScope([card1, card2, card3], false), {
+			cards: [
+				{ id: 1, enabled: false },
+				{ id: 2, enabled: false },
+				{ id: 3, enabled: false }
+			],
+			chats: [
+				{ id: 10, mode: '' },
+				{ id: 11, mode: '' },
+				{ id: 20, mode: '' }
+			]
+		});
+
+		assert.deepEqual(setAllScope([], true), { cards: [], chats: [] });
 	});
 });

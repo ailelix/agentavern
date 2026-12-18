@@ -46,3 +46,10 @@ export function toggleChat(card: UserProfileScopeCard, chat: UserProfileScopeCha
 		chats: [{ id: chat.id, mode }]
 	};
 }
+
+export function setAllScope(cards: UserProfileScopeCard[], enabled: boolean): ScopePatch {
+	return {
+		cards: cards.map((card) => ({ id: card.id, enabled })),
+		chats: cards.flatMap((card) => card.chats.map((chat) => ({ id: chat.id, mode: '' })))
+	};
+}

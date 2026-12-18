@@ -6,6 +6,7 @@
 	import {
 		cardState,
 		chatConfiguredEnabled,
+		setAllScope,
 		toggleCard,
 		toggleChat
 	} from '../../lib/userProfileScope.ts';
@@ -62,7 +63,31 @@
 	function onChatCheck(card: UserProfileScopeCard, chat: UserProfileScopeChat) {
 		void applyPatch(toggleChat(card, chat));
 	}
+
+	function onSetAll(value: boolean) {
+		if (!enabled || saving || cards.length === 0) return;
+		void applyPatch(setAllScope(cards, value));
+	}
 </script>
+
+<div class="scope-toolbar">
+	<button
+		type="button"
+		class="scope-bulk-btn"
+		disabled={!enabled || saving || cards.length === 0}
+		onclick={() => onSetAll(true)}
+	>
+		{t('settings.userProfileSelectAll')}
+	</button>
+	<button
+		type="button"
+		class="scope-bulk-btn"
+		disabled={!enabled || saving || cards.length === 0}
+		onclick={() => onSetAll(false)}
+	>
+		{t('settings.userProfileSelectNone')}
+	</button>
+</div>
 
 <div class="scope-box" class:disabled={!enabled} aria-disabled={!enabled}>
 	{#if loading}
@@ -129,6 +154,18 @@
 </div>
 
 <style>
+	.scope-toolbar {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 6px;
+	}
+
+	.scope-bulk-btn {
+		padding: 2px 8px;
+		font-size: 12px;
+	}
+
 	.scope-box {
 		border: 1px solid var(--line);
 		border-radius: var(--radius);

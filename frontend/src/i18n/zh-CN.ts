@@ -394,6 +394,8 @@ export const zhCN: Record<string, string> = {
 	'settings.userProfileBatchHint':
 		'累计达到这个数量的未处理信号（5–200）或聊天发生记忆压缩时，后台自动运行一次画像分析',
 	'settings.userProfileScope': '启用范围',
+	'settings.userProfileSelectAll': '全选',
+	'settings.userProfileSelectNone': '全不选',
 	'settings.userProfileScopeEmpty': '还没有角色卡',
 	'settings.userProfileNoChats': '暂无聊天',
 	'settings.userProfileEdit': '编辑 USER.md',
