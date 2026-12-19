@@ -2,7 +2,7 @@ package prompt_test
 
 import (
 	"encoding/json"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -119,7 +119,7 @@ func TestSkillsDoNotTouchPrefix(t *testing.T) {
 		t.Fatalf("message count changed: %d vs %d", len(with.Request.Messages), len(without.Request.Messages))
 	}
 	for i := 0; i < len(without.Request.Messages)-1; i++ {
-		if !slices.Equal(with.Request.Messages[i].Parts, without.Request.Messages[i].Parts) {
+		if !reflect.DeepEqual(with.Request.Messages[i].Parts, without.Request.Messages[i].Parts) {
 			t.Fatalf("message %d changed", i)
 		}
 	}
@@ -128,7 +128,7 @@ func TestSkillsDoNotTouchPrefix(t *testing.T) {
 	if len(lastWith.Parts) != len(lastWithout.Parts)+1 {
 		t.Fatalf("expected 1 extra tail part on last user message, got %d vs %d", len(lastWith.Parts), len(lastWithout.Parts))
 	}
-	if !slices.Equal(lastWith.Parts[:len(lastWithout.Parts)], lastWithout.Parts) {
+	if !reflect.DeepEqual(lastWith.Parts[:len(lastWithout.Parts)], lastWithout.Parts) {
 		t.Fatalf("history part of last user message changed")
 	}
 }
