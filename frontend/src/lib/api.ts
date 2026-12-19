@@ -16,6 +16,16 @@ import type {
 	ChatMemoryResponse,
 	ChatMessage,
 	ChatUsage,
+	CompatBootstrapData,
+	CompatFileUploadResponse,
+	CompatGenerateRequest,
+	CompatGenerateResult,
+	CompatGenerateSSECallbacks,
+	CompatGenerateToolCall,
+	CompatGenerateToolCallEvent,
+	CompatModelsResponse,
+	CompatRenderRequest,
+	CompatRenderResponse,
 	ImportResult,
 	JobInfo,
 	LorebookItem,
@@ -23,6 +33,8 @@ import type {
 	LoreSTConfig,
 	MessageStatePayload,
 	ModelProfile,
+	MvuCommitRequest,
+	MvuCommitResponse,
 	Persona,
 	PresetEntry,
 	PresetItem,
@@ -37,10 +49,14 @@ import type {
 	RawStatePayload,
 	RegexPatch,
 	RegexScript,
+	RotateMessagesRequest,
+	RotateMessagesResponse,
 	ScopePatch,
 	Settings,
 	Skill,
 	SkillInstallResult,
+	SpliceDeleteMessagesRequest,
+	SpliceDeleteMessagesResponse,
 	UserProfileResponse,
 	UserProfileScopeCard,
 	WallpaperItem
@@ -297,9 +313,19 @@ export const api = {
 		fd.append('file', file);
 		return apiFetch<ImportResult>('/api/import', { method: 'POST', body: fd });
 	},
+	importRawResource: (file: File | Blob, filename: string): Promise<Response> => {
+		const fd = new FormData();
+		fd.append('file', file, filename);
+		return fetch('/api/import', { method: 'POST', body: fd });
+	},
 
 	listCharacters: () => apiFetch<CharacterListItem[]>('/api/characters'),
 	getCharacter: (id: number) => apiFetch<CharacterDetail>(`/api/characters/${id}`),
+	createCharacter: (body: Record<string, unknown>) =>
+		apiFetch<CharacterDetail>('/api/characters', {
+			method: 'POST',
+			body: JSON.stringify(body)
+		}),
 	patchCharacter: (id: number, patch: CharacterPatch) =>
 		apiFetch<CharacterDetail>(`/api/characters/${id}`, {
 			method: 'PATCH',
@@ -377,6 +403,16 @@ export const api = {
 		apiFetch<{ ok: boolean }>(`/api/lore-entries/${id}`, { method: 'DELETE' }),
 
 	listPresets: () => apiFetch<PresetItem[]>('/api/presets'),
+	createPreset: (body: { name: string; raw_json?: unknown; entries?: unknown[] }) =>
+		apiFetch<PresetItem>('/api/presets', {
+			method: 'POST',
+			body: JSON.stringify(body)
+		}),
+	patchPreset: (id: number, body: { name?: string; raw_json?: unknown }) =>
+		apiFetch<PresetItem>(`/api/presets/${id}`, {
+			method: 'PATCH',
+			body: JSON.stringify(body)
+		}),
 	listPresetEntries: (presetId: number) =>
 		apiFetch<PresetEntry[]>(`/api/presets/${presetId}/entries`),
 	createPresetEntry: (
@@ -433,6 +469,19 @@ export const api = {
 			body: JSON.stringify(typeof patch === 'boolean' ? { disabled: patch } : patch)
 		}),
 	deleteRegex: (id: number) => apiFetch<{ ok: boolean }>(`/api/regex/${id}`, { method: 'DELETE' }),
+	replaceRegexScripts: (
+		scope: 'global' | 'character' | 'preset',
+		ownerId: number,
+		scripts: unknown[]
+	) => {
+		const q = new URLSearchParams();
+		q.set('scope', scope);
+		q.set('owner_id', String(ownerId));
+		return apiFetch<RegexScript[]>(`/api/regex?${q.toString()}`, {
+			method: 'PUT',
+			body: JSON.stringify(scripts)
+		});
+	},
 
 	listPersonas: () => apiFetch<Persona[]>('/api/personas'),
 	createPersona: (data: { name: string; description: string; is_default: boolean }) =>
@@ -601,6 +650,24 @@ export const api = {
 			method: 'PATCH',
 			body: JSON.stringify({ content })
 		}),
+	patchMessageMeta: (
+		msgId: number,
+		patch: {
+			content?: string;
+			is_hidden?: boolean;
+			extra?: Record<string, unknown>;
+			source?: 'user' | 'script';
+		}
+	) =>
+		apiFetch<ChatMessage>(`/api/messages/${msgId}`, {
+			method: 'PATCH',
+			body: JSON.stringify(patch)
+		}),
+	commitMessageMVU: (msgId: number, body: MvuCommitRequest) =>
+		apiFetch<MvuCommitResponse>(`/api/messages/${msgId}/mvu-commit`, {
+			method: 'POST',
+			body: JSON.stringify(body)
+		}),
 	deleteMessage: (msgId: number) =>
 		apiFetch<{ deleted_ids: number[]; current_leaf_id: number | null }>(`/api/messages/${msgId}`, {
 			method: 'DELETE'
@@ -664,15 +731,47 @@ export const api = {
 		chatId: number,
 		role: 'user' | 'assistant' | 'system',
 		content: string,
-		compatVars?: Record<string, unknown>
-	) =>
-		apiFetch<ChatMessage>(`/api/chats/${chatId}/messages`, {
+		compatVars?: Record<string, unknown>,
+		options?: {
+			is_hidden?: boolean;
+			extra?: Record<string, unknown>;
+			insert_at?: number;
+			insert_before?: number;
+			leaf_id?: number;
+		}
+	) => {
+		const payload: Record<string, unknown> = { role, content };
+		if (compatVars && Object.keys(compatVars).length > 0) {
+			payload.compat_vars = compatVars;
+		}
+		if (options) {
+			if (options.is_hidden !== undefined) payload.is_hidden = options.is_hidden;
+			if (options.extra !== undefined) payload.extra = options.extra;
+			if (options.insert_at !== undefined) payload.insert_at = options.insert_at;
+			if (options.insert_before !== undefined) payload.insert_before = options.insert_before;
+			if (options.leaf_id !== undefined) payload.leaf_id = options.leaf_id;
+		}
+		return apiFetch<ChatMessage>(`/api/chats/${chatId}/messages`, {
 			method: 'POST',
-			body: JSON.stringify(
-				compatVars && Object.keys(compatVars).length > 0
-					? { role, content, compat_vars: compatVars }
-					: { role, content }
-			)
+			body: JSON.stringify(payload)
+		});
+	},
+	spliceDeleteMessages: (chatId: number, body: SpliceDeleteMessagesRequest) =>
+		apiFetch<SpliceDeleteMessagesResponse>(`/api/chats/${chatId}/messages/splice-delete`, {
+			method: 'POST',
+			body: JSON.stringify(body)
+		}),
+	rotateChatMessages: (chatId: number, body: RotateMessagesRequest) =>
+		apiFetch<RotateMessagesResponse>(`/api/chats/${chatId}/messages/rotate`, {
+			method: 'POST',
+			body: JSON.stringify(body)
+		}),
+	getCompatBootstrap: (chatId: number) =>
+		apiFetch<CompatBootstrapData>(`/api/chats/${chatId}/compat-bootstrap`),
+	renderChatEjs: (chatId: number, req: CompatRenderRequest) =>
+		apiFetch<CompatRenderResponse>(`/api/chats/${chatId}/render`, {
+			method: 'POST',
+			body: JSON.stringify(req)
 		}),
 
 	generateCompatText: (
@@ -690,12 +789,143 @@ export const api = {
 			signal
 		}),
 
+	generateCompatFull: (
+		chatId: number,
+		req: CompatGenerateRequest,
+		signal?: AbortSignal
+	): Promise<CompatGenerateResult> =>
+		apiFetch<CompatGenerateResult>(`/api/chats/${chatId}/generate`, {
+			method: 'POST',
+			body: JSON.stringify({ ...req, stream: false }),
+			signal
+		}),
+
+	generateCompatStream: async (
+		chatId: number,
+		req: CompatGenerateRequest,
+		callbacks: CompatGenerateSSECallbacks,
+		signal?: AbortSignal
+	): Promise<CompatGenerateResult> => {
+		let fullText = '';
+		let fullReasoning = '';
+		const toolCalls: CompatGenerateToolCall[] = [];
+		let doneResult: CompatGenerateResult | null = null;
+
+		for await (const ev of postSSE(
+			`/api/chats/${chatId}/generate`,
+			{ ...req, stream: true },
+			signal
+		)) {
+			const payload =
+				ev.data && typeof ev.data === 'object' ? (ev.data as Record<string, unknown>) : {};
+			switch (ev.event) {
+				case 'text': {
+					const delta = typeof payload.delta === 'string' ? payload.delta : '';
+					fullText += delta;
+					callbacks.onText?.(delta, fullText);
+					break;
+				}
+				case 'reasoning': {
+					const delta = typeof payload.delta === 'string' ? payload.delta : '';
+					fullReasoning += delta;
+					callbacks.onReasoning?.(delta, fullReasoning);
+					break;
+				}
+				case 'tool_call': {
+					const call: CompatGenerateToolCallEvent = {
+						id: typeof payload.id === 'string' ? payload.id : '',
+						name: typeof payload.name === 'string' ? payload.name : '',
+						arguments: typeof payload.arguments === 'string' ? payload.arguments : ''
+					};
+					toolCalls.push({
+						id: call.id,
+						type: 'function',
+						function: { name: call.name, arguments: call.arguments }
+					});
+					callbacks.onToolCall?.(call);
+					break;
+				}
+				case 'done': {
+					const result: CompatGenerateResult = {
+						text: typeof payload.text === 'string' ? payload.text : fullText
+					};
+					const reasoning =
+						typeof payload.reasoning === 'string' ? payload.reasoning : fullReasoning;
+					if (reasoning) result.reasoning = reasoning;
+					if (typeof payload.reasoning_signature === 'string') {
+						result.reasoning_signature = payload.reasoning_signature;
+					}
+					if (Array.isArray(payload.tool_calls)) {
+						result.tool_calls = payload.tool_calls as CompatGenerateToolCall[];
+					} else if (toolCalls.length > 0) {
+						result.tool_calls = toolCalls;
+					}
+					if (typeof payload.finish === 'string') {
+						result.finish = payload.finish;
+					}
+					doneResult = result;
+					callbacks.onDone?.(result);
+					break;
+				}
+				case 'error': {
+					const code = typeof payload.code === 'string' ? payload.code : 'upstream_error';
+					const message =
+						typeof payload.message === 'string'
+							? payload.message
+							: typeof ev.data === 'string'
+								? ev.data
+								: '生成失败';
+					callbacks.onError?.({ code, message });
+					throw new ApiError(502, code, message);
+				}
+			}
+		}
+
+		if (doneResult) {
+			return doneResult;
+		}
+		const fallback: CompatGenerateResult = { text: fullText };
+		if (fullReasoning) fallback.reasoning = fullReasoning;
+		if (toolCalls.length > 0) fallback.tool_calls = toolCalls;
+		return fallback;
+	},
+
+	getTavernFile: (filename: string): Promise<Response> =>
+		fetch(`/api/compat/files?filename=${encodeURIComponent(filename)}`),
+	uploadTavernFile: (filename: string, base64: string) =>
+		apiFetch<CompatFileUploadResponse>('/api/compat/files', {
+			method: 'PUT',
+			body: JSON.stringify({ filename, base64 })
+		}),
+	deleteTavernFile: async (filename: string): Promise<void> => {
+		await apiFetch<unknown>(`/api/compat/files?filename=${encodeURIComponent(filename)}`, {
+			method: 'DELETE'
+		});
+	},
+	fetchCustomModels: async (apiurl: string, key?: string): Promise<string[]> => {
+		const res = await apiFetch<CompatModelsResponse>('/api/compat/models', {
+			method: 'POST',
+			body: JSON.stringify(key !== undefined ? { apiurl, key } : { apiurl })
+		});
+		return Array.isArray(res?.models) ? res.models : [];
+	},
+
 	listCharacterScripts: (charId: number) =>
 		apiFetch<CardScriptFull[]>(`/api/characters/${charId}/scripts`),
+	replaceCharacterScripts: (charId: number, scripts: unknown[]) =>
+		apiFetch<unknown[]>(`/api/characters/${charId}/scripts`, {
+			method: 'PUT',
+			body: JSON.stringify(scripts)
+		}),
 
 	/** 酒馆助手 scripts carried by a preset (read from its original JSON). */
 	listPresetScripts: (presetId: number) =>
 		apiFetch<PresetScript[]>(`/api/presets/${presetId}/scripts`),
+	replacePresetScripts: (presetId: number, scripts: unknown[]) =>
+		apiFetch<unknown[]>(`/api/presets/${presetId}/scripts`, {
+			method: 'PUT',
+			body: JSON.stringify(scripts)
+		}),
 
 	/** The preset as SillyTavern's chatCompletionSettings (prompts + prompt_order). */
 	getPresetSTSettings: (presetId: number) =>

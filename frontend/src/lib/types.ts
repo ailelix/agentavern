@@ -29,6 +29,12 @@ export interface PTReport {
 	hidden_render_count?: number;
 }
 
+export interface FieldImportStatus {
+	field: string;
+	status: string; // 'imported' | 'transformed' | 'runtime-partial' | 'unsupported'
+	note?: string;
+}
+
 export interface ImportReport {
 	warnings?: string[];
 	unsupported_macros?: MacroHit[];
@@ -37,6 +43,7 @@ export interface ImportReport {
 	dropped_regex?: string[];
 	mvu?: MVUReport;
 	prompt_template?: PTReport;
+	fields?: Array<{ field: string; status: string; note?: string }>;
 }
 
 export interface ImportResult {
@@ -156,6 +163,15 @@ export interface CharacterDetail {
 	report: ImportReport;
 	state_template: StateTemplateSummary | null;
 	card_scripts: CardScriptSummary[];
+	nickname?: string;
+	creator?: string;
+	character_version?: string;
+	group_only_greetings?: string[];
+	source?: string[];
+	assets?: unknown;
+	creation_date?: number | null;
+	modification_date?: number | null;
+	spec_version?: string;
 }
 
 export interface CharacterPatch {
@@ -596,7 +612,12 @@ export interface ChatMessageSwipe {
 	content: string;
 	compat_vars: Record<string, unknown>;
 	state_data: Record<string, unknown> | null;
+	is_hidden?: boolean;
+	extra?: Record<string, unknown>;
+	created_at?: string;
 }
+
+export type SwipeSibling = ChatMessageSwipe;
 
 export interface ChatMessage {
 	id: number;
@@ -606,6 +627,8 @@ export interface ChatMessage {
 	floor: number;
 	created_at: string;
 	scratch: string;
+	is_hidden?: boolean;
+	extra?: Record<string, unknown>;
 	tool_steps: ToolStep[];
 	swipe: SwipeInfo;
 	metrics: MessageMetrics | null;
@@ -722,3 +745,221 @@ export interface SkillCandidate {
 export type SkillInstallResult =
 	| { skills: Skill[] }
 	| { candidates: SkillCandidate[] };
+
+// --- Compat Wave 2.5 DTOs ---
+
+export interface CompatBootstrapPersona {
+	id: number;
+	name: string;
+	description: string;
+	avatar_url: string;
+}
+
+export interface CompatBootstrapPreset {
+	id: number;
+	name: string;
+	kind: string;
+	builtin: boolean;
+	has_raw: boolean;
+}
+
+export interface CompatBootstrapCharacter {
+	id: number;
+	name: string;
+	avatar: string;
+}
+
+export interface CompatBootstrapScriptTrees {
+	character: CardScriptFull[];
+	preset: PresetScript[];
+}
+
+export interface CompatBootstrapData {
+	personas: CompatBootstrapPersona[];
+	current_persona_id: number | null;
+	presets: CompatBootstrapPreset[];
+	in_use_preset_id: number | null;
+	in_use_preset_raw: Record<string, unknown> | null;
+	writing_presets_raw: Record<string, Record<string, unknown>>;
+	profiles: string[];
+	background_profile: string;
+	characters: CompatBootstrapCharacter[];
+	script_trees: CompatBootstrapScriptTrees;
+}
+
+export interface CompatRenderItem {
+	message_id: number;
+	content_hash: string;
+}
+
+export interface CompatRenderRequest {
+	leaf_id?: number;
+	items?: CompatRenderItem[];
+	eval_code?: string;
+	extra_context?: Record<string, unknown>;
+	refresh_world_info?: boolean;
+	dry_run?: boolean;
+	save?: boolean;
+}
+
+export interface CompatRenderResultItem {
+	message_id: number;
+	content_hash: string;
+	before: string;
+	after: string;
+	message_formatting: boolean;
+	is_iframe: boolean;
+	error?: string;
+}
+
+export interface CompatRenderResponse {
+	results: CompatRenderResultItem[];
+	eval_result?: string;
+	error?: string;
+}
+
+export interface CompatGeneratePromptMessage {
+	role: 'system' | 'user' | 'assistant';
+	content: string;
+}
+
+export interface CompatGenerateInject {
+	role: 'system' | 'user' | 'assistant';
+	content: string;
+	position?: 'in_chat' | 'none' | 'before_prompt' | string;
+	depth?: number;
+	order?: number;
+	filter?: string | ((...args: unknown[]) => boolean);
+}
+
+export interface CompatGenerateOverrides {
+	world_info_before?: string;
+	persona_description?: string;
+	char_description?: string;
+	char_personality?: string;
+	scenario?: string;
+	world_info_after?: string;
+	dialogue_examples?: string;
+	chat_history?: {
+		prompts?: CompatGeneratePromptMessage[];
+		[key: string]: unknown;
+	};
+	[key: string]: unknown;
+}
+
+export interface CompatGenerateToolDef {
+	type: 'function' | string;
+	function: {
+		name: string;
+		description?: string;
+		parameters?: Record<string, unknown>;
+	};
+}
+
+export interface CompatGenerateJsonSchema {
+	name: string;
+	schema: Record<string, unknown>;
+}
+
+export interface CompatGenerateCustomApi {
+	proxy_preset?: string;
+	apiurl?: string;
+	key?: string;
+	model?: string;
+	source?: 'openai' | 'anthropic' | 'gemini' | string;
+	max_tokens?: number;
+	temperature?: number;
+	top_p?: number;
+	custom_include_body?: Record<string, unknown>;
+	custom_exclude_body?: string[];
+	custom_include_headers?: Record<string, string>;
+}
+
+export interface CompatGenerateToolCall {
+	id: string;
+	type: 'function' | string;
+	function: {
+		name: string;
+		arguments: string;
+	};
+}
+
+export interface CompatGenerateToolCallEvent {
+	id: string;
+	name: string;
+	arguments: string;
+}
+
+export interface CompatGenerateRequest {
+	mode: 'generate' | 'raw';
+	stream?: boolean;
+	return_reasoning?: boolean;
+	user_input?: string;
+	image?: string;
+	prompts?: CompatGeneratePromptMessage[];
+	ordered_prompts?: Array<string | CompatGeneratePromptMessage>;
+	overrides?: CompatGenerateOverrides;
+	injects?: CompatGenerateInject[];
+	max_chat_history?: number;
+	preset_name?: string;
+	tools?: CompatGenerateToolDef[];
+	json_schema?: CompatGenerateJsonSchema;
+	custom_api?: CompatGenerateCustomApi;
+}
+
+export interface CompatGenerateResult {
+	text: string;
+	reasoning?: string;
+	reasoning_signature?: string;
+	tool_calls?: CompatGenerateToolCall[];
+	finish?: string;
+}
+
+export interface CompatGenerateSSECallbacks {
+	onText?: (delta: string, full: string) => void;
+	onReasoning?: (delta: string, full: string) => void;
+	onToolCall?: (call: CompatGenerateToolCallEvent) => void;
+	onDone?: (result: CompatGenerateResult) => void;
+	onError?: (err: { code: string; message: string }) => void;
+}
+
+export interface MvuCommitRequest {
+	expected_hash: string;
+	data: Record<string, unknown>;
+	content?: string;
+}
+
+export interface MvuCommitResponse {
+	ok: boolean;
+	state_snapshot_id: number;
+}
+
+export interface SpliceDeleteMessagesRequest {
+	leaf_id: number;
+	floors: number[];
+}
+
+export interface SpliceDeleteMessagesResponse {
+	deleted_floors: number[];
+	current_leaf_id: number | null;
+}
+
+export interface RotateMessagesRequest {
+	leaf_id: number;
+	begin: number;
+	middle: number;
+	end: number;
+}
+
+export interface RotateMessagesResponse {
+	ok: boolean;
+	current_leaf_id: number;
+}
+
+export interface CompatFileUploadResponse {
+	url: string;
+}
+
+export interface CompatModelsResponse {
+	models: string[];
+}
