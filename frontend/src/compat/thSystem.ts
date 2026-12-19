@@ -147,7 +147,7 @@ export function createThSystemBindings(deps: ThResourceDeps): ThSystemBindings {
 		(globalThis as Record<string, unknown>)[name] = value;
 
 		const win = (
-			globalThis as {
+			globalThis as unknown as {
 				window?: Record<string, unknown> & {
 					parent?: unknown;
 					location?: { origin?: string };
