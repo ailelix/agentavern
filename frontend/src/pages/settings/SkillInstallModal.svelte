@@ -300,6 +300,13 @@
 		font-size: 12px;
 	}
 
+	.tab-panel input[type='url'],
+	.tab-panel input[type='text'],
+	.tab-panel textarea {
+		width: 100%;
+		box-sizing: border-box;
+	}
+
 	.paste-area {
 		font-family: var(--font-mono);
 		min-height: 160px;

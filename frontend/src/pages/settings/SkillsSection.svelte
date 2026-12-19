@@ -189,6 +189,26 @@
 </EditorModal>
 
 <style>
+	.group {
+		border-top: 1px solid var(--line);
+		padding-top: 18px;
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+
+	.group h2 {
+		margin: 0 0 4px;
+		font-size: 16px;
+	}
+
+	.group-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+
 	.skill-list {
 		display: flex;
 		flex-direction: column;
@@ -219,6 +239,14 @@
 		align-items: center;
 		gap: 8px;
 		flex-wrap: wrap;
+	}
+
+	.badge {
+		font-size: 11px;
+		color: var(--muted);
+		padding: 1px 6px;
+		border: 1px solid var(--line);
+		border-radius: 999px;
 	}
 
 	.skill-desc,
