@@ -2,6 +2,7 @@ import { api, ApiError } from '../lib/api.ts';
 import { compatReport } from '../lib/compatReport.ts';
 import { applyDisplayMacros } from '../lib/display/regex.ts';
 import type { CompatGlobal, CompatInjectPrompt } from '../lib/display/compatLoader.ts';
+import type { RegexScript } from '../lib/types.ts';
 import {
 	CompatSyncCache,
 	deepClone,
@@ -107,6 +108,58 @@ function parseMessageIdFromIframeName(iframeName: string): number {
 		throw new Error(`Invalid message id in iframe name "${iframeName}"`);
 	}
 	return id;
+}
+
+interface TavernRegex {
+	id: string;
+	script_name: string;
+	enabled: boolean;
+	find_regex: string;
+	replace_string: string;
+	trim_strings: string[];
+	source: {
+		user_input: boolean;
+		ai_output: boolean;
+		slash_command: boolean;
+		world_info: boolean;
+		reasoning: boolean;
+	};
+	destination: {
+		display: boolean;
+		prompt: boolean;
+	};
+	run_on_edit: boolean;
+	min_depth: number | null;
+	max_depth: number | null;
+}
+
+type TavernRegexOption =
+	{ type: 'global' } | { type: 'character'; name?: string } | { type: 'preset'; name?: string };
+
+function toTavernRegex(r: RegexScript): TavernRegex {
+	const placement = Array.isArray(r.placement) ? r.placement : [];
+	return {
+		id: String(r.id),
+		script_name: r.name,
+		enabled: !r.disabled,
+		find_regex: r.find_regex,
+		replace_string: r.replace_string,
+		trim_strings: Array.isArray(r.trim_strings) ? [...r.trim_strings] : [],
+		source: {
+			user_input: placement.includes(1),
+			ai_output: placement.includes(2),
+			slash_command: placement.includes(3),
+			world_info: placement.includes(5),
+			reasoning: placement.includes(6)
+		},
+		destination: {
+			display: r.display_only || !r.prompt_only,
+			prompt: r.prompt_only || !r.display_only
+		},
+		run_on_edit: Boolean(r.run_on_edit),
+		min_depth: r.min_depth ?? null,
+		max_depth: r.max_depth ?? null
+	};
 }
 
 class CompatHostRuntime implements CompatGlobal {
@@ -405,6 +458,38 @@ class CompatHostRuntime implements CompatGlobal {
 
 	getLoadedPresetName = (): string => {
 		return this.topST.getLoadedPresetName();
+	};
+
+	isCharacterTavernRegexesEnabled = (): boolean => true;
+
+	getTavernRegexes = (option?: TavernRegexOption): TavernRegex[] => {
+		const all = this.cache.chatDetail?.display?.regex ?? [];
+		let filtered: RegexScript[];
+		if (!option || typeof option !== 'object') {
+			filtered = all;
+		} else if (option.type === 'global') {
+			filtered = all.filter((r) => r.scope === 'global');
+		} else if (option.type === 'character') {
+			const name = option.name;
+			const curName = this.getCurrentCharacterName();
+			const curId = this.getCurrentCharacterId();
+			if (name && name !== 'current' && name !== curName && name !== curId) {
+				filtered = [];
+			} else {
+				filtered = all.filter((r) => r.scope === 'character');
+			}
+		} else if (option.type === 'preset') {
+			const name = option.name;
+			const curPreset = this.getLoadedPresetName();
+			if (name && name !== 'in_use' && name !== curPreset) {
+				filtered = [];
+			} else {
+				filtered = all.filter((r) => r.scope === 'preset');
+			}
+		} else {
+			filtered = [];
+		}
+		return [...filtered].sort((a, b) => a.order - b.order).map(toTavernRegex);
 	};
 
 	getCharData = () => {
@@ -1496,6 +1581,8 @@ class CompatHostRuntime implements CompatGlobal {
 			isPresetSystemPrompt,
 			isPresetPlaceholderPrompt,
 			getLoadedPresetName: this.getLoadedPresetName,
+			isCharacterTavernRegexesEnabled: this.isCharacterTavernRegexesEnabled,
+			getTavernRegexes: this.getTavernRegexes,
 			getCharData: this.getCharData,
 			getCharAvatarPath: this.getCharAvatarPath,
 			getCharWorldbookNames: this.getCharWorldbookNames,

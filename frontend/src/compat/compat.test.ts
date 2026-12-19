@@ -1327,4 +1327,138 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 
 		host.unregisterIframe('script-legacy-lb');
 	});
+
+	it('returns read-only tavern regexes mapped to upstream TavernRegex shape', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 101, floor: 0, role: 'assistant', content: 'hi' }]);
+		(host.cache.chatDetail!.display as unknown as Record<string, unknown>).regex = [
+			{
+				id: 2,
+				scope: 'character',
+				owner_id: 10,
+				name: 'CharRule2',
+				find_regex: '/b/g',
+				replace_string: 'B',
+				trim_strings: ['x'],
+				placement: [2, 5],
+				display_only: true,
+				prompt_only: false,
+				min_depth: 0,
+				max_depth: 5,
+				disabled: false,
+				run_on_edit: true,
+				substitute_regex: 0,
+				order: 2
+			},
+			{
+				id: 1,
+				scope: 'character',
+				owner_id: 10,
+				name: 'CharRule1',
+				find_regex: '/a/g',
+				replace_string: 'A',
+				trim_strings: [],
+				placement: [1],
+				display_only: false,
+				prompt_only: false,
+				min_depth: null,
+				max_depth: null,
+				disabled: true,
+				run_on_edit: false,
+				substitute_regex: 0,
+				order: 1
+			},
+			{
+				id: 3,
+				scope: 'preset',
+				owner_id: 5,
+				name: 'PresetRule',
+				find_regex: '/c/g',
+				replace_string: 'C',
+				trim_strings: [],
+				placement: [3, 6],
+				display_only: false,
+				prompt_only: true,
+				min_depth: null,
+				max_depth: null,
+				disabled: false,
+				run_on_edit: false,
+				substitute_regex: 0,
+				order: 0
+			},
+			{
+				id: 4,
+				scope: 'global',
+				owner_id: 0,
+				name: 'GlobalRule',
+				find_regex: '/d/g',
+				replace_string: 'D',
+				trim_strings: [],
+				placement: [2],
+				display_only: true,
+				prompt_only: true,
+				min_depth: null,
+				max_depth: null,
+				disabled: false,
+				run_on_edit: false,
+				substitute_regex: 0,
+				order: 0
+			}
+		];
+
+		const b = host.createIframeBindings({ iframeId: 'script-regex-test', scriptId: 'srx' });
+		assert.equal((b.isCharacterTavernRegexesEnabled as () => boolean)(), true);
+
+		const getTavernRegexes = b.getTavernRegexes as (opt?: {
+			type: string;
+			name?: string;
+		}) => Array<Record<string, unknown>>;
+
+		const charRules = getTavernRegexes({ type: 'character', name: 'current' });
+		assert.deepEqual(
+			charRules.map((r) => r.script_name),
+			['CharRule1', 'CharRule2']
+		);
+		assert.equal(charRules[0].id, '1');
+		assert.equal(charRules[0].enabled, false);
+		assert.deepEqual(charRules[0].destination, { display: true, prompt: true });
+		assert.deepEqual(charRules[0].source, {
+			user_input: true,
+			ai_output: false,
+			slash_command: false,
+			world_info: false,
+			reasoning: false
+		});
+		assert.deepEqual(charRules[1].destination, { display: true, prompt: false });
+		assert.deepEqual(charRules[1].source, {
+			user_input: false,
+			ai_output: true,
+			slash_command: false,
+			world_info: true,
+			reasoning: false
+		});
+		assert.deepEqual(charRules[1].trim_strings, ['x']);
+		assert.equal(charRules[1].min_depth, 0);
+		assert.equal(charRules[1].max_depth, 5);
+		assert.equal(charRules[1].run_on_edit, true);
+
+		assert.deepEqual(getTavernRegexes({ type: 'character', name: 'OtherChar' }), []);
+
+		const presetRules = getTavernRegexes({ type: 'preset', name: 'in_use' });
+		assert.equal(presetRules.length, 1);
+		assert.deepEqual(presetRules[0].destination, { display: false, prompt: true });
+		assert.deepEqual(presetRules[0].source, {
+			user_input: false,
+			ai_output: false,
+			slash_command: true,
+			world_info: false,
+			reasoning: true
+		});
+
+		const globalRules = getTavernRegexes({ type: 'global' });
+		assert.equal(globalRules.length, 1);
+		assert.deepEqual(globalRules[0].destination, { display: true, prompt: true });
+
+		host.unregisterIframe('script-regex-test');
+	});
 });
