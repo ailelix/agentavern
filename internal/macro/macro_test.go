@@ -378,7 +378,7 @@ func TestScopedVarsAndYAMLFormat(t *testing.T) {
 				"stat_data": ov,
 			},
 			Chat: map[string]any{
-				"arr": []any{map[string]any{"x": json.Number("42")}},
+				"arr":     []any{map[string]any{"x": json.Number("42")}},
 				"dot.key": "literal",
 			},
 			Character: map[string]any{
@@ -493,5 +493,55 @@ func TestScan(t *testing.T) {
 	}
 	if len(wantSet) > 0 {
 		t.Errorf("missing macros in Scan result: %v (got %v)", wantSet, got)
+	}
+}
+
+func TestVarWritesAndFlushMacros(t *testing.T) {
+	eng := New(Env{
+		Vars: Vars{
+			Chat:   map[string]any{"pre_c": "old_c"},
+			Global: map[string]any{"pre_g": "old_g", "num_g": "10"},
+		},
+	})
+
+	out := eng.Eval(strings.Join([]string{
+		`{{setvar::a::hello}}`,
+		`{{addvar::a:: world}}`,
+		`{{incvar::n}}`,
+		`{{decvar::n}}`,
+		`{{flushvar::pre_c}}`,
+		`{{getvar::pre_c}}`,
+		`{{setglobalvar::g::x}}`,
+		`{{addglobalvar::g::y}}`,
+		`{{incglobalvar::num_g}}`,
+		`{{decglobalvar::num_g}}`,
+		`{{flushglobalvar::pre_g}}`,
+		`{{getglobalvar::pre_g}}`,
+	}, "|"), EvalOptions{})
+
+	if out.Text != "||1|0|||||11|10||" {
+		t.Fatalf("eval output = %q, want %q", out.Text, "||1|0|||||11|10||")
+	}
+
+	writes := eng.VarWrites()
+	want := []VarWrite{
+		{Scope: "chat", Key: "a", Value: "hello"},
+		{Scope: "chat", Key: "a", Value: "hello world"},
+		{Scope: "chat", Key: "n", Value: "1"},
+		{Scope: "chat", Key: "n", Value: "0"},
+		{Scope: "chat", Key: "pre_c", Deleted: true},
+		{Scope: "global", Key: "g", Value: "x"},
+		{Scope: "global", Key: "g", Value: "xy"},
+		{Scope: "global", Key: "num_g", Value: "11"},
+		{Scope: "global", Key: "num_g", Value: "10"},
+		{Scope: "global", Key: "pre_g", Deleted: true},
+	}
+	if len(writes) != len(want) {
+		t.Fatalf("VarWrites len = %d, want %d: %+v", len(writes), len(want), writes)
+	}
+	for i := range want {
+		if writes[i] != want[i] {
+			t.Fatalf("VarWrites[%d] = %+v, want %+v", i, writes[i], want[i])
+		}
 	}
 }

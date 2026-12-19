@@ -119,7 +119,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if !ok || key == "" {
 			return raw
 		}
-		c.engine.local[key] = capValue(val)
+		c.engine.setLocal(key, val)
 		return ""
 	case "getvar":
 		if !hasArg {
@@ -139,7 +139,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 			return raw
 		}
 		if ok {
-			c.engine.local[key] = capValue(val)
+			c.engine.setLocal(key, val)
 			return ""
 		}
 		return c.getLocalOrExternal(key)
@@ -151,7 +151,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if !ok || key == "" {
 			return raw
 		}
-		c.engine.local[key] = capValue(addVarValues(c.engine.local[key], delta))
+		c.engine.setLocal(key, addVarValues(c.engine.getLocal(key), delta))
 		return ""
 	case "incvar":
 		if !hasArg {
@@ -161,8 +161,8 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
-		next := stepNumericVar(c.engine.local[key], 1)
-		c.engine.local[key] = next
+		next := stepNumericVar(c.engine.getLocal(key), 1)
+		c.engine.setLocal(key, next)
 		return next
 	case "decvar":
 		if !hasArg {
@@ -172,9 +172,19 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
-		next := stepNumericVar(c.engine.local[key], -1)
-		c.engine.local[key] = next
+		next := stepNumericVar(c.engine.getLocal(key), -1)
+		c.engine.setLocal(key, next)
 		return next
+	case "flushvar":
+		if !hasArg {
+			return raw
+		}
+		key := strings.TrimSpace(arg)
+		if key == "" {
+			return raw
+		}
+		c.engine.flushLocal(key)
+		return ""
 
 	// Global variable macros
 	case "setglobalvar":
@@ -185,7 +195,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if !ok || key == "" {
 			return raw
 		}
-		c.engine.globalOverlay[key] = capValue(val)
+		c.engine.setGlobal(key, val)
 		return ""
 	case "getglobalvar":
 		if !hasArg {
@@ -205,7 +215,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 			return raw
 		}
 		cur := c.engine.getGlobal(key)
-		c.engine.globalOverlay[key] = capValue(addVarValues(cur, delta))
+		c.engine.setGlobal(key, addVarValues(cur, delta))
 		return ""
 	case "incglobalvar":
 		if !hasArg {
@@ -216,7 +226,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 			return raw
 		}
 		next := stepNumericVar(c.engine.getGlobal(key), 1)
-		c.engine.globalOverlay[key] = next
+		c.engine.setGlobal(key, next)
 		return next
 	case "decglobalvar":
 		if !hasArg {
@@ -227,8 +237,18 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 			return raw
 		}
 		next := stepNumericVar(c.engine.getGlobal(key), -1)
-		c.engine.globalOverlay[key] = next
+		c.engine.setGlobal(key, next)
 		return next
+	case "flushglobalvar":
+		if !hasArg {
+			return raw
+		}
+		key := strings.TrimSpace(arg)
+		if key == "" {
+			return raw
+		}
+		c.engine.flushGlobal(key)
+		return ""
 
 	// Deterministic chat-seeded choice (Volatile = false)
 	case "pick":
@@ -382,8 +402,24 @@ func (c *evalContext) getLocalOrExternal(key string) string {
 	if val, ok := c.engine.local[key]; ok {
 		return val
 	}
+	if c.engine.localFlushed[key] {
+		return ""
+	}
 	c.volatile = true
 	if val, ok := c.engine.lookupExternalVar(key); ok {
+		return formatVarValue(val)
+	}
+	return ""
+}
+
+func (e *Engine) getLocal(key string) string {
+	if val, ok := e.local[key]; ok {
+		return val
+	}
+	if e.localFlushed[key] {
+		return ""
+	}
+	if val, ok := lookupNamespace(e.env.Vars.Chat, key); ok {
 		return formatVarValue(val)
 	}
 	return ""
@@ -392,6 +428,9 @@ func (c *evalContext) getLocalOrExternal(key string) string {
 func (e *Engine) getGlobal(key string) string {
 	if val, ok := e.globalOverlay[key]; ok {
 		return val
+	}
+	if e.globalFlushed[key] {
+		return ""
 	}
 	if val, ok := lookupNamespace(e.env.Vars.Global, key); ok {
 		return formatVarValue(val)

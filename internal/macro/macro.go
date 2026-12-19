@@ -32,19 +32,21 @@ var supported = map[string]bool{
 	"reverse": true,
 
 	// Local variable macros
-	"setvar": true,
-	"getvar": true,
-	"addvar": true,
-	"incvar": true,
-	"decvar": true,
-	"var":    true,
+	"setvar":   true,
+	"getvar":   true,
+	"addvar":   true,
+	"incvar":   true,
+	"decvar":   true,
+	"var":      true,
+	"flushvar": true,
 
 	// Global variable macros
-	"setglobalvar": true,
-	"getglobalvar": true,
-	"addglobalvar": true,
-	"incglobalvar": true,
-	"decglobalvar": true,
+	"setglobalvar":   true,
+	"getglobalvar":   true,
+	"addglobalvar":   true,
+	"incglobalvar":   true,
+	"decglobalvar":   true,
+	"flushglobalvar": true,
 
 	// Deterministic chat-seeded choice
 	"pick": true,
@@ -155,13 +157,26 @@ type Result struct {
 	Volatile bool
 }
 
+// VarWrite records a single variable mutation executed by macro evaluation.
+// Scope is "chat" (local) or "global". When Deleted is true, Key was removed via
+// {{flushvar}} or {{flushglobalvar}}.
+type VarWrite struct {
+	Scope   string
+	Key     string
+	Value   string
+	Deleted bool
+}
+
 // Engine evaluates SillyTavern macros while preserving per-turn local and global variable overlays.
 type Engine struct {
 	env           Env
 	now           time.Time
 	randInt       func(n int) int
 	local         map[string]string
+	localFlushed  map[string]bool
 	globalOverlay map[string]string
+	globalFlushed map[string]bool
+	writes        []VarWrite
 }
 
 // New creates a new macro Engine for a single turn or render session.
@@ -179,8 +194,36 @@ func New(env Env) *Engine {
 		now:           now,
 		randInt:       rng,
 		local:         make(map[string]string),
+		localFlushed:  make(map[string]bool),
 		globalOverlay: make(map[string]string),
+		globalFlushed: make(map[string]bool),
 	}
+}
+
+func (e *Engine) setLocal(key, val string) {
+	val = capValue(val)
+	e.local[key] = val
+	delete(e.localFlushed, key)
+	e.writes = append(e.writes, VarWrite{Scope: "chat", Key: key, Value: val})
+}
+
+func (e *Engine) flushLocal(key string) {
+	delete(e.local, key)
+	e.localFlushed[key] = true
+	e.writes = append(e.writes, VarWrite{Scope: "chat", Key: key, Deleted: true})
+}
+
+func (e *Engine) setGlobal(key, val string) {
+	val = capValue(val)
+	e.globalOverlay[key] = val
+	delete(e.globalFlushed, key)
+	e.writes = append(e.writes, VarWrite{Scope: "global", Key: key, Value: val})
+}
+
+func (e *Engine) flushGlobal(key string) {
+	delete(e.globalOverlay, key)
+	e.globalFlushed[key] = true
+	e.writes = append(e.writes, VarWrite{Scope: "global", Key: key, Deleted: true})
 }
 
 // Eval evaluates all applicable macros in text according to opts.
@@ -224,5 +267,16 @@ func (e *Engine) GlobalVars() map[string]string {
 	for k, v := range e.globalOverlay {
 		out[k] = v
 	}
+	return out
+}
+
+// VarWrites returns a copy of the ordered local and global variable mutations performed
+// by macros on this Engine (including {{flushvar}} / {{flushglobalvar}} deletions).
+func (e *Engine) VarWrites() []VarWrite {
+	if e == nil || len(e.writes) == 0 {
+		return nil
+	}
+	out := make([]VarWrite, len(e.writes))
+	copy(out, e.writes)
 	return out
 }

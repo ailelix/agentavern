@@ -17,7 +17,10 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
-const maxGetWIDepth = 5
+const (
+	maxGetWIDepth  = 5
+	maxPresetDepth = 10
+)
 
 // LoreSource returns the stable source identifier used for macro/pick seeding.
 func LoreSource(le model.LoreEntry) string {
@@ -85,17 +88,21 @@ type PTRuntime struct {
 	Renderer *ejs.Renderer
 	Books    map[uint64]string
 	Lore     []model.LoreEntry
+	Preset   []model.PresetEntry
 	Macros   StaticMacros
 	macroEng *macro.Engine
 
-	metas        []PTMeta
-	wiDepth      int
-	preloaded    bool
-	preprocessed bool
-	preRendered  map[uint64]string
-	activatedIDs []uint64
-	activatedSet map[uint64]bool
-	ifCache      map[int]bool
+	metas            []PTMeta
+	wiDepth          int
+	presetDepth      int
+	bookStack        []uint64
+	preloaded        bool
+	preprocessed     bool
+	preRendered      map[uint64]string
+	activatedIDs     []uint64
+	activatedSet     map[uint64]bool
+	ifCache          map[int]bool
+	pulledInjectKeys map[string]bool
 
 	carriedSticky []PTStickyInject
 	turnInjects   []ptTurnInject
@@ -110,19 +117,28 @@ func NewPTRuntime(renderer *ejs.Renderer, books map[uint64]string, lore []model.
 		metas[i] = ParsePT(e.Title, e.Content)
 	}
 	rt := &PTRuntime{
-		Renderer:     renderer,
-		Books:        books,
-		Lore:         lore,
-		Macros:       macros,
-		metas:        metas,
-		preRendered:  make(map[uint64]string),
-		activatedSet: make(map[uint64]bool),
-		ifCache:      make(map[int]bool),
+		Renderer:         renderer,
+		Books:            books,
+		Lore:             lore,
+		Macros:           macros,
+		metas:            metas,
+		preRendered:      make(map[uint64]string),
+		activatedSet:     make(map[uint64]bool),
+		ifCache:          make(map[int]bool),
+		pulledInjectKeys: make(map[string]bool),
 	}
 	if renderer != nil {
 		rt.attach()
 	}
 	return rt
+}
+
+// SetPreset attaches the active preset entries so getpreset/getPresetPrompt can expand macros and EJS.
+func (rt *PTRuntime) SetPreset(preset []model.PresetEntry) {
+	if rt == nil {
+		return
+	}
+	rt.Preset = preset
 }
 
 // SetMacroEngine replaces the macro.Engine used by PTRuntime when evaluating lore templates.
@@ -149,14 +165,29 @@ func (rt *PTRuntime) attach() {
 	_ = rt.Renderer.SetGlobal("__getwiGo", func(book, kind, strVal string, numVal int, flags string, data map[string]any) string {
 		return rt.evalGetWI(book, kind, strVal, numVal, flags, data)
 	})
-	_ = rt.Renderer.SetGlobal("__activewiGo", func(book, kind, strVal string, numVal int, flags string) any {
-		return rt.evalActiveWI(book, kind, strVal, numVal, flags)
+	_ = rt.Renderer.SetGlobal("__activewiGo", func(book, kind, strVal string, numVal int, flags string, force bool) any {
+		return rt.evalActiveWI(book, kind, strVal, numVal, flags, force)
+	})
+	_ = rt.Renderer.SetGlobal("__getWorldInfoDataGo", func(book, kind, strVal string, numVal int, flags string) any {
+		return rt.evalGetWIData(book, kind, strVal, numVal, flags)
+	})
+	_ = rt.Renderer.SetGlobal("__getWorldInfoActivatedDataGo", func() []map[string]any {
+		return rt.evalGetActivatedWIData()
+	})
+	_ = rt.Renderer.SetGlobal("__getEnabledWorldInfoEntriesGo", func(book string) []map[string]any {
+		return rt.evalGetEnabledWIEntries(book)
+	})
+	_ = rt.Renderer.SetGlobal("__getpresetGo", func(idOrName string) (string, error) {
+		return rt.evalGetPreset(idOrName)
 	})
 	_ = rt.Renderer.SetGlobal("__injectPromptGo", func(key, content string, order, sticky int, uid string) {
 		rt.addTurnInject(key, content, order, sticky, uid)
 	})
 	_ = rt.Renderer.SetGlobal("__getInjectedGo", func(key string) []string {
 		return rt.getInjectedForKey(key)
+	})
+	_ = rt.Renderer.SetGlobal("__hasInjectedGo", func(key string) bool {
+		return rt.hasInjectedForKey(key)
 	})
 	_ = rt.Renderer.SetGlobal("__activateRegexGo", func(call goja.FunctionCall) goja.Value {
 		rt.registerTempRegex(call)
@@ -261,6 +292,15 @@ func (rt *PTRuntime) effectiveInjects() []ptTurnInject {
 	return out
 }
 
+func (rt *PTRuntime) hasInjectedForKey(key string) bool {
+	for _, inj := range rt.effectiveInjects() {
+		if inj.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (rt *PTRuntime) getInjectedForKey(key string) []string {
 	var out []string
 	for _, inj := range rt.effectiveInjects() {
@@ -268,10 +308,14 @@ func (rt *PTRuntime) getInjectedForKey(key string) []string {
 			out = append(out, inj.Prompt)
 		}
 	}
+	if len(out) > 0 && rt.pulledInjectKeys != nil {
+		rt.pulledInjectKeys[key] = true
+	}
 	return out
 }
 
-// TailInjectPrompts returns all active injectPrompt payloads ordered by Order for ④.
+// TailInjectPrompts returns unconsumed active injectPrompt payloads ordered by Order for ④.
+// Keys explicitly pulled via getPromptsInjected(key) during this turn are omitted to avoid duplication.
 func (rt *PTRuntime) TailInjectPrompts() []string {
 	injects := rt.effectiveInjects()
 	if len(injects) == 0 {
@@ -279,7 +323,13 @@ func (rt *PTRuntime) TailInjectPrompts() []string {
 	}
 	out := make([]string, 0, len(injects))
 	for _, inj := range injects {
+		if rt.pulledInjectKeys[inj.Key] {
+			continue
+		}
 		out = append(out, inj.Prompt)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -659,13 +709,7 @@ func (rt *PTRuntime) RunPreprocessing() string {
 	return strings.Join(outputs, "\n")
 }
 
-func (rt *PTRuntime) findLoreEntry(book, kind, strVal string, numVal int, flags string) (int, bool) {
-	matchesBook := func(e model.LoreEntry) bool {
-		if book == "" {
-			return true
-		}
-		return rt.Books != nil && rt.Books[e.LorebookID] == book
-	}
+func (rt *PTRuntime) findLoreEntryIn(matchesBook func(model.LoreEntry) bool, kind, strVal string, numVal int, flags string) (int, bool) {
 	switch kind {
 	case "uid":
 		for i, e := range rt.Lore {
@@ -716,6 +760,125 @@ func (rt *PTRuntime) findLoreEntry(book, kind, strVal string, numVal int, flags 
 	return -1, false
 }
 
+func (rt *PTRuntime) findLoreEntry(book, kind, strVal string, numVal int, flags string) (int, bool) {
+	if book != "" {
+		return rt.findLoreEntryIn(func(e model.LoreEntry) bool {
+			return rt.Books != nil && rt.Books[e.LorebookID] == book
+		}, kind, strVal, numVal, flags)
+	}
+	// During nested getwi rendering, prefer the current lorebook before scanning all bound books.
+	if n := len(rt.bookStack); n > 0 {
+		curBookID := rt.bookStack[n-1]
+		if idx, ok := rt.findLoreEntryIn(func(e model.LoreEntry) bool {
+			return e.LorebookID == curBookID
+		}, kind, strVal, numVal, flags); ok {
+			return idx, true
+		}
+	}
+	return rt.findLoreEntryIn(func(model.LoreEntry) bool {
+		return true
+	}, kind, strVal, numVal, flags)
+}
+
+func loreEntryToWorldInfoData(e model.LoreEntry) map[string]any {
+	keys := e.Keys
+	if keys == nil {
+		keys = []string{}
+	}
+	secKeys := e.SecondaryKeys
+	if secKeys == nil {
+		secKeys = []string{}
+	}
+	m := map[string]any{
+		"uid":          e.SourceUID,
+		"comment":      e.Title,
+		"key":          slices.Clone(keys),
+		"keysecondary": slices.Clone(secKeys),
+		"content":      e.Content,
+		"constant":     e.Constant,
+		"disable":      !e.Enabled,
+		"enabled":      e.Enabled,
+		"order":        e.Order,
+		"position":     e.Position,
+		"zone":         e.Zone,
+		"depth":        4,
+		"role":         0,
+		"selective":    len(secKeys) > 0,
+	}
+	if cfg := e.STConfig; cfg != nil {
+		if cfg.Depth != nil {
+			m["depth"] = *cfg.Depth
+		}
+		if cfg.Role != nil {
+			m["role"] = *cfg.Role
+		}
+		if cfg.Selective != nil {
+			m["selective"] = *cfg.Selective
+		}
+		if cfg.SelectiveLogic != nil {
+			m["selectiveLogic"] = *cfg.SelectiveLogic
+		}
+		if cfg.Probability != nil {
+			m["probability"] = *cfg.Probability
+		}
+		if cfg.UseProbability != nil {
+			m["useProbability"] = *cfg.UseProbability
+		}
+		if cfg.Group != "" {
+			m["group"] = cfg.Group
+		}
+		if cfg.GroupOverride != nil {
+			m["groupOverride"] = *cfg.GroupOverride
+		}
+		if cfg.GroupWeight != nil {
+			m["groupWeight"] = *cfg.GroupWeight
+		}
+		if cfg.ScanDepth != nil {
+			m["scanDepth"] = *cfg.ScanDepth
+		}
+		if cfg.CaseSensitive != nil {
+			m["caseSensitive"] = *cfg.CaseSensitive
+		}
+		if cfg.MatchWholeWords != nil {
+			m["matchWholeWords"] = *cfg.MatchWholeWords
+		}
+		if cfg.UseRegex != nil {
+			m["useRegex"] = *cfg.UseRegex
+		}
+		if cfg.ExcludeRecursion != nil {
+			m["excludeRecursion"] = *cfg.ExcludeRecursion
+		}
+		if cfg.PreventRecursion != nil {
+			m["preventRecursion"] = *cfg.PreventRecursion
+		}
+		if cfg.DelayUntilRecursion != nil {
+			m["delayUntilRecursion"] = *cfg.DelayUntilRecursion
+		}
+		if cfg.Sticky != nil {
+			m["sticky"] = *cfg.Sticky
+		}
+		if cfg.Cooldown != nil {
+			m["cooldown"] = *cfg.Cooldown
+		}
+		if cfg.Delay != nil {
+			m["delay"] = *cfg.Delay
+		}
+		if cfg.Triggers != nil {
+			m["triggers"] = slices.Clone(cfg.Triggers)
+		}
+		if cfg.OutletName != "" {
+			m["outletName"] = cfg.OutletName
+		}
+		if cfg.IgnoreBudget != nil {
+			m["ignoreBudget"] = *cfg.IgnoreBudget
+		}
+		if cfg.Vectorized != nil {
+			m["vectorized"] = *cfg.Vectorized
+		}
+	}
+	return m
+}
+
 func (rt *PTRuntime) evalGetWI(book, kind, strVal string, numVal int, flags string, data map[string]any) string {
 	if rt.wiDepth >= maxGetWIDepth {
 		slog.Warn("pt getwi max recursion depth exceeded", "depth", rt.wiDepth, "target", strVal)
@@ -729,7 +892,11 @@ func (rt *PTRuntime) evalGetWI(book, kind, strVal string, numVal int, flags stri
 	pt := rt.metas[idx]
 
 	rt.wiDepth++
-	defer func() { rt.wiDepth-- }()
+	rt.bookStack = append(rt.bookStack, e.LorebookID)
+	defer func() {
+		rt.bookStack = rt.bookStack[:len(rt.bookStack)-1]
+		rt.wiDepth--
+	}()
 
 	expanded, _, isEJS := PrepareLoreTemplateWithEngine(e, pt, rt.MacroEngine())
 	if !isEJS && len(data) == 0 {
@@ -746,7 +913,7 @@ func (rt *PTRuntime) evalGetWI(book, kind, strVal string, numVal int, flags stri
 	return out
 }
 
-func (rt *PTRuntime) evalActiveWI(book, kind, strVal string, numVal int, flags string) any {
+func (rt *PTRuntime) evalActiveWI(book, kind, strVal string, numVal int, flags string, force bool) any {
 	idx, ok := rt.findLoreEntry(book, kind, strVal, numVal, flags)
 	if !ok {
 		return nil
@@ -756,18 +923,120 @@ func (rt *PTRuntime) evalActiveWI(book, kind, strVal string, numVal int, flags s
 	if pt.DontActivate || pt.Render || pt.Initial || pt.OnlyPreload {
 		return nil
 	}
+	if !e.Enabled && !pt.AlwaysEnabled && !force {
+		return nil
+	}
 	if e.ID > 0 {
 		rt.MarkActivated(e.ID)
 	}
-	return map[string]any{
-		"uid":     e.SourceUID,
-		"comment": e.Title,
-		"content": pt.Body,
+	data := loreEntryToWorldInfoData(e)
+	data["content"] = pt.Body
+	return data
+}
+
+func (rt *PTRuntime) evalGetWIData(book, kind, strVal string, numVal int, flags string) any {
+	idx, ok := rt.findLoreEntry(book, kind, strVal, numVal, flags)
+	if !ok {
+		return nil
 	}
+	return loreEntryToWorldInfoData(rt.Lore[idx])
+}
+
+func (rt *PTRuntime) evalGetActivatedWIData() []map[string]any {
+	out := make([]map[string]any, 0, len(rt.activatedIDs))
+	if len(rt.activatedIDs) == 0 {
+		return out
+	}
+	byID := make(map[uint64]model.LoreEntry, len(rt.Lore))
+	for _, e := range rt.Lore {
+		if e.ID > 0 {
+			byID[e.ID] = e
+		}
+	}
+	for _, id := range rt.activatedIDs {
+		if e, ok := byID[id]; ok {
+			out = append(out, loreEntryToWorldInfoData(e))
+		}
+	}
+	return out
+}
+
+func (rt *PTRuntime) evalGetEnabledWIEntries(book string) []map[string]any {
+	out := make([]map[string]any, 0)
+	for _, e := range rt.Lore {
+		if !e.Enabled {
+			continue
+		}
+		if book != "" && (rt.Books == nil || rt.Books[e.LorebookID] != book) {
+			continue
+		}
+		out = append(out, loreEntryToWorldInfoData(e))
+	}
+	return out
+}
+
+func (rt *PTRuntime) evalGetPreset(idOrName string) (string, error) {
+	if idOrName == "" {
+		return "", nil
+	}
+	if rt.presetDepth >= maxPresetDepth {
+		return "", ejs.ErrEvalDepthExceeded
+	}
+	var content string
+	var flaggedEJS bool
+	var source string
+	var found bool
+
+	if len(rt.Preset) > 0 {
+		for _, p := range rt.Preset {
+			if p.Identifier == idOrName {
+				content, flaggedEJS, source, found = p.Content, p.HasEJS, presetSource(p), true
+				break
+			}
+		}
+		if !found {
+			for _, p := range rt.Preset {
+				if p.Name == idOrName {
+					content, flaggedEJS, source, found = p.Content, p.HasEJS, presetSource(p), true
+					break
+				}
+			}
+		}
+	} else if rt.Renderer != nil {
+		envPreset := rt.Renderer.Env().Preset
+		for _, p := range envPreset {
+			if p.Identifier == idOrName {
+				content, flaggedEJS, source, found = p.Content, p.HasEJS, "preset:"+p.Identifier, true
+				break
+			}
+		}
+		if !found {
+			for _, p := range envPreset {
+				if p.Name == idOrName {
+					content, flaggedEJS, source, found = p.Content, p.HasEJS, "preset:"+p.Name, true
+					break
+				}
+			}
+		}
+	}
+	if !found || content == "" {
+		return "", nil
+	}
+
+	expanded := StripPresetDirectives(content)
+	if eng := rt.MacroEngine(); eng != nil {
+		expanded = eng.Eval(expanded, macro.EvalOptions{Source: source}).Text
+	}
+	if (flaggedEJS || hasEJS(expanded)) && rt.Renderer != nil {
+		rt.presetDepth++
+		defer func() { rt.presetDepth-- }()
+		return rt.Renderer.RenderNested(expanded, nil)
+	}
+	return expanded, nil
 }
 
 const ptRuntimeSetupJS = `
-async function getwi() {
+function getwi() {
 	var book = '', target = arguments[0], data = {};
 	if (arguments.length === 2) {
 		if (arguments[1] !== null && typeof arguments[1] === 'object' && !(arguments[1] instanceof RegExp) && !Array.isArray(arguments[1])) {
@@ -793,10 +1062,38 @@ async function getwi() {
 }
 var getWorldInfo = getwi;
 
-async function activewi() {
+function activewi() {
+	var book = '', target = arguments[0], force = false;
+	if (arguments.length === 2) {
+		if (typeof arguments[1] === 'boolean') {
+			force = arguments[1];
+		} else {
+			book = arguments[0] == null ? '' : String(arguments[0]);
+			target = arguments[1];
+		}
+	} else if (arguments.length >= 3) {
+		book = arguments[0] == null ? '' : String(arguments[0]);
+		target = arguments[1];
+		force = Boolean(arguments[2]);
+	}
+	var kind = 'title', strVal = '', numVal = 0, flags = '';
+	if (typeof target === 'number') {
+		kind = 'uid'; numVal = target;
+	} else if (target instanceof RegExp) {
+		kind = 'regex'; strVal = target.source; flags = target.flags || '';
+	} else {
+		kind = 'title'; strVal = target == null ? '' : String(target);
+	}
+	return __activewiGo(book, kind, strVal, numVal, flags, force);
+}
+var activateWorldInfo = activewi;
+
+function getWorldInfoData() {
 	var book = '', target = arguments[0];
 	if (arguments.length === 2) {
-		if (typeof arguments[1] !== 'boolean') {
+		if (arguments[1] !== null && typeof arguments[1] === 'object' && !(arguments[1] instanceof RegExp) && !Array.isArray(arguments[1])) {
+			// options reserved
+		} else {
 			book = arguments[0] == null ? '' : String(arguments[0]);
 			target = arguments[1];
 		}
@@ -812,9 +1109,16 @@ async function activewi() {
 	} else {
 		kind = 'title'; strVal = target == null ? '' : String(target);
 	}
-	return __activewiGo(book, kind, strVal, numVal, flags);
+	return __getWorldInfoDataGo(book, kind, strVal, numVal, flags);
 }
-var activateWorldInfo = activewi;
+
+function getWorldInfoActivatedData() {
+	return __getWorldInfoActivatedDataGo();
+}
+
+function getEnabledWorldInfoEntries(book) {
+	return __getEnabledWorldInfoEntriesGo(book == null ? '' : String(book));
+}
 
 function injectPrompt(key, prompt, order, sticky, uid) {
 	__injectPromptGo(
@@ -840,8 +1144,7 @@ function getPromptsInjected(key, postprocess) {
 }
 
 function hasPromptsInjected(key) {
-	var list = __getInjectedGo(key == null ? '' : String(key));
-	return Array.isArray(list) && list.length > 0;
+	return Boolean(__hasInjectedGo(key == null ? '' : String(key)));
 }
 
 function activateRegex(pattern, replace, opts) {

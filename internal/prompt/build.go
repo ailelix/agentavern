@@ -134,24 +134,48 @@ func Build(in Input) (Built, error) {
 	}
 	eng := macro.New(mEnv)
 
+	forwardVarWrites := func(writes []macro.VarWrite) {
+		if in.Renderer == nil {
+			return
+		}
+		for _, w := range writes {
+			if w.Deleted {
+				in.Renderer.RecordMacroDelete(w.Scope, w.Key)
+			} else {
+				in.Renderer.RecordMacroWrite(w.Scope, w.Key, w.Value)
+			}
+		}
+	}
+
+	var syncedWriteSeq int
 	syncLocalVars := func() {
 		if in.Renderer == nil {
 			return
 		}
-		if vars := eng.LocalVars(); len(vars) > 0 {
-			if err := in.Renderer.SetLocalVars(vars); err != nil {
-				slog.Warn("sync macro local vars to ejs renderer failed", "err", err)
-			}
+		if err := in.Renderer.SetLocalVars(eng.LocalVars()); err != nil {
+			slog.Warn("sync macro local vars to ejs renderer failed", "err", err)
+		}
+		writes := eng.VarWrites()
+		if syncedWriteSeq < len(writes) {
+			forwardVarWrites(writes[syncedWriteSeq:])
+			syncedWriteSeq = len(writes)
 		}
 	}
 
 	rt := in.PT
 	if rt == nil && in.Renderer != nil {
 		rt = NewPTRuntime(in.Renderer, in.Lorebooks, in.Lore, baseMacros)
+		rt.SetPreset(in.Preset)
 		rt.SetMacroEngine(eng)
 		rt.RunPreload()
 		_ = rt.RunPreprocessing()
 	} else if rt != nil {
+		if len(in.Preset) > 0 {
+			rt.SetPreset(in.Preset)
+		}
+		if prevEng := rt.MacroEngine(); prevEng != nil && prevEng != eng {
+			forwardVarWrites(prevEng.VarWrites())
+		}
 		rt.SetMacroEngine(eng)
 	}
 
@@ -205,6 +229,7 @@ func Build(in Input) (Built, error) {
 
 	exactBefore, exactAfter, flatInjects := resolveInjections(in, rt, loreBuckets.injects, len(sysParts) > 0, convMsgs, lastUserConvIdx, eng, syncLocalVars)
 	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, eng, syncLocalVars, sections)
+	syncLocalVars()
 
 	if lastUserConvIdx >= 0 && (len(exactBefore) > 0 || len(exactAfter) > 0) {
 		origParts := convMsgs[lastUserConvIdx].Parts

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -612,6 +613,7 @@ func (s *Service) renderGreeting(ctx context.Context, ch *model.Character, chatI
 		Now:       now,
 		UserName:  userName,
 		CharName:  ch.Name,
+		CharData:  envCharDataFrom(ch),
 	})
 	if err != nil {
 		s.log.Warn("init greeting ejs renderer failed", "chat_id", chatID, "err", err)
@@ -796,7 +798,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderer, _, err := s.buildRenderer(ctx, turnCtx.char.ID, targetMsg.ChatID, turnCtx.macros.User, turnCtx.char.Name, initData, branch)
+	renderer, _, err := s.buildRenderer(ctx, turnCtx.char, targetMsg.ChatID, turnCtx.macros.User, turnCtx.preset, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -920,44 +922,68 @@ func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateReque
 		if ws != nil && ws.HasState() {
 			initData = ws.InitialData
 		}
-		renderer, chatVars, err := s.buildRenderer(genCtx, tc.char.ID, tc.chat.ID, tc.macros.User, tc.char.Name, initData, envBranch)
+		renderer, chatVars, err := s.buildRenderer(genCtx, tc.char, tc.chat.ID, tc.macros.User, tc.preset, initData, envBranch)
 		if err != nil {
 			return "", err
 		}
 		genMacros := prompt.StaticMacrosFrom(tc.char, tc.persona, tc.target.Model)
+		if genMacros.Char == "" {
+			genMacros.Char = tc.macros.Char
+		}
+		if tc.persona == nil && tc.macros.User != "" {
+			genMacros.User = tc.macros.User
+		}
 		ptRT := prompt.NewPTRuntime(renderer, tc.lorebooks, tc.lore, genMacros)
 		ptRT.LoadStickyFromVars(chatVars)
+		ptRT.SetMacroEngine(macro.New(prompt.MacroEnvFrom(genMacros, envBranch, renderer)))
+		kwStep := agent.ScanKeywordsWithPT(envBranch, rawWindow, tc.lore, genMacros, renderer.Render, ptRT)
+		// Ensure preload/preprocessing still run when ScanKeywordsWithPT returns early (empty branch or lore).
+		ptRT.RunPreload()
+		_ = ptRT.RunPreprocessing()
+
+		buildBranch := slices.Clone(rawWindow)
+		if kwStep != nil && len(buildBranch) > 0 && buildBranch[len(buildBranch)-1].Role == "user" {
+			kwJSON, mErr := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
+			if mErr != nil {
+				return "", fmt.Errorf("marshal keyword tool events: %w", mErr)
+			}
+			buildBranch = append(buildBranch, model.Message{
+				Role:       "assistant",
+				Content:    "",
+				ToolEvents: model.LongText(kwJSON),
+			})
+		}
+
 		built, err := s.resolveBuildFunc()(prompt.Input{
-			Character: tc.char,
-			Persona:   tc.persona,
-			Preset:    tc.preset,
-			Lore:      tc.lore,
-			Lorebooks: tc.lorebooks,
-			Regex:     tc.regexes,
-			Branch:    rawWindow,
-			Memory:    activeMem,
-			StateView: agent.FormatStatePrompt(ws),
-			Model:     tc.target.Model,
-			Render:    renderer.Render,
-			Renderer:  renderer,
-			PT:        ptRT,
+			Character:   tc.char,
+			Persona:     tc.persona,
+			Preset:      tc.preset,
+			Lore:        tc.lore,
+			Lorebooks:   tc.lorebooks,
+			Regex:       tc.regexes,
+			Branch:      buildBranch,
+			Memory:      activeMem,
+			UserProfile: tc.userProfile,
+			StateView:   agent.FormatStatePrompt(ws),
+			Model:       tc.target.Model,
+			Render:      renderer.Render,
+			Renderer:    renderer,
+			PT:          ptRT,
 		})
 		if err != nil {
 			return "", fmt.Errorf("build prompt: %w", err)
 		}
 		llmReq = built.Request
 	} else {
-		mainRes, _, err := s.resolveProfiles(genCtx, nil)
+		ch, err := s.store.GetChat(genCtx, chatID)
+		if err != nil {
+			return "", fmt.Errorf("load chat: %w", err)
+		}
+		mainRes, _, err := s.resolveProfiles(genCtx, ch)
 		if err != nil {
 			return "", err
 		}
 		target = mainRes.Target
-		if err != nil {
-			return "", err
-		}
-		if _, err := s.store.GetChat(genCtx, chatID); err != nil {
-			return "", fmt.Errorf("load chat: %w", err)
-		}
 		msgs := make([]llm.Message, 0, len(req.Prompts)+1)
 		for _, pm := range req.Prompts {
 			role := strings.TrimSpace(pm.Role)
@@ -1301,7 +1327,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderer, chatVars, err := s.buildRenderer(ctx, tc.char.ID, tc.chat.ID, tc.macros.User, tc.char.Name, initData, branch)
+	renderer, chatVars, err := s.buildRenderer(ctx, tc.char, tc.chat.ID, tc.macros.User, tc.preset, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -1343,6 +1369,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			ScriptInjects:    tc.scriptInjects,
 			OnCommitted: func(c agent.TurnCommit) {
 				s.persistStickyInjects(ctx, tc.chat.ID, c.StickyInjects)
+				s.persistDirtyVars(ctx, tc.chat.ID, c.AssistantMsg, renderer.DirtyVars())
 				runFn := s.resolveRunFunc()
 				compPrompt, extPrompt := s.store.BackgroundPrompts(ctx, tc.bgPresetID)
 				if tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
@@ -1497,10 +1524,145 @@ func (s *Service) loadVarsEnv(ctx context.Context, charID, chatID uint64, stateD
 	}, nil
 }
 
-func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, userName, charName string, stateData *state.OrderedValue, branch []model.Message) (*ejs.Renderer, map[string]any, error) {
+func (s *Service) persistDirtyVars(ctx context.Context, chatID uint64, assistantMsg *model.Message, dirty ejs.DirtyVarSnapshot) {
+	if dirty.GlobalDirty {
+		out := dirty.Global
+		if out == nil {
+			out = map[string]any{}
+		}
+		if raw, err := json.Marshal(out); err != nil {
+			s.log.Warn("marshal dirty global vars failed", "chat_id", chatID, "err", err)
+		} else if err := s.store.PutVariables(ctx, "global", 0, json.RawMessage(raw)); err != nil {
+			s.log.Warn("save dirty global vars failed", "chat_id", chatID, "err", err)
+		}
+	}
+	if dirty.ChatDirty {
+		chatOut := make(map[string]any, len(dirty.Chat)+1)
+		for k, v := range dirty.Chat {
+			if k == "__pt_injects__" {
+				continue
+			}
+			chatOut[k] = v
+		}
+		if curChat, err := s.loadVarsMap(ctx, "chat", chatID); err == nil {
+			if injects, ok := curChat["__pt_injects__"]; ok {
+				chatOut["__pt_injects__"] = injects
+			}
+		} else {
+			s.log.Warn("reload chat variables to preserve sticky injects failed", "chat_id", chatID, "err", err)
+		}
+		if raw, err := json.Marshal(chatOut); err != nil {
+			s.log.Warn("marshal dirty chat vars failed", "chat_id", chatID, "err", err)
+		} else if err := s.store.PutVariables(ctx, "chat", chatID, json.RawMessage(raw)); err != nil {
+			s.log.Warn("save dirty chat vars failed", "chat_id", chatID, "err", err)
+		}
+	}
+	if dirty.MessageDirty && assistantMsg != nil && assistantMsg.ID > 0 {
+		msgOut := make(map[string]any, len(dirty.Message))
+		for k, v := range dirty.Message {
+			if k == "stat_data" {
+				continue
+			}
+			msgOut[k] = v
+		}
+		if raw, err := json.Marshal(msgOut); err != nil {
+			s.log.Warn("marshal dirty message compat vars failed", "message_id", assistantMsg.ID, "err", err)
+		} else if err := s.store.PutMessageCompatVars(ctx, assistantMsg.ID, json.RawMessage(raw)); err != nil {
+			s.log.Warn("save dirty message compat vars failed", "message_id", assistantMsg.ID, "err", err)
+		}
+	}
+}
+
+func envCharDataFrom(char *model.Character) *ejs.EnvCharData {
+	if char == nil {
+		return nil
+	}
+	return &ejs.EnvCharData{
+		Name:                    char.Name,
+		Description:             char.Description,
+		Personality:             char.Personality,
+		Scenario:                char.Scenario,
+		FirstMes:                char.FirstMes,
+		MesExample:              char.MesExample,
+		SystemPrompt:            char.SystemPrompt,
+		PostHistoryInstructions: char.PostHistoryInstructions,
+		CreatorNotes:            char.CreatorNotes,
+		Tags:                    slices.Clone(char.Tags),
+	}
+}
+
+func envPresetFrom(preset []model.PresetEntry) []ejs.EnvPresetEntry {
+	if len(preset) == 0 {
+		return nil
+	}
+	out := make([]ejs.EnvPresetEntry, len(preset))
+	for i, p := range preset {
+		out[i] = ejs.EnvPresetEntry{
+			Identifier: p.Identifier,
+			Name:       p.Name,
+			Content:    p.Content,
+			Enabled:    p.Enabled,
+			HasEJS:     p.HasEJS,
+		}
+	}
+	return out
+}
+
+func (s *Service) buildRenderer(ctx context.Context, char *model.Character, chatID uint64, userName string, preset []model.PresetEntry, stateData *state.OrderedValue, branch []model.Message) (*ejs.Renderer, map[string]any, error) {
+	var charID uint64
+	var charName string
+	if char != nil {
+		charID = char.ID
+		charName = char.Name
+	}
 	vars, err := s.loadVarsEnv(ctx, charID, chatID, stateData)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// Load the latest explicitly written Message.CompatVars and merge into Message env without losing stat_data.
+	// An empty column ("") means inherited; an explicit "{}" stops traversal so cleared vars do not resurrect older floors.
+	for i := len(branch) - 1; i >= 0; i-- {
+		if branch[i].ID == 0 {
+			continue
+		}
+		cached := strings.TrimSpace(string(branch[i].CompatVars))
+		if cached == "{}" {
+			break
+		}
+		var rawCompat json.RawMessage
+		if cached != "" {
+			rawCompat = json.RawMessage(cached)
+		} else {
+			if i < len(branch)-1 {
+				continue
+			}
+			loaded, cErr := s.store.GetMessageCompatVars(ctx, branch[i].ID)
+			if cErr != nil {
+				s.log.Warn("load message compat vars failed", "message_id", branch[i].ID, "err", cErr)
+				break
+			}
+			trimmed := strings.TrimSpace(string(loaded))
+			if trimmed == "" || trimmed == "{}" {
+				continue
+			}
+			rawCompat = loaded
+		}
+		var compatMap map[string]any
+		if uErr := json.Unmarshal(rawCompat, &compatMap); uErr != nil {
+			s.log.Warn("unmarshal message compat vars failed", "message_id", branch[i].ID, "err", uErr)
+			break
+		}
+		if vars.Message == nil {
+			vars.Message = make(map[string]any, len(compatMap)+1)
+		}
+		for k, v := range compatMap {
+			if k == "stat_data" && stateData != nil {
+				continue
+			}
+			vars.Message[k] = v
+		}
+		break
 	}
 
 	envMsgs := make([]ejs.EnvMessage, 0, len(branch))
@@ -1525,6 +1687,8 @@ func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, user
 		Now:       time.Now(),
 		UserName:  userName,
 		CharName:  charName,
+		CharData:  envCharDataFrom(char),
+		Preset:    envPresetFrom(preset),
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("init ejs renderer: %w", err)
