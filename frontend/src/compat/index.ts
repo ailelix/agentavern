@@ -12,7 +12,7 @@ import {
 	setByPath
 } from './cache.ts';
 import { CompatEventBus, iframe_events, tavern_events, type EventListenerFn } from './events.ts';
-import { createMvuGlobal, MVU_EVENTS, type MvuData } from './mvu.ts';
+import { createMvuGlobal, MVU_EVENTS, normalizeMvuData, type MvuData } from './mvu.ts';
 import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 import { wrapWithCompatProxy } from './proxy.ts';
 import { executeSlashCommand, type SlashExecContext } from './slash.ts';
@@ -199,7 +199,9 @@ class CompatHostRuntime implements CompatGlobal {
 	private initPromise: Promise<void> | null = null;
 	private loadedChatId = 0;
 	private activeGenerations = new Map<string, AbortController>();
-	readonly topMvu = createMvuGlobal(this.cache, this.bus, () => undefined);
+	readonly topMvu = createMvuGlobal(this.cache, this.bus, () => undefined, {
+		substituteMacros: (text) => this.substitudeMacros(text)
+	});
 	readonly topST = new TopSillyTavern(this.bus, this.cache, {
 		generateRaw: (prompts) => this.runGenerateRaw({ ordered_prompts: prompts }),
 		runSlash: (text) => executeSlashCommand(text, this.buildSlashContext(undefined)),
@@ -378,13 +380,7 @@ class CompatHostRuntime implements CompatGlobal {
 	};
 
 	private mvuDataAtFloor(floor: number): MvuData {
-		const stat = this.cache.getMessageStateData(floor);
-		return {
-			initialized_lorebooks: {},
-			stat_data: stat,
-			display_data: deepClone(stat),
-			delta_data: {}
-		};
+		return normalizeMvuData(this.cache.getMessageVars(floor));
 	}
 
 	captureMvuData(floors: number[]): Record<number, MvuData> {
@@ -1558,7 +1554,10 @@ class CompatHostRuntime implements CompatGlobal {
 		const generateRaw = (cfg: GenerateOptions = {}) => this.runGenerateRaw(cfg);
 		const callGenerate = (opts: CallGenerateOptions = {}) => this.runCallGenerate(opts);
 
-		const Mvu = createMvuGlobal(this.cache, this.bus, () => boundFloor);
+		const Mvu = createMvuGlobal(this.cache, this.bus, () => boundFloor, {
+			getScriptKey: () => stableScriptKey,
+			substituteMacros: this.substitudeMacros
+		});
 
 		const waitGlobalInitialized = async (name: string): Promise<unknown> => {
 			if (name === 'Mvu') return Mvu;
