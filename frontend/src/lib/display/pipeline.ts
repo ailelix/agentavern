@@ -15,6 +15,13 @@ export type DisplaySegment =
 	| { kind: 'html'; html: string }
 	| { kind: 'frame'; frame: ExtractedFrame };
 
+export interface DisplayPTRender {
+	before?: string;
+	after?: string;
+	messageFormatting?: boolean;
+	isIframe?: boolean;
+}
+
 export interface DisplayPipelineOptions {
 	role: 'user' | 'assistant' | 'system';
 	isStreaming?: boolean;
@@ -22,6 +29,7 @@ export interface DisplayPipelineOptions {
 	macros: DisplayMacros;
 	footerWidget?: string;
 	regexes: RegexScript[];
+	ptRender?: DisplayPTRender;
 }
 
 const RE_OTHER_FENCE = /(^|\r?\n)[ \t]*```[^\n]*\r?\n([\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))/g;
@@ -158,12 +166,11 @@ export function splitSanitizedSegments(
 }
 
 /**
- * Full 7-step display pipeline (steps 1–6 producing segments for step 7 Shadow DOM / FrameBlock).
+ * Synchronous steps 1–3 of the display pipeline: macro substitution, footer widget,
+ * thinking / EJS stripping on assistant text (Scheme 3: never execute LLM `<% %>`),
+ * optional card-author `ptRender.before` / `ptRender.after` splicing, and display regexes.
  */
-export function runDisplayPipeline(
-	rawText: string,
-	opts: DisplayPipelineOptions
-): DisplaySegment[] {
+export function prepareDisplayText(rawText: string, opts: DisplayPipelineOptions): string {
 	// 1. Macro replacement
 	let text = applyDisplayMacros(rawText, opts.macros);
 
@@ -186,8 +193,27 @@ export function runDisplayPipeline(
 		text = stripEJSTags(text);
 	}
 
+	// 2.6. Splice pre-rendered card-author [RENDER:BEFORE/AFTER] fragments (Scheme 3)
+	if (opts.ptRender?.before) {
+		text = text ? `${opts.ptRender.before}\n${text}` : opts.ptRender.before;
+	}
+	if (opts.ptRender?.after) {
+		text = text ? `${text}\n${opts.ptRender.after}` : opts.ptRender.after;
+	}
+
 	// 3. Display-side regex rules
-	text = applyDisplayRegexes(opts.regexes, text, opts.role, opts.depth, opts.macros);
+	return applyDisplayRegexes(opts.regexes, text, opts.role, opts.depth, opts.macros);
+}
+
+/**
+ * Full 7-step display pipeline (steps 1–6 producing segments for step 7 Shadow DOM / FrameBlock).
+ * Kept strictly synchronous; callers fetch `opts.ptRender` asynchronously via POST /api/chats/:id/render.
+ */
+export function runDisplayPipeline(
+	rawText: string,
+	opts: DisplayPipelineOptions
+): DisplaySegment[] {
+	const text = prepareDisplayText(rawText, opts);
 
 	// 4. Split iframe-eligible code blocks
 	const { text: withoutFrames, frames } = extractIframeBlocks(text);

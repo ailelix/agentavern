@@ -1,3 +1,4 @@
+import type { FormatTavernRegexOptions } from '../../compat/types.ts';
 import type { RegexScript } from '../types.ts';
 
 export interface DisplayMacros {
@@ -416,5 +417,66 @@ export function applyDisplayRegexes(
 		if (r.max_depth !== null && r.max_depth !== undefined && depth > r.max_depth) continue;
 		out = applySingleRegex(r, out, macros);
 	}
+	return out;
+}
+
+const TAVERN_REGEX_PLACEMENT: Record<string, number> = {
+	user_input: 1,
+	ai_output: 2,
+	slash_command: 3,
+	world_info: 5,
+	reasoning: 6
+};
+
+const EMPTY_MACROS: DisplayMacros = { charName: '', userName: '' };
+
+/**
+ * Applies Tavern regex scripts using SillyTavern-compatible placement, depth,
+ * markdown/display-only, prompt-only, and run-on-edit filters in ascending `order`.
+ */
+export function applyTavernRegexFormat(
+	text: string,
+	regexes: RegexScript[],
+	opts: FormatTavernRegexOptions,
+	macros: DisplayMacros = EMPTY_MACROS
+): string {
+	if (!text || !regexes.length) return text;
+
+	let targetPlacement: number | null = null;
+	if (typeof opts.placement === 'number') {
+		targetPlacement = opts.placement;
+	} else if (typeof opts.placement === 'string') {
+		targetPlacement = TAVERN_REGEX_PLACEMENT[opts.placement] ?? -1;
+	}
+	if (targetPlacement === -1) return text;
+
+	const wantMarkdown = opts.is_markdown ?? opts.destination === 'display';
+	const wantPrompt = opts.is_prompt ?? opts.destination === 'prompt';
+	const wantEdit = opts.is_edit === true;
+	const depth = opts.depth;
+
+	const sorted = [...regexes].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+	let out = text;
+
+	for (const r of sorted) {
+		if (r.disabled) continue;
+		if (targetPlacement !== null && !r.placement?.includes(targetPlacement)) continue;
+		if (depth !== undefined) {
+			if (r.min_depth !== null && r.min_depth !== undefined && depth < r.min_depth) continue;
+			if (r.max_depth !== null && r.max_depth !== undefined && depth > r.max_depth) continue;
+		}
+		if (wantEdit && !r.run_on_edit) continue;
+
+		if (r.display_only && r.prompt_only) {
+			if (!wantMarkdown && !wantPrompt) continue;
+		} else if (r.display_only) {
+			if (!wantMarkdown) continue;
+		} else if (r.prompt_only) {
+			if (!wantPrompt) continue;
+		}
+
+		out = applySingleRegex(r, out, macros);
+	}
+
 	return out;
 }

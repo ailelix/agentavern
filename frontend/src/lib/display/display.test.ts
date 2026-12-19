@@ -1,10 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { RegexScript } from '../types.ts';
+import type { CompatRenderRequest, CompatRenderResponse, RegexScript } from '../types.ts';
+import { compatReport } from '../compatReport.ts';
+import {
+	createEjsTemplateGlobal,
+	getSyntaxErrorInfo,
+	jsonPatch,
+	parseJSON,
+	type EjsJsonPatchOp
+} from '../../compat/ejsTemplate.ts';
+import { prepareDisplayText, runDisplayPipeline } from './pipeline.ts';
 import {
 	applyDisplayRegexes,
 	applyFooterWidgetRegexes,
 	applySingleRegex,
+	applyTavernRegexFormat,
 	stripEJSTags,
 	stripThinkingTags
 } from './regex.ts';
@@ -212,4 +222,408 @@ test('applyDisplayRegexes executes dual display_only + prompt_only rules', () =>
 		prompt_only: true
 	});
 	assert.equal(applyDisplayRegexes([dual], 'hello noise world', 'assistant', 0, macros), 'hello  world');
+});
+
+test('pipeline: runDisplayPipeline stays sync, splices ptRender.before/after, and still strips assistant <% %>', () => {
+	assert.notEqual(runDisplayPipeline.constructor.name, 'AsyncFunction');
+
+	const cases: Array<{
+		name: string;
+		role: 'user' | 'assistant' | 'system';
+		raw: string;
+		ptRender?: { before?: string; after?: string; messageFormatting?: boolean; isIframe?: boolean };
+		regexes?: RegexScript[];
+		expected: string;
+	}> = [
+		{
+			name: 'assistant strips EJS body while preserving ptRender.before and after',
+			role: 'assistant',
+			raw: "Hello <% setvar('hack', 1) %><%= user %>!",
+			ptRender: {
+				before: '<div class="pt-before">HDR</div>',
+				after: '<div class="pt-after">FTR</div>'
+			},
+			expected: '<div class="pt-before">HDR</div>\nHello !\n<div class="pt-after">FTR</div>'
+		},
+		{
+			name: 'display regex runs after ptRender splicing',
+			role: 'assistant',
+			raw: 'Body <% evil() %>token',
+			ptRender: { before: 'token-pre', after: 'token-post' },
+			regexes: [makeRule({ find_regex: '/token/g', replace_string: 'REPLACED' })],
+			expected: 'REPLACED-pre\nBody REPLACED\nREPLACED-post'
+		},
+		{
+			name: 'empty body with ptRender fragments only',
+			role: 'assistant',
+			raw: '<% only_ejs() %>',
+			ptRender: { before: 'B', after: 'A' },
+			expected: 'B\nA'
+		},
+		{
+			name: 'user role skips stripEJSTags but splices ptRender',
+			role: 'user',
+			raw: 'literal <% tag %>',
+			ptRender: { before: 'PRE' },
+			expected: 'PRE\nliteral <% tag %>'
+		}
+	];
+
+	for (const c of cases) {
+		const out = prepareDisplayText(c.raw, {
+			role: c.role,
+			depth: 0,
+			macros,
+			regexes: c.regexes ?? [],
+			ptRender: c.ptRender
+		});
+		assert.equal(out, c.expected, c.name);
+	}
+});
+
+test('applyTavernRegexFormat filters by placement, depth, is_markdown, is_prompt, is_edit, and order', () => {
+	const rules: RegexScript[] = [
+		makeRule({
+			id: 1,
+			name: 'user_display',
+			placement: [1],
+			find_regex: '/foo/g',
+			replace_string: 'USER_MD',
+			display_only: true,
+			prompt_only: false,
+			order: 10
+		}),
+		makeRule({
+			id: 2,
+			name: 'ai_display_depth_0_1',
+			placement: [2],
+			find_regex: '/foo/g',
+			replace_string: 'AI_MD',
+			display_only: true,
+			prompt_only: false,
+			min_depth: 0,
+			max_depth: 1,
+			order: 10
+		}),
+		makeRule({
+			id: 3,
+			name: 'ai_prompt_only',
+			placement: [2],
+			find_regex: '/foo/g',
+			replace_string: 'AI_PROMPT',
+			display_only: false,
+			prompt_only: true,
+			order: 10
+		}),
+		makeRule({
+			id: 4,
+			name: 'slash_both_edit',
+			placement: [3],
+			find_regex: '/\\[(.*?)\\]/g',
+			replace_string: 'CMD:$1',
+			trim_strings: ['[', ']'],
+			display_only: false,
+			prompt_only: false,
+			run_on_edit: true,
+			order: 1
+		}),
+		makeRule({
+			id: 5,
+			name: 'world_info_prompt',
+			placement: [5],
+			find_regex: '/lore/g',
+			replace_string: 'WI_{{char}}',
+			display_only: false,
+			prompt_only: true,
+			order: 1
+		}),
+		makeRule({
+			id: 6,
+			name: 'reasoning_md',
+			placement: [6],
+			find_regex: '/think/g',
+			replace_string: 'REASON',
+			display_only: true,
+			prompt_only: false,
+			order: 1
+		}),
+		makeRule({
+			id: 7,
+			name: 'ai_edit_only',
+			placement: [2],
+			find_regex: '/bar/g',
+			replace_string: 'EDITED',
+			display_only: false,
+			prompt_only: false,
+			run_on_edit: true,
+			order: 20
+		})
+	];
+
+	const cases: Array<{
+		name: string;
+		text: string;
+		opts: Parameters<typeof applyTavernRegexFormat>[2];
+		expected: string;
+	}> = [
+		{
+			name: 'user_input markdown',
+			text: 'foo',
+			opts: { placement: 'user_input', is_markdown: true },
+			expected: 'USER_MD'
+		},
+		{
+			name: 'ai_output markdown within depth',
+			text: 'foo bar',
+			opts: { placement: 'ai_output', is_markdown: true, depth: 1 },
+			expected: 'AI_MD EDITED'
+		},
+		{
+			name: 'ai_output markdown outside depth skips depth-limited rule',
+			text: 'foo',
+			opts: { placement: 'ai_output', is_markdown: true, depth: 3 },
+			expected: 'foo'
+		},
+		{
+			name: 'ai_output prompt-only',
+			text: 'foo',
+			opts: { placement: 'ai_output', is_prompt: true },
+			expected: 'AI_PROMPT'
+		},
+		{
+			name: 'slash_command with trim_strings and is_edit',
+			text: '[ping]',
+			opts: { placement: 'slash_command', is_edit: true },
+			expected: 'CMD:ping'
+		},
+		{
+			name: 'world_info prompt with macro replacement',
+			text: 'lore',
+			opts: { placement: 'world_info', is_prompt: true },
+			expected: 'WI_Aria'
+		},
+		{
+			name: 'reasoning markdown via numeric placement',
+			text: 'think',
+			opts: { placement: 6, is_markdown: true },
+			expected: 'REASON'
+		},
+		{
+			name: 'is_edit skips rules where run_on_edit is false',
+			text: 'foo bar',
+			opts: { placement: 'ai_output', is_markdown: true, is_edit: true, depth: 0 },
+			expected: 'foo EDITED'
+		},
+		{
+			name: 'neither markdown nor prompt skips display_only and prompt_only',
+			text: 'foo bar',
+			opts: { placement: 'ai_output', is_markdown: false, is_prompt: false, depth: 0 },
+			expected: 'foo EDITED'
+		}
+	];
+
+	for (const c of cases) {
+		assert.equal(applyTavernRegexFormat(c.text, rules, c.opts, macros), c.expected, c.name);
+	}
+});
+
+test('EjsTemplate: evalTemplate passes options, returns result, and throws backend error verbatim', async () => {
+	const calls: Array<{ chatId: number; req: CompatRenderRequest }> = [];
+	let flushed = 0;
+
+	const tpl = createEjsTemplateGlobal({
+		getChatId: () => 42,
+		getCardName: () => 'TestCard',
+		getCharName: () => 'Aria',
+		getUserName: () => 'Traveler',
+		getVariables: (scope, messageId) => {
+			if (scope === 'global') return { g: 1, shared: 'global' };
+			if (scope === 'character') return { c: 2, shared: 'char' };
+			if (scope === 'chat') return { ch: 3, shared: 'chat' };
+			return { m: messageId ?? 0 };
+		},
+		getInitialVariables: () => ({ init: true, nested: { a: 1 } }),
+		flushWrites: async () => {
+			flushed += 1;
+		},
+		renderChatEjs: async (chatId, req): Promise<CompatRenderResponse> => {
+			calls.push({ chatId, req });
+			if (req.eval_code === 'FAIL') {
+				return { results: [], error: 'ReferenceError: boom is not defined' };
+			}
+			if (req.refresh_world_info) {
+				return { results: [] };
+			}
+			return { results: [], eval_result: `ok:${req.eval_code}` };
+		}
+	});
+
+	// Default dryRun=true, save=false
+	const out1 = await tpl.evalTemplate('<%= 1 + 1 %>', { extra: 9 });
+	assert.equal(out1, 'ok:<%= 1 + 1 %>');
+	assert.equal(calls[0].chatId, 42);
+	assert.deepEqual(calls[0].req, {
+		eval_code: '<%= 1 + 1 %>',
+		extra_context: { extra: 9 },
+		dry_run: true,
+		save: false
+	});
+
+	// Explicit save=true, dryRun=false via compileTemplate
+	const fn = tpl.compileTemplate('<% setvar("x", 1) %>', { dryRun: false, save: true });
+	const out2 = await fn();
+	assert.equal(out2, 'ok:<% setvar("x", 1) %>');
+	assert.deepEqual(calls[1].req, {
+		eval_code: '<% setvar("x", 1) %>',
+		dry_run: false,
+		save: true
+	});
+
+	// Error must be thrown verbatim
+	await assert.rejects(() => tpl.evalTemplate('FAIL'), {
+		message: 'ReferenceError: boom is not defined'
+	});
+
+	// refreshWorldInfo / saveVariables
+	await tpl.refreshWorldInfo();
+	assert.deepEqual(calls[3].req, { refresh_world_info: true });
+	await tpl.saveVariables();
+	assert.equal(flushed, 1);
+
+	// allVariables merges in order global < character < chat < message
+	assert.deepEqual(tpl.allVariables(7), {
+		g: 1,
+		c: 2,
+		ch: 3,
+		m: 7,
+		shared: 'chat'
+	});
+
+	// prepareContext preserves passed keys and returns JSON-serializable snapshot
+	const ctx = await tpl.prepareContext({ custom: 'v', shared: 'override' }, 5);
+	assert.equal(ctx.shared, 'override');
+	assert.equal(ctx.custom, 'v');
+	assert.equal(ctx.char, 'Aria');
+	assert.equal(ctx.user, 'Traveler');
+	assert.equal(ctx.m, 5);
+
+	// defines reports compat gap and returns {}
+	compatReport.reset();
+	assert.deepEqual(tpl.defines, {});
+	assert.ok(compatReport.snapshot().unimplemented.some((u) => u.api.includes('EjsTemplate.defines')));
+
+	// initialVariables returns isolated snapshot
+	const initSnap = tpl.initialVariables;
+	assert.deepEqual(initSnap, { init: true, nested: { a: 1 } });
+	(initSnap.nested as { a: number }).a = 99;
+	assert.equal((tpl.initialVariables.nested as { a: number }).a, 1);
+});
+
+test('EjsTemplate: getFeatures returns shallow copy and resetFeatures restores defaults', () => {
+	const tpl = createEjsTemplateGlobal({
+		getChatId: () => 1,
+		flushWrites: async () => {},
+		renderChatEjs: async () => ({ results: [] })
+	});
+
+	const defaults = tpl.getFeatures();
+	assert.equal(defaults.enabled, true);
+
+	// Mutating returned object must not affect internal state
+	defaults.enabled = false;
+	defaults.injected = 'nope';
+	assert.equal(tpl.getFeatures().enabled, true);
+	assert.equal('injected' in tpl.getFeatures(), false);
+
+	// setFeatures updates internal state and returns shallow copy
+	const updated = tpl.setFeatures({ render_enabled: false, custom_flag: 123 });
+	assert.equal(updated.render_enabled, false);
+	assert.equal(updated.custom_flag, 123);
+	updated.custom_flag = 999;
+	assert.equal(tpl.getFeatures().custom_flag, 123);
+
+	// resetFeatures restores defaults and removes custom keys
+	const reset = tpl.resetFeatures();
+	assert.equal(reset.render_enabled, true);
+	assert.equal('custom_flag' in reset, false);
+});
+
+test('EjsTemplate: getSyntaxErrorInfo detects mismatched tags without false positives in strings', () => {
+	assert.equal(getSyntaxErrorInfo('Hello <%= user %> and <% const s = "%>"; %>!'), null);
+	assert.equal(getSyntaxErrorInfo('<%# comment with <% inside %>ok'), null);
+	assert.match(getSyntaxErrorInfo('line1\n<% if (true) {\nline3') ?? '', /Unclosed EJS tag/);
+	assert.match(getSyntaxErrorInfo('oops %> here') ?? '', /Unexpected closing EJS tag/);
+	assert.match(getSyntaxErrorInfo('<% a <% b %>') ?? '', /Nested or unclosed opening EJS tag/);
+});
+
+test('parseJSON parses standard JSON and common JSON5 syntax', () => {
+	const cases: Array<{ name: string; raw: string; expected: unknown }> = [
+		{ name: 'standard JSON', raw: '{"a":1,"b":[true,null]}', expected: { a: 1, b: [true, null] } },
+		{ name: 'trailing commas', raw: '{"a": 1, "b": [1, 2,],}', expected: { a: 1, b: [1, 2] } },
+		{
+			name: 'single-quoted strings with escapes',
+			raw: "{'url': 'https://example.com/a', 'quote': 'it\\'s \"ok\"'}",
+			expected: { url: 'https://example.com/a', quote: 'it\'s "ok"' }
+		},
+		{
+			name: 'comments and unquoted keys',
+			raw: `{
+				// line comment
+				foo: 'bar', /* block
+				comment */
+				list: [1, 2, /* trailing */],
+			}`,
+			expected: { foo: 'bar', list: [1, 2] }
+		},
+		{
+			name: 'double-quoted string containing comment markers',
+			raw: '{"s": "http://a/*b*/c", "x": 2,}',
+			expected: { s: 'http://a/*b*/c', x: 2 }
+		}
+	];
+
+	for (const c of cases) {
+		assert.deepEqual(parseJSON(c.raw), c.expected, c.name);
+	}
+	assert.throws(() => parseJSON('{ unclosed: "abc'), SyntaxError);
+});
+
+test('jsonPatch applies RFC 6902 ops immutably', () => {
+	const original = {
+		hp: 100,
+		items: ['sword', 'potion'],
+		meta: { 'a/b': 1, 'c~d': 2 }
+	};
+	const before = structuredClone(original);
+
+	const ops: EjsJsonPatchOp[] = [
+		{ op: 'test', path: '/hp', value: 100 },
+		{ op: 'replace', path: '/hp', value: 80 },
+		{ op: 'add', path: '/items/-', value: 'shield' },
+		{ op: 'add', path: '/items/0', value: 'bow' },
+		{ op: 'copy', path: '/backup', from: '/meta' },
+		{ op: 'move', path: '/meta/moved', from: '/meta/a~1b' },
+		{ op: 'replace', path: '/meta/c~0d', value: 9 },
+		{ op: 'remove', path: '/items/1' }
+	];
+
+	const patched = jsonPatch(original, ops) as Record<string, unknown>;
+
+	// Input must remain completely untouched
+	assert.deepEqual(original, before);
+	assert.deepEqual(patched, {
+		hp: 80,
+		items: ['bow', 'potion', 'shield'],
+		meta: { 'c~d': 9, moved: 1 },
+		backup: { 'a/b': 1, 'c~d': 2 }
+	});
+
+	// Mutating copied object in result must not mutate original
+	(patched.backup as Record<string, unknown>)['a/b'] = 999;
+	assert.equal(original.meta['a/b'], 1);
+
+	// Error cases
+	assert.throws(() => jsonPatch(original, [{ op: 'test', path: '/hp', value: 50 }]));
+	assert.throws(() => jsonPatch(original, [{ op: 'move', from: '/meta', path: '/meta/sub' }]));
+	assert.throws(() => jsonPatch(original, [{ op: 'add', path: '/__proto__/polluted', value: 1 }]));
 });
