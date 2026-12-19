@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/chat"
 	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
@@ -565,21 +567,108 @@ func (s *Server) generateChatText(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "mode 只能为 generate 或 raw")
 		return
 	}
-	if req.Mode == "raw" && len(req.Prompts) == 0 && strings.TrimSpace(req.UserInput) == "" {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "raw 模式必须提供 prompts 或 user_input")
-		return
-	}
 
-	text, err := s.chat.Generate(c.Request.Context(), chatID, req)
-	if err != nil {
-		if strings.Contains(err.Error(), "invalid prompt role") || strings.Contains(err.Error(), "raw mode requires") {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
+	var customSecrets []string
+	if req.CustomAPI != nil {
+		customSecrets = req.CustomAPI.SecretValues()
+	}
+	sanitizeMsg := func(err error) string {
+		if err == nil {
+			return "生成失败"
+		}
+		msg := s.sanitizeServerError(err)
+		if len(customSecrets) > 0 {
+			msg = llm.SanitizeString(msg, customSecrets...)
+		}
+		return msg
+	}
+	writeGenerateErr := func(err error) {
+		if errors.Is(err, chat.ErrInvalidGenerateRequest) || errors.Is(err, llm.ErrInvalidCustomAPI) || errors.Is(err, llm.ErrCustomAPIBlockedURL) {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, sanitizeMsg(err))
 			return
 		}
 		s.mapAndWriteErr(c, err)
+	}
+
+	if req.Stream {
+		evCh, err := s.chat.GenerateStream(c.Request.Context(), chatID, req)
+		if err != nil {
+			writeGenerateErr(err)
+			return
+		}
+
+		initSSE(c)
+		ticker := time.NewTicker(sseHeartbeatInterval)
+		defer ticker.Stop()
+
+		ctx := c.Request.Context()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := writeSSEPing(c); err != nil {
+					return
+				}
+			case ev, ok := <-evCh:
+				if !ok {
+					return
+				}
+				switch ev.Kind {
+				case "text":
+					if err := writeSSE(c, "text", gin.H{"delta": ev.Delta}); err != nil {
+						return
+					}
+				case "reasoning":
+					if err := writeSSE(c, "reasoning", gin.H{"delta": ev.Delta}); err != nil {
+						return
+					}
+				case "tool_call":
+					if ev.ToolCall != nil {
+						if err := writeSSE(c, "tool_call", gin.H{
+							"id":        ev.ToolCall.ID,
+							"name":      ev.ToolCall.Function.Name,
+							"arguments": ev.ToolCall.Function.Arguments,
+						}); err != nil {
+							return
+						}
+					}
+				case "done":
+					res := ev.Result
+					if res == nil {
+						res = &chat.GenerateResult{}
+					}
+					if err := writeSSE(c, "done", res); err != nil {
+						return
+					}
+					return
+				case "error":
+					code := ev.ErrCode
+					if code == "" {
+						code = "upstream_error"
+					}
+					msg := ev.ErrMessage
+					if ev.Err != nil {
+						msg = sanitizeMsg(ev.Err)
+					} else if len(customSecrets) > 0 {
+						msg = llm.SanitizeString(msg, customSecrets...)
+					}
+					_ = writeSSE(c, "error", gin.H{
+						"code":    code,
+						"message": msg,
+					})
+					return
+				}
+			}
+		}
+	}
+
+	res, err := s.chat.GenerateWithResult(c.Request.Context(), chatID, req)
+	if err != nil {
+		writeGenerateErr(err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"text": text})
+	c.JSON(http.StatusOK, res)
 }
 
 type cardScriptFullDTO struct {

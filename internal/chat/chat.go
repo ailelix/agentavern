@@ -855,177 +855,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	return out, nil
 }
 
-// PromptMessage represents a raw prompt message passed to Generate(mode="raw").
-type PromptMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-// GenerateRequest configures a tool-free, non-persisted generation call for compat scripts.
-type GenerateRequest struct {
-	Mode      string          `json:"mode"` // "generate" | "raw"
-	UserInput string          `json:"user_input"`
-	Prompts   []PromptMessage `json:"prompts"`
-}
-
-// Generate performs a single-step, tool-free generation without persisting messages or runs.
-func (s *Service) Generate(ctx context.Context, chatID uint64, req GenerateRequest) (string, error) {
-	mode := strings.TrimSpace(req.Mode)
-	if mode != "generate" && mode != "raw" {
-		return "", fmt.Errorf("invalid generate mode %q", mode)
-	}
-
-	genCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-
-	var target *llm.Target
-	var llmReq llm.Request
-
-	if mode == "generate" {
-		tc, err := s.loadTurnContext(genCtx, chatID)
-		if err != nil {
-			return "", err
-		}
-		target = tc.target
-
-		var branch []model.Message
-		if tc.chat.CurrentLeafID != nil {
-			b, bErr := s.store.Branch(genCtx, *tc.chat.CurrentLeafID)
-			if bErr != nil {
-				return "", fmt.Errorf("load branch: %w", bErr)
-			}
-			branch = b
-		}
-		var activeMem *model.MemoryVersion
-		if tc.chat.CurrentLeafID != nil {
-			m, mErr := s.loadActiveMemory(genCtx, *tc.chat.CurrentLeafID)
-			if mErr != nil {
-				return "", mErr
-			}
-			activeMem = m
-		}
-		rawWindow := memory.RawWindow(branch, activeMem)
-		envBranch := branch
-		if strings.TrimSpace(req.UserInput) != "" {
-			userMsg := model.Message{
-				Role:    "user",
-				Content: model.LongText(req.UserInput),
-			}
-			rawWindow = append(rawWindow, userMsg)
-			envBranch = append(append([]model.Message(nil), branch...), userMsg)
-		}
-
-		ws, err := s.loadWorkingState(genCtx, tc.char.ID, tc.stateSchema, branch)
-		if err != nil {
-			return "", err
-		}
-		var initData *state.OrderedValue
-		if ws != nil && ws.HasState() {
-			initData = ws.InitialData
-		}
-		renderer, chatVars, err := s.buildRenderer(genCtx, tc.char, tc.chat.ID, tc.macros.User, tc.preset, initData, envBranch)
-		if err != nil {
-			return "", err
-		}
-		genMacros := prompt.StaticMacrosFrom(tc.char, tc.persona, tc.target.Model)
-		if genMacros.Char == "" {
-			genMacros.Char = tc.macros.Char
-		}
-		if tc.persona == nil && tc.macros.User != "" {
-			genMacros.User = tc.macros.User
-		}
-		ptRT := prompt.NewPTRuntime(renderer, tc.lorebooks, tc.lore, genMacros)
-		ptRT.LoadStickyFromVars(chatVars)
-		ptRT.SetMacroEngine(macro.New(prompt.MacroEnvFrom(genMacros, envBranch, renderer)))
-		kwStep := agent.ScanKeywordsWithPT(envBranch, rawWindow, tc.lore, genMacros, renderer.Render, ptRT)
-		// Ensure preload/preprocessing still run when ScanKeywordsWithPT returns early (empty branch or lore).
-		ptRT.RunPreload()
-		_ = ptRT.RunPreprocessing()
-
-		buildBranch := slices.Clone(rawWindow)
-		if kwStep != nil && len(buildBranch) > 0 && buildBranch[len(buildBranch)-1].Role == "user" {
-			kwJSON, mErr := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
-			if mErr != nil {
-				return "", fmt.Errorf("marshal keyword tool events: %w", mErr)
-			}
-			buildBranch = append(buildBranch, model.Message{
-				Role:       "assistant",
-				Content:    "",
-				ToolEvents: model.LongText(kwJSON),
-			})
-		}
-
-		built, err := s.resolveBuildFunc()(prompt.Input{
-			Character:   tc.char,
-			Persona:     tc.persona,
-			Preset:      tc.preset,
-			Lore:        tc.lore,
-			Lorebooks:   tc.lorebooks,
-			Regex:       tc.regexes,
-			Branch:      buildBranch,
-			Memory:      activeMem,
-			UserProfile: tc.userProfile,
-			StateView:   agent.FormatStatePrompt(ws),
-			Model:       tc.target.Model,
-			Render:      renderer.Render,
-			Renderer:    renderer,
-			PT:          ptRT,
-		})
-		if err != nil {
-			return "", fmt.Errorf("build prompt: %w", err)
-		}
-		llmReq = built.Request
-	} else {
-		ch, err := s.store.GetChat(genCtx, chatID)
-		if err != nil {
-			return "", fmt.Errorf("load chat: %w", err)
-		}
-		mainRes, _, err := s.resolveProfiles(genCtx, ch)
-		if err != nil {
-			return "", err
-		}
-		target = mainRes.Target
-		msgs := make([]llm.Message, 0, len(req.Prompts)+1)
-		for _, pm := range req.Prompts {
-			role := strings.TrimSpace(pm.Role)
-			if role != "system" && role != "user" && role != "assistant" {
-				return "", fmt.Errorf("invalid prompt role %q", pm.Role)
-			}
-			msgs = append(msgs, llm.Message{
-				Role:  role,
-				Parts: []llm.Part{{Text: pm.Content}},
-			})
-		}
-		if strings.TrimSpace(req.UserInput) != "" {
-			msgs = append(msgs, llm.Message{
-				Role:  "user",
-				Parts: []llm.Part{{Text: req.UserInput}},
-			})
-		}
-		if len(msgs) == 0 {
-			return "", errors.New("raw mode requires prompts or user_input")
-		}
-		llmReq = llm.Request{Messages: msgs}
-	}
-
-	evCh, err := s.resolveRunFunc()(genCtx, target, llmReq, nil, 1, "none")
-	if err != nil {
-		return "", llm.SanitizeError(err, target.SecretValues()...)
-	}
-
-	var out strings.Builder
-	for ev := range evCh {
-		switch ev.Kind {
-		case llm.EventText:
-			out.WriteString(ev.Text)
-		case llm.EventError:
-			return "", llm.SanitizeError(ev.Err, target.SecretValues()...)
-		case llm.EventDone:
-			return out.String(), nil
-		}
-	}
-	return out.String(), nil
-}
+// PromptMessage, GenerateRequest, Generate, GenerateWithResult, GenerateStream live in generate_compat.go.
 
 type resolvedProfile struct {
 	Profile *model.ModelProfile
@@ -1083,8 +913,11 @@ func filterScriptInjects(in []prompt.ScriptInject) []prompt.ScriptInject {
 			continue
 		}
 		out = append(out, prompt.ScriptInject{
-			Role:    role,
-			Content: item.Content,
+			Role:     role,
+			Content:  item.Content,
+			Position: strings.TrimSpace(item.Position),
+			Depth:    item.Depth,
+			Order:    item.Order,
 		})
 	}
 	return out
@@ -1379,9 +1212,35 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			OnCommitted: func(c agent.TurnCommit) {
 				s.persistStickyInjects(ctx, tc.chat.ID, c.StickyInjects)
 				s.persistDirtyVars(ctx, tc.chat.ID, c.AssistantMsg, renderer.DirtyVars())
+
+				skipStateExtract := false
+				if tc.char != nil && tc.char.Report.MVU != nil && c.AssistantMsg != nil {
+					content := string(c.AssistantMsg.Content)
+					if detectMVUUpdateTag(content) {
+						var mvuMeta map[string]any
+						if len(c.MainPatches) == 0 {
+							mvuMeta = map[string]any{
+								"status":       "pending",
+								"content_hash": sha256Hex(content),
+							}
+							skipStateExtract = true
+						} else {
+							mvuMeta = map[string]any{
+								"status": "skipped_state_patch",
+							}
+						}
+						merged := mergeExtraMVU(c.AssistantMsg.Extra, mvuMeta)
+						if updated, uErr := s.store.UpdateMessageMeta(ctx, c.AssistantMsg.ID, nil, nil, &merged); uErr != nil {
+							s.log.Warn("update message mvu extra failed", "message_id", c.AssistantMsg.ID, "err", uErr)
+						} else {
+							c.AssistantMsg.Extra = updated.Extra
+						}
+					}
+				}
+
 				runFn := s.resolveRunFunc()
 				compPrompt, extPrompt := s.store.BackgroundPrompts(ctx, tc.bgPresetID)
-				if tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
+				if !skipStateExtract && tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
 					bgTarget := tc.bgTarget
 					if bgTarget == nil {
 						bgTarget = tc.target

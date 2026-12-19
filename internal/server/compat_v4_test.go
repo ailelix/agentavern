@@ -1,7 +1,10 @@
 package server_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/server"
 	"github.com/ailelix/AgenTavern/internal/state"
@@ -722,3 +726,188 @@ func fetchBranchContents(t *testing.T, env *testEnv, chatID uint64) []string {
 }
 
 func ptrString(s string) *string { return &s }
+
+type sseEvent struct {
+	Event string
+	Data  string
+}
+
+func parseSSEStream(body []byte) []sseEvent {
+	var events []sseEvent
+	var cur sseEvent
+	sc := bufio.NewScanner(bytes.NewReader(body))
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			if cur.Event != "" || cur.Data != "" {
+				events = append(events, cur)
+				cur = sseEvent{}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "event: ") {
+			cur.Event = strings.TrimPrefix(line, "event: ")
+		} else if strings.HasPrefix(line, "data: ") {
+			cur.Data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	if cur.Event != "" || cur.Data != "" {
+		events = append(events, cur)
+	}
+	return events
+}
+
+func TestCompatV4GenerateStreamAndSecurity(t *testing.T) {
+	env := setupTestServer(t, "")
+	_, chatID, _ := seedCompatCharacterAndChat(t, env)
+	genURL := env.ts.URL + "/api/chats/" + strconv.FormatUint(chatID, 10) + "/generate"
+
+	// 1. SSE stream sequence with reasoning, text, tool_call (JSON string args), and done.
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, maxSteps int, _ string) (<-chan llm.Event, error) {
+		if maxSteps != 1 || len(tools) != 1 {
+			t.Errorf("expected single-step tool passthrough (maxSteps=1, tools=1), got maxSteps=%d tools=%d", maxSteps, len(tools))
+		}
+		ch := make(chan llm.Event, 5)
+		ch <- llm.Event{Kind: llm.EventReasoning, Text: "ponder", ReasoningSignature: "sig-xyz"}
+		ch <- llm.Event{Kind: llm.EventText, Text: "Hello "}
+		ch <- llm.Event{Kind: llm.EventText, Text: "world"}
+		ch <- llm.Event{Kind: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "tc_1", Name: "roll", Input: json.RawMessage(`{"sides":20}`)}}
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "tool-calls"}
+		close(ch)
+		return ch, nil
+	})
+
+	code, body := doJSON(t, env.client, http.MethodPost, genURL, map[string]any{
+		"mode":             "raw",
+		"stream":           true,
+		"return_reasoning": true,
+		"user_input":       "roll a die",
+		"tools": []map[string]any{
+			{"type": "function", "function": map[string]any{"name": "roll", "parameters": map[string]any{"type": "object"}}},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("SSE generate status=%d body=%s", code, body)
+	}
+	events := parseSSEStream(body)
+	var names []string
+	for _, ev := range events {
+		names = append(names, ev.Event)
+	}
+	wantNames := []string{"reasoning", "text", "text", "tool_call", "done"}
+	if strings.Join(names, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("SSE event sequence = %v, want %v (body=%s)", names, wantNames, body)
+	}
+	var tcPayload map[string]any
+	if err := json.Unmarshal([]byte(events[3].Data), &tcPayload); err != nil {
+		t.Fatalf("unmarshal tool_call: %v", err)
+	}
+	if tcPayload["id"] != "tc_1" || tcPayload["name"] != "roll" || tcPayload["arguments"] != `{"sides":20}` {
+		t.Fatalf("unexpected tool_call SSE payload: %+v", tcPayload)
+	}
+	var donePayload map[string]any
+	if err := json.Unmarshal([]byte(events[4].Data), &donePayload); err != nil {
+		t.Fatalf("unmarshal done: %v", err)
+	}
+	if donePayload["text"] != "Hello world" || donePayload["reasoning"] != "ponder" || donePayload["reasoning_signature"] != "sig-xyz" {
+		t.Fatalf("unexpected done SSE payload: %+v", donePayload)
+	}
+
+	// 2. Table-driven 400 validation errors & happy paths.
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, maxSteps int, _ string) (<-chan llm.Event, error) {
+		if maxSteps != 1 {
+			t.Errorf("expected maxSteps=1, got %d", maxSteps)
+		}
+		ch := make(chan llm.Event, 2)
+		ch <- llm.Event{Kind: llm.EventText, Text: "ok"}
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		close(ch)
+		return ch, nil
+	})
+	tinyPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte{0x89, 0x50, 0x4e, 0x47})
+	validationCases := []struct {
+		name string
+		body map[string]any
+		want int
+	}{
+		{
+			name: "custom_api proxy_preset + apiurl returns 400",
+			body: map[string]any{
+				"mode":       "raw",
+				"user_input": "hi",
+				"custom_api": map[string]any{
+					"proxy_preset": "Default",
+					"apiurl":       "https://evil.example/v1",
+				},
+			},
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "http image url returns 400",
+			body: map[string]any{
+				"mode":       "raw",
+				"user_input": "look",
+				"image":      "http://example.com/a.png",
+			},
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "data image url succeeds",
+			body: map[string]any{
+				"mode":       "raw",
+				"user_input": "look",
+				"image":      tinyPNG,
+			},
+			want: http.StatusOK,
+		},
+		{
+			name: "json_schema valid succeeds",
+			body: map[string]any{
+				"mode":        "raw",
+				"user_input":  "hi",
+				"json_schema": map[string]any{"name": "obj", "schema": map[string]any{"type": "object"}},
+			},
+			want: http.StatusOK,
+		},
+	}
+	for _, tc := range validationCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, b := doJSON(t, env.client, http.MethodPost, genURL, tc.body)
+			if c != tc.want {
+				t.Fatalf("status=%d want=%d body=%s", c, tc.want, b)
+			}
+		})
+	}
+
+	// 3. SSE error event redacts custom API key and custom header value.
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 1)
+		ch <- llm.Event{Kind: llm.EventError, Err: fmt.Errorf("upstream failed with sk-super-secret and hdr-secret-999")}
+		close(ch)
+		return ch, nil
+	})
+	code, body = doJSON(t, env.client, http.MethodPost, genURL, map[string]any{
+		"mode":       "raw",
+		"stream":     true,
+		"user_input": "err test",
+		"custom_api": map[string]any{
+			"apiurl": "http://127.0.0.1:1/v1",
+			"key":    "sk-super-secret",
+			"source": "openai",
+			"model":  "m",
+			"custom_include_headers": map[string]string{
+				"X-Auth": "hdr-secret-999",
+			},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("SSE error test status=%d body=%s", code, body)
+	}
+	if strings.Contains(string(body), "sk-super-secret") || strings.Contains(string(body), "hdr-secret-999") {
+		t.Fatalf("secret leaked in SSE error body: %s", body)
+	}
+	errEvents := parseSSEStream(body)
+	if len(errEvents) != 1 || errEvents[0].Event != "error" {
+		t.Fatalf("expected single error SSE event, got %+v", errEvents)
+	}
+}

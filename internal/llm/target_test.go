@@ -14,9 +14,11 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zendev-sh/goai"
+	"github.com/zendev-sh/goai/provider"
 
 	"github.com/ailelix/AgenTavern/internal/model"
 )
@@ -671,4 +673,118 @@ func TestBuildModelBedrockReasoningFields(t *testing.T) {
 			t.Fatalf("reasoningConfig = %v, want maxReasoningEffort=medium", add["reasoningConfig"])
 		}
 	})
+}
+
+type fakeStreamModel struct {
+	id       string
+	lastReq  provider.GenerateParams
+	chunks   []provider.StreamChunk
+	streamEr error
+}
+
+func (m *fakeStreamModel) ModelID() string { return m.id }
+func (m *fakeStreamModel) DoGenerate(_ context.Context, _ provider.GenerateParams) (*provider.GenerateResult, error) {
+	return nil, errors.New("not implemented")
+}
+func (m *fakeStreamModel) DoStream(_ context.Context, params provider.GenerateParams) (*provider.StreamResult, error) {
+	m.lastReq = params
+	if m.streamEr != nil {
+		return nil, m.streamEr
+	}
+	ch := make(chan provider.StreamChunk, len(m.chunks))
+	for _, c := range m.chunks {
+		ch <- c
+	}
+	close(ch)
+	return &provider.StreamResult{Stream: ch}, nil
+}
+
+func TestRunSingleStepToolsSchemaImageAndCustomModel(t *testing.T) {
+	var executed atomic.Int32
+	fm := &fakeStreamModel{
+		id: "fake-model",
+		chunks: []provider.StreamChunk{
+			{Type: provider.ChunkReasoning, Text: "step-think", Metadata: map[string]any{"signature": "sig-abc"}},
+			{Type: provider.ChunkToolCall, ToolCallID: "call_1", ToolName: "get_time", ToolInput: `{"tz":"UTC"}`},
+			{Type: provider.ChunkFinish, FinishReason: provider.FinishToolCalls},
+		},
+	}
+
+	temp := 0.25
+	topK := 40
+	evCh, err := Run(context.Background(), nil, Request{
+		Messages: []Message{
+			{Role: "user", Parts: []Part{
+				{Text: "what time?"},
+				{ImageMIMEType: "image/png", ImageData: []byte{1, 2, 3, 4}},
+			}},
+		},
+		Sampling: &SamplingOverrides{
+			Temperature: &temp,
+			TopK:        &topK,
+		},
+		CustomModel:   fm,
+		CustomSecrets: []string{"my-secret"},
+	}, []Tool{
+		{
+			Name:        "get_time",
+			Description: "returns time",
+			Schema:      json.RawMessage(`{"type":"object"}`),
+			Execute: func(_ context.Context, _ json.RawMessage) (string, error) {
+				executed.Add(1)
+				return "never", nil
+			},
+		},
+	}, 1, "auto")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	var gotSig string
+	var gotCall *ToolCall
+	for ev := range evCh {
+		if ev.Kind == EventReasoning && ev.ReasoningSignature != "" {
+			gotSig = ev.ReasoningSignature
+		}
+		if ev.Kind == EventToolCall {
+			gotCall = ev.ToolCall
+		}
+	}
+	if executed.Load() != 0 {
+		t.Fatalf("expected tool Execute never called on maxSteps=1, got %d", executed.Load())
+	}
+	if gotSig != "sig-abc" {
+		t.Fatalf("got reasoning signature %q, want sig-abc", gotSig)
+	}
+	if gotCall == nil || gotCall.Name != "get_time" || string(gotCall.Input) != `{"tz":"UTC"}` {
+		t.Fatalf("unexpected tool call event: %+v", gotCall)
+	}
+	if len(fm.lastReq.Tools) != 1 || fm.lastReq.ToolChoice != "auto" {
+		t.Fatalf("expected tools forwarded to model, got tools=%d choice=%q", len(fm.lastReq.Tools), fm.lastReq.ToolChoice)
+	}
+	if fm.lastReq.Temperature == nil || *fm.lastReq.Temperature != 0.25 || fm.lastReq.TopK == nil || *fm.lastReq.TopK != 40 {
+		t.Fatalf("expected sampling overrides applied, got temp=%v topK=%v", fm.lastReq.Temperature, fm.lastReq.TopK)
+	}
+	if len(fm.lastReq.Messages) != 1 || len(fm.lastReq.Messages[0].Content) != 2 || fm.lastReq.Messages[0].Content[1].Type != provider.PartImage {
+		t.Fatalf("expected multimodal image part converted, got %#v", fm.lastReq.Messages)
+	}
+
+	// ResponseSchema path forwards ResponseFormat and sanitizes CustomSecrets on errors.
+	schemaModel := &fakeStreamModel{
+		id:       "schema-model",
+		streamEr: errors.New("upstream failed with my-secret token"),
+	}
+	_, err = Run(context.Background(), nil, Request{
+		Messages:           []Message{{Role: "user", Parts: []Part{{Text: "hi"}}}},
+		ResponseSchema:     json.RawMessage(`{"type":"object"}`),
+		ResponseSchemaName: "custom_schema",
+		CustomModel:        schemaModel,
+		CustomSecrets:      []string{"my-secret"},
+	}, nil, 1, "none")
+	if err == nil || strings.Contains(err.Error(), "my-secret") {
+		t.Fatalf("expected sanitized error without secret, got %v", err)
+	}
+	if schemaModel.lastReq.ResponseFormat == nil || schemaModel.lastReq.ResponseFormat.Name != "custom_schema" {
+		t.Fatalf("expected ResponseFormat passed, got %#v", schemaModel.lastReq.ResponseFormat)
+	}
 }

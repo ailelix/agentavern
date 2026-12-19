@@ -554,6 +554,7 @@ type scriptInjectDTO struct {
 	Content  string `json:"content"`
 	Position string `json:"position"`
 	Depth    int    `json:"depth"`
+	Order    int    `json:"order"`
 }
 
 func toScriptInjects(dtos []scriptInjectDTO) []prompt.ScriptInject {
@@ -569,10 +570,12 @@ func toScriptInjects(dtos []scriptInjectDTO) []prompt.ScriptInject {
 		if strings.TrimSpace(d.Content) == "" {
 			continue
 		}
-		// Position and depth are accepted for wire compatibility and collapsed into ④ Tail.
 		out = append(out, prompt.ScriptInject{
-			Role:    role,
-			Content: d.Content,
+			Role:     role,
+			Content:  d.Content,
+			Position: strings.TrimSpace(d.Position),
+			Depth:    d.Depth,
+			Order:    d.Order,
 		})
 	}
 	return out
