@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -396,9 +397,9 @@ func TestPTGetChatMessagesDefineAsyncAndMissingFunc(t *testing.T) {
 	}
 
 	// Unimplemented PT function still raises ReferenceError containing its name and increments ErrorCount.
-	_, err = r.Render(`<%- getqr('x') %>`)
-	if err == nil || !strings.Contains(err.Error(), "getqr") || r.ErrorCount() == 0 {
-		t.Fatalf("expected ReferenceError mentioning getqr, got err=%v errCount=%d", err, r.ErrorCount())
+	_, err = r.Render(`<%- __noSuchPTFunc('x') %>`)
+	if err == nil || !strings.Contains(err.Error(), "__noSuchPTFunc") || r.ErrorCount() == 0 {
+		t.Fatalf("expected ReferenceError mentioning __noSuchPTFunc, got err=%v errCount=%d", err, r.ErrorCount())
 	}
 }
 
@@ -771,5 +772,429 @@ func TestEvalTemplateGetCharAndGetPreset(t *testing.T) {
 	_, err = r.Render(`<% evalTemplate('<% for (var i = 0; i < 7000; i++) print("0123456789"); %>'); %>`)
 	if !errors.Is(err, ErrOutputLimitExceeded) {
 		t.Fatalf("expected ErrOutputLimitExceeded from evalTemplate, got %v", err)
+	}
+}
+
+func TestPrecompiledProgramsIsolation(t *testing.T) {
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			r, err := NewRenderer(Env{
+				Message:   map[string]any{"id": id},
+				MessageID: id,
+				RunType:   "render",
+				DryRun:    true,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			// Mutate lodash/globals inside this VM; other VMs must remain unaffected.
+			got, err := r.Render(`<% _.customMarker = message_id; %><%- _.VERSION %>|<%- _.customMarker %>|<%- getvar('id') %>|<%- runType %>|<%- dryRun %>`)
+			if err != nil {
+				errs <- err
+				return
+			}
+			want := "4.17.21|" + strconv.Itoa(id) + "|" + strconv.Itoa(id) + "|render|true"
+			if got != want {
+				errs <- errors.New("worker " + strconv.Itoa(id) + ": got " + got + " want " + want)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent isolation failure: %v", err)
+	}
+}
+
+func TestEnvMetadataRunTypeAndRenderWithLocals(t *testing.T) {
+	cases := []struct {
+		name string
+		env  Env
+		want string
+	}{
+		{
+			name: "defaults",
+			env:  Env{},
+			want: "generate|0|0|false|false|false||User|false",
+		},
+		{
+			name: "explicit_render_metadata",
+			env: Env{
+				RunType:   "render",
+				MessageID: 7,
+				SwipeID:   2,
+				IsLast:    true,
+				IsUser:    true,
+				IsSystem:  false,
+				CharName:  "Alice",
+				UserName:  "Bob",
+				DryRun:    true,
+			},
+			want: "render|7|2|true|true|false|Alice|Bob|true",
+		},
+		{
+			name: "preparation_system",
+			env: Env{
+				RunType:  "preparation",
+				IsSystem: true,
+				CharName: "Guide",
+				UserName: "Traveler",
+			},
+			want: "preparation|0|0|false|false|true|Guide|Traveler|false",
+		},
+		{
+			name: "render_permanent",
+			env: Env{
+				RunType:   "render_permanent",
+				MessageID: 3,
+			},
+			want: "render_permanent|3|0|false|false|false||User|false",
+		},
+	}
+
+	tpl := `<%- runType %>|<%- message_id %>|<%- swipe_id %>|<%- is_last %>|<%- is_user %>|<%- is_system %>|<%- charName %>|<%- userName %>|<%- dryRun %>`
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewRenderer(tc.env)
+			if err != nil {
+				t.Fatalf("NewRenderer: %v", err)
+			}
+			got, err := r.Render(tpl)
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// RenderWithLocals temporarily overrides metadata globals (including for defined functions) and restores them.
+	r, err := NewRenderer(Env{
+		RunType:   "generate",
+		MessageID: 9,
+		SwipeID:   1,
+		IsLast:    false,
+		IsUser:    false,
+		IsSystem:  false,
+		CharName:  "BaseChar",
+		UserName:  "BaseUser",
+		DryRun:    false,
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer reuse: %v", err)
+	}
+	if _, err := r.Render(`<% define('readMeta', function() { return [runType, message_id, swipe_id, is_last, is_user, is_system, charName, userName, dryRun].join('|'); }); %>`); err != nil {
+		t.Fatalf("define readMeta: %v", err)
+	}
+	overridden, err := r.RenderWithLocals(`<%- readMeta() %>|<%- tag %>`, map[string]any{
+		"runType":    "render",
+		"message_id": 2,
+		"swipe_id":   4,
+		"is_last":    true,
+		"is_user":    true,
+		"is_system":  true,
+		"charName":   "TempChar",
+		"userName":   "TempUser",
+		"dryRun":     true,
+		"tag":        "batch",
+	})
+	if err != nil {
+		t.Fatalf("RenderWithLocals: %v", err)
+	}
+	wantOverride := "render|2|4|true|true|true|TempChar|TempUser|true|batch"
+	if overridden != wantOverride {
+		t.Fatalf("RenderWithLocals got %q, want %q", overridden, wantOverride)
+	}
+	restored, err := r.Render(`<%- readMeta() %>`)
+	if err != nil {
+		t.Fatalf("Render after restore: %v", err)
+	}
+	wantRestored := "generate|9|1|false|false|false|BaseChar|BaseUser|false"
+	if restored != wantRestored {
+		t.Fatalf("after restore got %q, want %q", restored, wantRestored)
+	}
+}
+
+func TestEnvDryRunBlocksAllDirtyWrites(t *testing.T) {
+	r, err := NewRenderer(Env{
+		DryRun:  true,
+		Global:  map[string]any{"g": 1},
+		Chat:    map[string]any{"c": 2},
+		Message: map[string]any{"m": 3, "arr": []any{"x"}, "doc": map[string]any{"k": "v"}},
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	out, err := r.Render(`<% dryRun = false; %>` + strings.Join([]string{
+		`<%- setvar('m', 99) %>`,
+		`<%- setvar('m', 100, {dryRun: false}) %>`,
+		`<%- incvar('m', 5) %>`,
+		`<%- decvar('m', 1) %>`,
+		`<%- JSON.stringify(insvar('arr', 'y')) %>`,
+		`<%- JSON.stringify(delvar('arr', 0)) %>`,
+		`<%- setvar('g', 88, {scope: 'global', dryRun: false}) %>`,
+		`<%- setvar('c', 77, {scope: 'local'}) %>`,
+		`<%- patchVariables('doc', [{op: 'replace', path: '/k', value: 'new'}]).k %>`,
+		`<%- getvar('m', 'message') %>`,
+		`<%- getvar('g', 'global') %>`,
+		`<%- getvar('c', 'local') %>`,
+		`<%- JSON.stringify(getvar('arr', 'message')) %>`,
+		`<%- getvar('doc.k', 'message') %>`,
+	}, "|"))
+	if err != nil {
+		t.Fatalf("Render dryRun env: %v", err)
+	}
+	want := `99|100|8|2|["x","y"]|[]|88|77|new|3|1|2|["x"]|v`
+	if out != want {
+		t.Fatalf("Env.DryRun output:\ngot  %q\nwant %q", out, want)
+	}
+
+	// RenderWithLocals dryRun:false cannot override Env.DryRun=true.
+	bypassOut, err := r.RenderWithLocals(`<% setvar('m', 555, {dryRun: false}); %><%- dryRun ? 'locked' : 'unlocked' %>`, map[string]any{"dryRun": false})
+	if err != nil {
+		t.Fatalf("RenderWithLocals dryRun bypass attempt: %v", err)
+	}
+	if bypassOut != "locked" {
+		t.Fatalf("expected locked during RenderWithLocals dryRun:false, got %q", bypassOut)
+	}
+	r.RecordMacroWrite("chat", "macro_k", "val")
+	r.RecordMacroDelete("global", "g")
+
+	if d := r.DirtyVars(); d.GlobalDirty || d.ChatDirty || d.MessageDirty {
+		t.Fatalf("expected NO dirty vars when Env.DryRun=true, got %+v", d)
+	}
+	check, err := r.Render(`<%- getvar('m', 'message') %>|<%- getvar('c', 'local') %>|<%- getvar('g', 'global') %>`)
+	if err != nil {
+		t.Fatalf("Render verify unmutated: %v", err)
+	}
+	if check != "3|2|1" {
+		t.Fatalf("unexpected verify output: %q", check)
+	}
+}
+
+func TestVarNoCacheAndWithMsgOptions(t *testing.T) {
+	r, err := NewRenderer(Env{
+		Global:    map[string]any{"g_only": "gv", "shared": "from_g"},
+		Chat:      map[string]any{"c_only": "cv", "shared": "from_c"},
+		Message:   map[string]any{"m_only": "mv", "shared": "from_m", "cnt": 10, "list": []any{"a", "b"}},
+		Messages:  []EnvMessage{{Role: "assistant", Content: "m0"}, {Role: "user", Content: "m1"}},
+		MessageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	// noCache bypasses merged `variables` cache on reads and writes.
+	out, err := r.Render(`<% setvar('cached_only', 'from_cache', 'cache'); %>` + strings.Join([]string{
+		`<%- getvar('cached_only') %>`,
+		`<%- String(getvar('cached_only', {noCache: true})) %>`,
+		`<% setvar('nc_key', 'direct', {noCache: true}); %><%- String(getvar('nc_key')) %>`,
+		`<%- getvar('nc_key', {noCache: true}) %>`,
+		`<%- incvar('cnt', 5, {noCache: true}) %>`,
+		`<%- getvar('cnt') %>`,
+		`<%- getvar('cnt', {noCache: true}) %>`,
+		`<%- decvar('cnt', 2, {noCache: true}) %>`,
+		`<%- getvar('cnt', {noCache: true}) %>`,
+		`<%- JSON.stringify(insvar('list', 'c', undefined, {noCache: true})) %>`,
+		`<%- JSON.stringify(getvar('list')) %>`,
+		`<%- JSON.stringify(getvar('list', {noCache: true})) %>`,
+		`<%- JSON.stringify(delvar('list', 0, {noCache: true})) %>`,
+		`<%- JSON.stringify(getvar('list', {noCache: true})) %>`,
+		// nx with noCache checks underlying scopes instead of cache-only entry.
+		`<%- setvar('cached_only', 'ok_under', {scope: 'global', flags: 'nx', noCache: true}) %>`,
+	}, "|"))
+	if err != nil {
+		t.Fatalf("Render noCache: %v", err)
+	}
+	wantNoCache := strings.Join([]string{
+		"from_cache",
+		"undefined",
+		"undefined",
+		"direct",
+		"15",
+		"10",
+		"15",
+		"13",
+		"13",
+		`["a","b","c"]`,
+		`["a","b"]`,
+		`["a","b","c"]`,
+		`["b","c"]`,
+		`["b","c"]`,
+		"ok_under",
+	}, "|")
+	if out != wantNoCache {
+		t.Fatalf("noCache output:\ngot  %q\nwant %q", out, wantNoCache)
+	}
+
+	// withMsg & index handling (never throws for missing/out-of-range floors).
+	msgCases, err := r.Render(strings.Join([]string{
+		`<%- getvar('m_only', {withMsg: true}) %>`,
+		`<%- String(getvar('m_only', {withMsg: false})) %>`,
+		`<%- getvar('shared', {withMsg: false}) %>`,
+		`<%- getvar('m_only', {withMsg: true, index: 1}) %>`,
+		`<%- getvar('m_only', {withMsg: true, index: -1}) %>`,
+		`<%- getvar('m_only', {withMsg: true, index: 0, defaults: 'other_floor'}) %>`,
+		`<%- getvar('m_only', {withMsg: true, index: 99, defaults: 'oob'}) %>`,
+		`<%- getvar('c_only', {withMsg: true, index: 0}) %>`,
+		`<%- String(setvar('m_only', 'should_skip', {withMsg: true, index: 99})) %>`,
+		`<%- String(setvar('m_only', 'should_skip2', {withMsg: true, index: 0})) %>`,
+		`<%- getvar('m_only', {withMsg: true, noCache: true}) %>`,
+	}, "|"))
+	if err != nil {
+		t.Fatalf("Render withMsg: %v", err)
+	}
+	wantWithMsg := "mv|undefined|from_c|mv|mv|other_floor|oob|cv|undefined|undefined|mv"
+	if msgCases != wantWithMsg {
+		t.Fatalf("withMsg output:\ngot  %q\nwant %q", msgCases, wantWithMsg)
+	}
+}
+
+func TestBuiltinGetQR(t *testing.T) {
+	qr := map[string]string{
+		"SetA:Greet":  "/echo hi",
+		"SetB::Wave":  "/echo wave",
+		"SetC/Jump":   "/echo jump",
+		"SetD.Run":    "/echo run",
+		"OnlyLabel":   "/echo label",
+		"SingleEntry": "/echo single",
+	}
+	r, err := NewRenderer(Env{QuickReplies: qr})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+	// Mutating original map does not affect renderer copy.
+	qr["SetA:Greet"] = "mutated"
+
+	cases := []struct {
+		name string
+		tpl  string
+		want string
+	}{
+		{"colon_key", `<%- getqr('SetA', 'Greet') %>`, "/echo hi"},
+		{"alias_getQuickReply", `<%- getQuickReply('SetB', 'Wave') %>`, "/echo wave"},
+		{"slash_key", `<%- getqr('SetC', 'Jump') %>`, "/echo jump"},
+		{"dot_key", `<%- getqr('SetD', 'Run') %>`, "/echo run"},
+		{"fallback_label", `<%- getqr('AnySet', 'OnlyLabel') %>`, "/echo label"},
+		{"single_arg", `<%- getqr('SingleEntry') %>`, "/echo single"},
+		{"missing_returns_empty", `<%- JSON.stringify(getqr('NoSet', 'NoLabel')) %>`, `""`},
+		{"data_found", `<%- JSON.stringify(getQuickReplyData('SetA', 'Greet')) %>`, `{"label":"Greet","message":"/echo hi"}`},
+		{"data_missing_null", `<%- String(getQuickReplyData('NoSet', 'NoLabel')) %>`, "null"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := r.Render(tc.tpl)
+			if err != nil {
+				t.Fatalf("Render(%s): %v", tc.tpl, err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuiltinExecuteAndSetVariableSchema(t *testing.T) {
+	var called []string
+	execFn := func(cmd string) (string, error) {
+		called = append(called, cmd)
+		return "ran:" + cmd, nil
+	}
+
+	cases := []struct {
+		name      string
+		env       Env
+		locals    map[string]any
+		tpl       string
+		want      string
+		wantCalls int
+	}{
+		{
+			name:      "generate_sync",
+			env:       Env{RunType: "generate", ExecuteFn: execFn},
+			tpl:       `<%- execute('/echo hello') %>`,
+			want:      "ran:/echo hello",
+			wantCalls: 1,
+		},
+		{
+			name:      "generate_await",
+			env:       Env{RunType: "generate", ExecuteFn: execFn},
+			tpl:       `<%- await execute('/echo async') %>`,
+			want:      "ran:/echo async",
+			wantCalls: 1,
+		},
+		{
+			name:      "render_disabled",
+			env:       Env{RunType: "render", ExecuteFn: execFn},
+			tpl:       `<%- JSON.stringify(execute('/echo blocked')) %>`,
+			want:      `""`,
+			wantCalls: 0,
+		},
+		{
+			name:      "locals_render_override_disabled",
+			env:       Env{RunType: "generate", ExecuteFn: execFn},
+			locals:    map[string]any{"runType": "render"},
+			tpl:       `<%- JSON.stringify(execute('/echo blocked2')) %>`,
+			want:      `""`,
+			wantCalls: 0,
+		},
+		{
+			name:      "nil_execute_fn",
+			env:       Env{RunType: "generate"},
+			tpl:       `<%- JSON.stringify(execute('/echo noop')) %>`,
+			want:      `""`,
+			wantCalls: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			called = nil
+			r, err := NewRenderer(tc.env)
+			if err != nil {
+				t.Fatalf("NewRenderer: %v", err)
+			}
+			got, err := r.RenderWithLocals(tc.tpl, tc.locals)
+			if err != nil {
+				t.Fatalf("RenderWithLocals: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if len(called) != tc.wantCalls {
+				t.Fatalf("ExecuteFn called %d times (%v), want %d", len(called), called, tc.wantCalls)
+			}
+		})
+	}
+
+	// setVariableSchema saves schema, returns object/true, and never throws on null or circular objects.
+	r, err := NewRenderer(Env{})
+	if err != nil {
+		t.Fatalf("NewRenderer schema: %v", err)
+	}
+	schemaOut, err := r.Render(`<% var ret = setVariableSchema({type: 'object', properties: {hp: {type: 'number'}}}); %><%- ret.type %>|<%- ret.properties.hp.type %>`)
+	if err != nil || schemaOut != "object|number" {
+		t.Fatalf("setVariableSchema got %q err=%v", schemaOut, err)
+	}
+	schemaMap, ok := r.VariableSchema().(map[string]any)
+	if !ok || schemaMap["type"] != "object" {
+		t.Fatalf("unexpected saved VariableSchema: %#v", r.VariableSchema())
+	}
+	clearOut, err := r.Render(`<% var c = {}; c.self = c; var r1 = setVariableSchema(c); var r2 = setVariableSchema(null); %><%- typeof r1 %>|<%- r2 %>`)
+	if err != nil || clearOut != "object|true" {
+		t.Fatalf("setVariableSchema edge cases got %q err=%v", clearOut, err)
+	}
+	if r.VariableSchema() != nil {
+		t.Fatalf("expected nil VariableSchema after clearing, got %#v", r.VariableSchema())
 	}
 }
