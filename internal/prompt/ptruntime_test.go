@@ -239,3 +239,95 @@ func TestBuildForwardsMacroWritesToRenderer(t *testing.T) {
 		t.Fatalf("expected dirty global theme=dark, got %+v", d.Global)
 	}
 }
+
+func TestPTRuntimeActivateWIByKeywordsAndSelectEntries(t *testing.T) {
+	books := map[uint64]string{
+		1: "ChatBookA",
+		2: "ChatBookB",
+	}
+	lore := []model.LoreEntry{
+		{ID: 10, SourceUID: 100, LorebookID: 1, Title: "Dragon", Keys: []string{"dragon"}, Content: "Fire breather", Enabled: true, Zone: "search", Order: 20},
+		{ID: 11, SourceUID: 101, LorebookID: 2, Title: "Knight", Keys: []string{"/knight\\b/i"}, Content: "Armored hero", Enabled: true, Zone: "search", Order: 10},
+		{ID: 12, SourceUID: 102, LorebookID: 1, Title: "Secret", Keys: []string{"dragon"}, Content: "Hidden", Enabled: true, Zone: "search", Order: 5},
+		{ID: 13, SourceUID: 103, LorebookID: 1, Title: "Inverted", Keys: []string{"rune"}, Content: "@@invert_enabled\nRune lore", Enabled: false, Zone: "search", Order: 15},
+		{ID: 14, SourceUID: 104, LorebookID: 1, Title: "RenderOnly", Keys: []string{"dragon"}, Content: "@@render_before\n<div>no</div>", Enabled: true, Zone: "search", Order: 1},
+	}
+	// Mark Secret as @@dont_activate.
+	lore[2].Content = "@@dont_activate\nHidden"
+
+	r, err := ejs.NewRenderer(ejs.Env{})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+	rt := NewPTRuntime(r, books, lore, StaticMacros{})
+
+	// Unsupported ST options (selectiveLogic, scanDepth, probability, includeGlobal) must be safely ignored.
+	out, err := r.Render(`<%
+		var hits = activateWorldInfoByKeywords("A KNIGHT faces a dragon rune", {
+			selectiveLogic: 3,
+			scanDepth: 99,
+			probability: 1,
+			includeGlobal: true
+		});
+		var names = hits.map(function(e) { return e.comment; });
+		var picked = selectActivatedEntries(
+			[
+				{ comment: "Dragon" },
+				{ uid: 9999, comment: "ExternalGlobalBookEntry" },
+				{ comment: "RenderOnly" }
+			],
+			{ triggers: ["normal"], budget: 10, limit: 2 }
+		).map(function(e) { return e.comment; });
+		var bookOnly = activateWorldInfoByKeywords("dragon knight", { book: "ChatBookB" }).map(function(e) { return e.comment; });
+	%><%- names.join(',') %>|<%- picked.join(',') %>|<%- bookOnly.join(',') %>`)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	want := "Knight,Inverted,Dragon|Dragon|Knight"
+	if out != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+	if !rt.IsActivated(10) || !rt.IsActivated(11) || !rt.IsActivated(13) || rt.IsActivated(12) || rt.IsActivated(14) {
+		t.Fatalf("unexpected activated IDs: %v", rt.ActivatedIDs())
+	}
+}
+
+func TestPTRuntimeActivateRegexStagesDepthSticky(t *testing.T) {
+	r, err := ejs.NewRenderer(ejs.Env{})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+	rt := NewPTRuntime(r, nil, nil, StaticMacros{})
+	if _, err := r.Render(`<%
+		activateRegex(/alpha/g, "TAIL_A", { stage: "generate", order: 1, sticky: 3, uuid: "r_gen" });
+		activateRegex(/beta/g, "MSG_B", { stage: "message", depth: 0, order: 2, sticky: 2, uuid: "r_msg" });
+		activateRegex(/gamma/g, "HTML_G", { stage: "html", depth: { min: 1, max: 2 }, order: 3, uuid: "r_html" });
+		activateRegex(/delta/g, "BASIC_D", { stage: "basic", order: 4, uuid: "r_basic" });
+	%>`); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	infos := rt.TempRegexes()
+	if len(infos) != 4 {
+		t.Fatalf("expected 4 temp regexes, got %d", len(infos))
+	}
+	if infos[0].Stage != "generate" || infos[0].Sticky != 3 {
+		t.Fatalf("unexpected gen regex info: %+v", infos[0])
+	}
+	if infos[1].Stage != "message" || infos[1].Sticky != 2 || infos[1].MinDepth == nil || *infos[1].MinDepth != 0 {
+		t.Fatalf("unexpected msg regex info: %+v", infos[1])
+	}
+
+	if got := rt.ApplyTailRegexes("alpha beta gamma delta"); got != "TAIL_A beta gamma BASIC_D" {
+		t.Fatalf("ApplyTailRegexes = %q", got)
+	}
+	if got := rt.ApplyRenderRegexes("alpha beta gamma delta", 0); got != "alpha MSG_B gamma BASIC_D" {
+		t.Fatalf("ApplyRenderRegexes(depth=0) = %q", got)
+	}
+	if got := rt.ApplyRenderRegexes("alpha beta gamma delta", 1); got != "alpha beta HTML_G BASIC_D" {
+		t.Fatalf("ApplyRenderRegexes(depth=1) = %q", got)
+	}
+	if got := rt.ApplyRenderRegexes("alpha beta gamma delta", 3); got != "alpha beta gamma BASIC_D" {
+		t.Fatalf("ApplyRenderRegexes(depth=3) = %q", got)
+	}
+}

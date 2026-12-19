@@ -220,3 +220,53 @@ func TestRegexAppliesAtMinAndMaxDepth(t *testing.T) {
 		t.Fatalf("expected depth 3 to be skipped when MaxDepth=2")
 	}
 }
+
+func TestRegexSelectPlacementsAndADR0003MinDepth(t *testing.T) {
+	supportedPlacements := []int{
+		PlacementMDDisplay,
+		PlacementUserInput,
+		PlacementAIOutput,
+		PlacementSlashCommand,
+		PlacementWorldInfo,
+		PlacementReasoning,
+	}
+	all := []model.RegexScript{
+		{
+			Name:          "all_supported",
+			Scope:         "global",
+			FindRegex:     `/x/g`,
+			ReplaceString: "X",
+			Placement:     supportedPlacements,
+			PromptOnly:    true,
+		},
+		{
+			Name:          "prompt_mindepth_dropped",
+			Scope:         "global",
+			FindRegex:     `/y/g`,
+			ReplaceString: "Y",
+			Placement:     supportedPlacements,
+			PromptOnly:    true,
+			MinDepth:      intPtr(1),
+		},
+		{
+			Name:          "unsupported_placement",
+			Scope:         "global",
+			FindRegex:     `/z/g`,
+			ReplaceString: "Z",
+			Placement:     []int{4, 99, -1},
+			PromptOnly:    true,
+		},
+	}
+
+	for _, p := range supportedPlacements {
+		rules := Select(all, p, true)
+		if len(rules) != 1 || rules[0].Name != "all_supported" {
+			t.Fatalf("placement %d: got %+v, want [all_supported]", p, rules)
+		}
+	}
+	for _, p := range []int{-1, 4, 7, 99} {
+		if rules := Select(all, p, true); len(rules) != 0 {
+			t.Fatalf("unsupported placement %d should return empty, got %+v", p, rules)
+		}
+	}
+}

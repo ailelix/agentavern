@@ -19,6 +19,31 @@ import (
 
 const regexMatchTimeout = 200 * time.Millisecond
 
+// SillyTavern regex placement identifiers supported by Select.
+const (
+	PlacementMDDisplay    = 0
+	PlacementUserInput    = 1
+	PlacementAIOutput     = 2
+	PlacementSlashCommand = 3
+	PlacementWorldInfo    = 5
+	PlacementReasoning    = 6
+)
+
+// IsSupportedPlacement reports whether placement is a supported ST regex placement (0,1,2,3,5,6).
+func IsSupportedPlacement(placement int) bool {
+	switch placement {
+	case PlacementMDDisplay,
+		PlacementUserInput,
+		PlacementAIOutput,
+		PlacementSlashCommand,
+		PlacementWorldInfo,
+		PlacementReasoning:
+		return true
+	default:
+		return false
+	}
+}
+
 var (
 	reMacroChar    = regexp.MustCompile(`(?i)\{\{char\}\}`)
 	reMacroUser    = regexp.MustCompile(`(?i)\{\{user\}\}`)
@@ -284,7 +309,12 @@ func expandReplacement(tpl string, m *regexp2.Match, trimmedMatch string, trims 
 }
 
 // Select filters, orders (global -> preset -> character, then Order), and compiles matching scripts.
+// Only supported ST placements (0,1,2,3,5,6) are matched. Prompt-side rules with MinDepth > 0
+// are skipped to preserve ADR-0003 prefix/history cache stability.
 func Select(all []model.RegexScript, placement int, promptSide bool) []Regex {
+	if !IsSupportedPlacement(placement) {
+		return nil
+	}
 	var filtered []model.RegexScript
 	for _, r := range all {
 		if r.Disabled {
@@ -295,6 +325,9 @@ func Select(all []model.RegexScript, placement int, promptSide bool) []Regex {
 		}
 		if promptSide {
 			if !r.PromptOnly {
+				continue
+			}
+			if r.MinDepth != nil && *r.MinDepth > 0 {
 				continue
 			}
 		} else {

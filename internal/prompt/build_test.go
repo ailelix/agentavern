@@ -1279,3 +1279,223 @@ func TestBuildRealPresetXiajinLyraRegression(t *testing.T) {
 	t.Logf("Xiajin Lyra preset: entries=%d setvarEntries=%d prefixLen=%d tailLen=%d",
 		len(modelEntries), setvarCount, len(built.Prefix), len(built.Tail))
 }
+
+func TestBuildOriginalReplacementSemantics(t *testing.T) {
+	baseBranch := []model.Message{{Role: "user", Content: "hi"}}
+
+	t.Run("system_prompt_replaces_builtin_with_original", func(t *testing.T) {
+		b, err := prompt.Build(prompt.Input{
+			Character: &model.Character{
+				Name:         "Alice",
+				SystemPrompt: "CUSTOM_SYS [ORIG={{original}}]",
+			},
+			Branch: baseBranch,
+		})
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		if !strings.Contains(b.Prefix, "CUSTOM_SYS [ORIG=你是这场角色扮演的叙事者和作者") {
+			t.Fatalf("expected {{original}} to expand builtin prompt, got:\n%s", b.Prefix)
+		}
+		if strings.Count(b.Prefix, "你是这场角色扮演的叙事者和作者") != 1 {
+			t.Fatalf("builtin prompt should appear exactly once inside {{original}}, got:\n%s", b.Prefix)
+		}
+	})
+
+	t.Run("system_prompt_and_phi_replace_preset_main_and_jailbreak", func(t *testing.T) {
+		preset := []model.PresetEntry{
+			{ID: 1, Identifier: "main", Name: "Main", Content: "PRESET_MAIN({{char}})", Enabled: true, Order: 1, Zone: "before"},
+			{ID: 2, Identifier: "chatHistory", Name: "History", Enabled: true, Marker: true, Order: 2, Zone: "before"},
+			{ID: 3, Identifier: "jailbreak", Name: "JB", Content: "PRESET_JB({{user}})", Enabled: true, Order: 3, Zone: "after"},
+		}
+		b, err := prompt.Build(prompt.Input{
+			Character: &model.Character{
+				Name:                    "Alice",
+				SystemPrompt:            "CHAR_MAIN<{{original}}>",
+				PostHistoryInstructions: "CHAR_JB<{{original}}>",
+			},
+			Persona: &model.Persona{Name: "Bob"},
+			Preset:  preset,
+			Branch:  baseBranch,
+		})
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		if !strings.Contains(b.Prefix, "CHAR_MAIN<PRESET_MAIN(Alice)>") {
+			t.Fatalf("expected preset main replaced with {{original}}, got:\n%s", b.Prefix)
+		}
+		if strings.Count(b.Prefix, "PRESET_MAIN(Alice)") != 1 {
+			t.Fatalf("preset main should not be duplicated, got:\n%s", b.Prefix)
+		}
+		if !strings.Contains(b.Tail, "CHAR_JB<PRESET_JB(Bob)>") {
+			t.Fatalf("expected preset jailbreak replaced with {{original}}, got:\n%s", b.Tail)
+		}
+		if strings.Count(b.Tail, "PRESET_JB(Bob)") != 1 {
+			t.Fatalf("preset jailbreak should not be duplicated, got:\n%s", b.Tail)
+		}
+	})
+
+	t.Run("empty_system_prompt_and_phi_fallback_to_preset_and_forbid_overrides", func(t *testing.T) {
+		preset := []model.PresetEntry{
+			{ID: 1, Identifier: "main", Name: "Main", Content: "LOCKED_MAIN", Enabled: true, Order: 1, Zone: "before", ForbidOverrides: true},
+			{ID: 2, Identifier: "chatHistory", Name: "History", Enabled: true, Marker: true, Order: 2, Zone: "before"},
+			{ID: 3, Identifier: "jailbreak", Name: "JB", Content: "FALLBACK_JB", Enabled: true, Order: 3, Zone: "after"},
+		}
+		b, err := prompt.Build(prompt.Input{
+			Character: &model.Character{
+				Name:         "Alice",
+				SystemPrompt: "SHOULD_NOT_OVERRIDE",
+			},
+			Preset: preset,
+			Branch: baseBranch,
+		})
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		if !strings.Contains(b.Prefix, "LOCKED_MAIN") || strings.Contains(b.Prefix, "SHOULD_NOT_OVERRIDE") {
+			t.Fatalf("ForbidOverrides should preserve preset main, got:\n%s", b.Prefix)
+		}
+		if !strings.Contains(b.Tail, "FALLBACK_JB") {
+			t.Fatalf("empty PostHistoryInstructions should fall back to preset jailbreak, got:\n%s", b.Tail)
+		}
+	})
+}
+
+func TestBuildADR0003PrefixStableAndDynamicMacrosInTail(t *testing.T) {
+	now1 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now2 := now1.Add(30 * time.Minute)
+	ch := &model.Character{
+		Name:             "Aria",
+		CreatorNotes:     "StaticNote",
+		FirstMes:         "Hello!",
+		CharacterVersion: "1.0.0",
+	}
+	lore := []model.LoreEntry{
+		{ID: 1, Title: "StaticInfo", Zone: "prefix", Constant: true, Enabled: true, Order: 1, Content: "STATIC_PREFIX v={{charVersion}} ext={{hasExtension::MVU}}"},
+		{ID: 2, Title: "IdleInfo", Zone: "prefix", Constant: true, Enabled: true, Order: 2, Content: "IDLE={{idleDuration}}"},
+		{ID: 3, Title: "ShorthandInfo", Zone: "prefix", Constant: true, Enabled: true, Order: 3, Content: "VAR={{.mood}}"},
+		{ID: 4, Title: "CondInfo", Zone: "prefix", Constant: true, Enabled: true, Order: 4, Content: "{{if {{.flag}}}}COND_TRUE{{else}}COND_FALSE{{/if}}"},
+		{ID: 5, Title: "RenderExcluded", Zone: "prefix", Constant: true, Enabled: true, Order: 5, Content: "@@render_before\nRENDER_MUST_NOT_BE_IN_PROMPT"},
+	}
+
+	buildRound := func(now time.Time, mood, flag string, msgs []model.Message) prompt.Built {
+		r, err := ejs.NewRenderer(ejs.Env{
+			Chat:   map[string]any{"mood": mood, "flag": flag},
+			ChatID: 42,
+			Now:    now,
+		})
+		if err != nil {
+			t.Fatalf("NewRenderer: %v", err)
+		}
+		b, err := prompt.Build(prompt.Input{
+			Character: ch,
+			Lore:      lore,
+			Branch:    msgs,
+			Renderer:  r,
+		})
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		return b
+	}
+
+	m1 := []model.Message{{Role: "user", Content: "Turn 1", CreatedAt: now1.Add(-5 * time.Minute)}}
+	m2 := append(append([]model.Message(nil), m1...),
+		model.Message{Role: "assistant", Content: "Reply 1", CreatedAt: now1},
+		model.Message{Role: "user", Content: "Turn 2", CreatedAt: now2.Add(-12 * time.Minute)},
+	)
+	b1 := buildRound(now1, "calm", "1", m1)
+	b2 := buildRound(now2, "excited", "", m2)
+
+	if b1.Prefix != b2.Prefix {
+		t.Fatalf("ADR-0003 violated: Prefix drifted across rounds:\n1: %q\n2: %q", b1.Prefix, b2.Prefix)
+	}
+	if !strings.Contains(b1.Prefix, "STATIC_PREFIX v=1.0.0 ext=true") {
+		t.Fatalf("expected static macros in Prefix, got:\n%s", b1.Prefix)
+	}
+	for _, leaked := range []string{"IDLE=", "VAR=", "COND_TRUE", "COND_FALSE", "RENDER_MUST_NOT_BE_IN_PROMPT"} {
+		if strings.Contains(b1.Prefix, leaked) || strings.Contains(b2.Prefix, leaked) {
+			t.Fatalf("dynamic/render marker %q leaked into Prefix:\n%s", leaked, b1.Prefix)
+		}
+	}
+	if !strings.Contains(b1.Tail, "IDLE=5m") || !strings.Contains(b1.Tail, "VAR=calm") || !strings.Contains(b1.Tail, "COND_TRUE") {
+		t.Fatalf("expected dynamic macros relocated to Tail (round 1), got:\n%s", b1.Tail)
+	}
+	if !strings.Contains(b2.Tail, "IDLE=12m") || !strings.Contains(b2.Tail, "VAR=excited") || !strings.Contains(b2.Tail, "COND_FALSE") {
+		t.Fatalf("expected dynamic macros relocated to Tail (round 2), got:\n%s", b2.Tail)
+	}
+}
+
+func TestBuildTailInjectSortingAndSkillsLast(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	branch := []model.Message{
+		{Role: "user", Content: "first"},
+		{Role: "assistant", Content: "second"},
+		{Role: "user", Content: "latest"},
+	}
+	b, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Branch:    branch,
+		Lore: []model.LoreEntry{
+			{ID: 1, Title: "@INJECT target=user,index=1,role=system,order=15", Enabled: true, Zone: "search", Content: "FLAT_LORE_15"},
+			{ID: 2, Title: "@INJECT target=user,index=-1,at=after,role=system", Enabled: true, Zone: "search", Content: "EXACT_LATEST_AFTER"},
+		},
+		ScriptInjects: []prompt.ScriptInject{
+			{Role: "system", Content: "IN_CHAT_D2_O1", Position: "in_chat", Depth: 2, Order: 1},
+			{Role: "system", Content: "IN_CHAT_D0_O20", Position: "in_chat", Depth: 0, Order: 20},
+			{Role: "system", Content: "BEFORE_CHAR_O99", Position: "before_char", Depth: 5, Order: 99},
+			{Role: "system", Content: "AFTER_CHAR_O1", Position: "after_char", Depth: 0, Order: 1},
+		},
+		Skills: []model.Skill{
+			{Name: "helper", Description: "Helper skill", Content: "SKILL_BODY_LAST"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	// Verify exact placement on last user message still works.
+	foundExact := false
+	for _, m := range b.Request.Messages {
+		if m.Role == "user" {
+			for _, p := range m.Parts {
+				if p.Text == "EXACT_LATEST_AFTER" {
+					foundExact = true
+				}
+			}
+		}
+	}
+	if !foundExact {
+		t.Fatalf("expected EXACT_LATEST_AFTER on last user message")
+	}
+
+	// Verify deterministic tail ordering: before_char -> after_char -> in_chat(depth 0: lore 15 then script 20) -> in_chat(depth 2) -> skills.
+	order := []string{
+		"BEFORE_CHAR_O99",
+		"AFTER_CHAR_O1",
+		"FLAT_LORE_15",
+		"IN_CHAT_D0_O20",
+		"IN_CHAT_D2_O1",
+		"helper",
+	}
+	prev := -1
+	for _, tok := range order {
+		idx := strings.Index(b.Tail, tok)
+		if idx < 0 {
+			t.Fatalf("missing %q in Tail:\n%s", tok, b.Tail)
+		}
+		if idx <= prev {
+			t.Fatalf("out of order: %q (idx=%d) should appear after prev=%d in Tail:\n%s", tok, idx, prev, b.Tail)
+		}
+		prev = idx
+	}
+
+	// History mid-section must NOT contain any script inject.
+	for i := 0; i < len(b.Request.Messages)-1; i++ {
+		for _, p := range b.Request.Messages[i].Parts {
+			if strings.Contains(p.Text, "IN_CHAT_D2_O1") || strings.Contains(p.Text, "BEFORE_CHAR_O99") {
+				t.Fatalf("script inject leaked into non-tail message[%d]: %q", i, p.Text)
+			}
+		}
+	}
+}

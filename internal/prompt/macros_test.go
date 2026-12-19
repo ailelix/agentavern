@@ -100,3 +100,61 @@ func TestMacroEnvFromMergesRendererAndBranch(t *testing.T) {
 		t.Fatalf("unexpected eval result: %+v", res)
 	}
 }
+
+func TestMacroEnvFromTask5cFields(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	lastMsgAt := now.Add(-15 * time.Minute)
+	ch := &model.Character{
+		Name:             "Aria",
+		CreatorNotes:     "Play nicely",
+		FirstMes:         "Hello traveler!",
+		CharacterVersion: "3.2.1",
+	}
+	st := StaticMacrosFrom(ch, &model.Persona{Name: "Hero"}, "test-model")
+	st.MaxContext = 32768
+	st.MaxPrompt = 28000
+	st.MaxResponse = 4096
+	st.LastGenerationType = "regenerate"
+
+	r, err := ejs.NewRenderer(ejs.Env{
+		Chat:   map[string]any{"profile": map[string]any{"title": "Knight"}, "mood": "calm"},
+		ChatID: 7,
+		Now:    now,
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+	branch := []model.Message{
+		{Role: "assistant", Content: "Hi", CreatedAt: now.Add(-2 * time.Hour)},
+		{Role: "user", Content: "Go", CreatedAt: lastMsgAt},
+	}
+
+	env := MacroEnvFrom(st, branch, r)
+	if env.CharCreatorNotes != "Play nicely" || env.CharFirstMessage != "Hello traveler!" || env.CharVersion != "3.2.1" {
+		t.Fatalf("character v4 fields missing: %+v", env)
+	}
+	if env.MaxContext != 32768 || env.MaxPrompt != 28000 || env.MaxResponse != 4096 || env.LastGenerationType != "regenerate" {
+		t.Fatalf("generation limit/type fields missing: %+v", env)
+	}
+	if !env.LastMessageTime.Equal(lastMsgAt) {
+		t.Fatalf("LastMessageTime = %v, want %v", env.LastMessageTime, lastMsgAt)
+	}
+	for _, ext := range []string{"TavernHelper", "MVU", "ST-Prompt-Template"} {
+		if !env.InstalledExtensions[ext] {
+			t.Fatalf("expected built-in extension %q marked true, got %+v", ext, env.InstalledExtensions)
+		}
+	}
+	if env.ChatVarsRaw["mood"] != "calm" {
+		t.Fatalf("expected ChatVarsRaw populated from renderer, got %+v", env.ChatVarsRaw)
+	}
+
+	eng := macro.New(env)
+	staticRes := eng.Eval("{{charCreatorNotes}}|{{charFirstMessage}}|{{charVersion}}|{{hasExtension::TavernHelper}}|{{hasExtension::MVU}}|{{hasExtension::ST-Prompt-Template}}|{{hasExtension::Unknown}}", macro.EvalOptions{Source: "test"})
+	if staticRes.Volatile || staticRes.Text != "Play nicely|Hello traveler!|3.2.1|true|true|true|false" {
+		t.Fatalf("unexpected static eval: %+v", staticRes)
+	}
+	dynRes := eng.Eval("{{maxContext}}|{{maxPrompt}}|{{maxResponse}}|{{lastGenerationType}}|{{idleDuration}}|{{xbgetvar::profile.title}}|{{.mood}}", macro.EvalOptions{Source: "test"})
+	if !dynRes.Volatile || dynRes.Text != "32768|28000|4096|regenerate|15m|Knight|calm" {
+		t.Fatalf("unexpected dynamic eval: %+v", dynRes)
+	}
+}

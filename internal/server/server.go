@@ -234,6 +234,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.POST("/messages/:id/mvu-commit", s.commitMessageMVU)
 	s.registerCompatFileRoutes(api)
 	s.registerCompatModelsRoutes(api)
+	s.registerPTRoutes(api)
 }
 
 func (s *Server) health(c *gin.Context) {
