@@ -19,6 +19,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/chat"
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/jobs"
+	"github.com/ailelix/AgenTavern/internal/skill"
 	"github.com/ailelix/AgenTavern/internal/store"
 	"github.com/ailelix/AgenTavern/internal/version"
 )
@@ -33,22 +34,24 @@ type Deps struct {
 	Jobs     *jobs.Queue
 	Assets   *assets.Store
 	Log      *slog.Logger
-	Password string
-	SPA      fs.FS
+	Password        string
+	SPA             fs.FS
+	SkillHTTPClient *http.Client
 }
 
 // Server serves the REST/SSE API and embedded Svelte SPA.
 type Server struct {
-	db       *gorm.DB
-	store    *store.Store
-	catalog  *catalog.Service
-	importer *importer.Importer
-	chat     *chat.Service
-	jobs     *jobs.Queue
-	assets   *assets.Store
-	log      *slog.Logger
-	password string
-	spa      fs.FS
+	db          *gorm.DB
+	store       *store.Store
+	catalog     *catalog.Service
+	importer    *importer.Importer
+	chat        *chat.Service
+	jobs        *jobs.Queue
+	assets      *assets.Store
+	log         *slog.Logger
+	password    string
+	spa         fs.FS
+	skillClient *http.Client
 
 	secretMu sync.Mutex
 	secret   []byte
@@ -60,17 +63,22 @@ func New(deps Deps) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
+	skillClient := deps.SkillHTTPClient
+	if skillClient == nil {
+		skillClient = skill.DefaultClient()
+	}
 	return &Server{
-		db:       deps.DB,
-		store:    deps.Store,
-		catalog:  deps.Catalog,
-		importer: deps.Importer,
-		chat:     deps.Chat,
-		jobs:     deps.Jobs,
-		assets:   deps.Assets,
-		log:      log,
-		password: deps.Password,
-		spa:      deps.SPA,
+		db:          deps.DB,
+		store:       deps.Store,
+		catalog:     deps.Catalog,
+		importer:    deps.Importer,
+		chat:        deps.Chat,
+		jobs:        deps.Jobs,
+		assets:      deps.Assets,
+		log:         log,
+		password:    deps.Password,
+		spa:         deps.SPA,
+		skillClient: skillClient,
 	}
 }
 
@@ -192,7 +200,16 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/chats/:id/lorebooks", s.getChatLorebooks)
 	api.PUT("/chats/:id/lorebooks", s.putChatLorebooks)
 	api.POST("/chats/:id/lorebooks/:lorebookId/copy", s.copyChatLorebook)
+	api.GET("/chats/:id/skills", s.getChatSkills)
+	api.PUT("/chats/:id/skills", s.putChatSkills)
 	api.GET("/chats/:id/jobs/events", s.streamChatJobEvents)
+
+	api.GET("/skills", s.listSkills)
+	api.GET("/skills/:id", s.getSkill)
+	api.POST("/skills", s.installSkills)
+	api.PUT("/skills/:id", s.updateSkill)
+	api.DELETE("/skills/:id", s.deleteSkill)
+	api.POST("/skills/:id/refresh", s.refreshSkill)
 
 	api.POST("/messages/:id/select", s.selectMessage)
 	api.POST("/messages/:id/branch", s.branchMessage)

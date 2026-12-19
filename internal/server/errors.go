@@ -21,6 +21,7 @@ const (
 	CodeNoProfile                = "no_profile"
 	CodeSwipeNotLast             = "swipe_not_last"
 	CodeRegenerateNeedsAssistant = "regenerate_needs_assistant"
+	CodeSkillExists              = "skill_exists"
 	CodeUnauthorized             = "unauthorized"
 	CodeInternal                 = "internal"
 )

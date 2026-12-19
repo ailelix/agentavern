@@ -27,6 +27,15 @@ func (s *Store) ListSkills(ctx context.Context) ([]model.Skill, error) {
 	return skills, nil
 }
 
+// ListSkillsWithContent returns all installed skills ordered by ID ascending, including Content.
+func (s *Store) ListSkillsWithContent(ctx context.Context) ([]model.Skill, error) {
+	var skills []model.Skill
+	if err := s.db.WithContext(ctx).Order("id asc").Find(&skills).Error; err != nil {
+		return nil, err
+	}
+	return skills, nil
+}
+
 // GetSkill loads a single skill by ID including its Content.
 func (s *Store) GetSkill(ctx context.Context, id uint64) (*model.Skill, error) {
 	var sk model.Skill
