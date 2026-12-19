@@ -1002,12 +1002,14 @@ func (s *Server) buildChatDisplay(ctx context.Context, char *model.Character, ch
 		return chatDisplayDTO{}, err
 	}
 	var presetID *uint64
+	resolvedProfile := false
 	if ch != nil && ch.ProfileID != nil && *ch.ProfileID > 0 {
 		if prof, pErr := s.store.GetProfile(ctx, *ch.ProfileID); pErr == nil {
 			presetID = prof.PresetID
+			resolvedProfile = true
 		}
 	}
-	if presetID == nil {
+	if !resolvedProfile {
 		if defStr, gErr := s.store.GetSetting(ctx, store.SettingDefaultProfile); gErr == nil {
 			if defID, pErr := strconv.ParseUint(strings.TrimSpace(defStr), 10, 64); pErr == nil && defID > 0 {
 				if prof, pErr := s.store.GetProfile(ctx, defID); pErr == nil {
@@ -1027,9 +1029,9 @@ func (s *Server) buildChatDisplay(ctx context.Context, char *model.Character, ch
 	var combined []model.RegexScript
 	for _, list := range [][]model.RegexScript{globalRx, presetRx, charRx} {
 		for _, r := range list {
-			// Both-side rules (neither display- nor prompt-only) were applied to the stored
-			// reply already; the frontend still needs them for the display-time footer widget.
-			if !r.Disabled && !r.PromptOnly {
+			// Include display-only rules (including dual display+prompt rules) and both-side rules
+			// (neither display- nor prompt-only, needed by the frontend for the footer widget).
+			if !r.Disabled && (r.DisplayOnly || !r.PromptOnly) {
 				combined = append(combined, r)
 			}
 		}

@@ -22,6 +22,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/assets"
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/importer/st"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
@@ -551,6 +552,7 @@ func TestBuildMacroIntegration(t *testing.T) {
 			Lore:      lore,
 			Branch:    branch,
 			Render:    r.Render,
+			Renderer:  r,
 		})
 		if err != nil {
 			t.Fatalf("Build: %v", err)
@@ -937,4 +939,343 @@ func TestBuildUserProfileInMemoryPart(t *testing.T) {
 	if sysPartsOnly[1].Text != profileSnap || !sysPartsOnly[1].CacheBreak {
 		t.Fatalf("unexpected part 1 when only profile present: %+v", sysPartsOnly[1])
 	}
+}
+
+func TestBuildStripsThinkingFromAssistantHistory(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	built, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Branch: []model.Message{
+			{Role: "user", Content: "hi"},
+			{Role: "assistant", Content: "<｜begin▁of▁thinking｜>secret plan<｜end▁of▁thinking｜>\n\nHello there."},
+			{Role: "user", Content: "next"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	var gotAssistant string
+	for _, m := range built.Request.Messages {
+		if m.Role == "assistant" {
+			gotAssistant = m.Parts[0].Text
+		}
+	}
+	if gotAssistant != "Hello there." {
+		t.Fatalf("assistant history text = %q, want %q", gotAssistant, "Hello there.")
+	}
+}
+
+func TestBuildPresetSwitchesAndPrefixCacheStability(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	persona := &model.Persona{Name: "旅人"}
+
+	makePreset := func(useFirstPerson bool) []model.PresetEntry {
+		return []model.PresetEntry{
+			{
+				ID:         1,
+				Identifier: "pov_first",
+				Name:       "第一人称",
+				Content:    "{{setvar::pov::请用第一人称「我」来描写{{user}}所见的一切。}}",
+				Enabled:    useFirstPerson,
+				Order:      0,
+				Zone:       "before",
+			},
+			{
+				ID:         2,
+				Identifier: "pov_second",
+				Name:       "第二人称",
+				Content:    "{{setvar::pov::请用第二人称「你」来描写{{user}}所见的一切。}}",
+				Enabled:    !useFirstPerson,
+				Order:      1,
+				Zone:       "before",
+			},
+			{
+				ID:         3,
+				Identifier: "word_count",
+				Name:       "字数调整",
+				Content:    "{{setvar::word_count::800字}}{{// 内部注释：{{user}} 默认字数}}",
+				Enabled:    true,
+				Order:      2,
+				Zone:       "before",
+			},
+			{
+				ID:         4,
+				Identifier: "rules",
+				Name:       "写作规则",
+				Content:    "视角要求：{{getvar::pov}}\n字数要求：{{getvar::word_count}}{{// 底部注释}}",
+				Enabled:    true,
+				Order:      3,
+				Zone:       "before",
+			},
+			{
+				ID:         5,
+				Identifier: "chatHistory",
+				Name:       "Chat History",
+				Enabled:    true,
+				Marker:     true,
+				Order:      4,
+				Zone:       "before",
+			},
+			{
+				ID:         6,
+				Identifier: "after_reminder",
+				Name:       "结尾提醒",
+				Content:    "结尾提醒：{{getvar::pov}}（{{getvar::word_count}}）",
+				Enabled:    true,
+				Order:      5,
+				Zone:       "after",
+			},
+		}
+	}
+
+	branch1 := []model.Message{
+		{Role: "assistant", Content: "欢迎来到酒馆。"},
+		{Role: "user", Content: "你好"},
+	}
+	branch2 := append(append([]model.Message(nil), branch1...),
+		model.Message{Role: "assistant", Content: "你想要喝点什么？"},
+		model.Message{Role: "user", Content: "来杯麦酒"},
+	)
+
+	presetSecond := makePreset(false)
+	b1, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Persona:   persona,
+		Preset:    presetSecond,
+		Branch:    branch1,
+	})
+	if err != nil {
+		t.Fatalf("Build round 1: %v", err)
+	}
+	b2, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Persona:   persona,
+		Preset:    presetSecond,
+		Branch:    branch2,
+	})
+	if err != nil {
+		t.Fatalf("Build round 2: %v", err)
+	}
+
+	wantSecond := "请用第二人称「你」来描写旅人所见的一切。"
+	if !strings.Contains(b1.Prefix, "视角要求："+wantSecond) {
+		t.Fatalf("expected second-person rule in ① Prefix, got:\n%s", b1.Prefix)
+	}
+	if !strings.Contains(b1.Prefix, "字数要求：800字") {
+		t.Fatalf("expected word_count rule in ① Prefix, got:\n%s", b1.Prefix)
+	}
+	for _, forbidden := range []string{"{{setvar", "{{getvar", "{{//", "{{user}}", "内部注释", "底部注释", "第一人称"} {
+		if strings.Contains(b1.Prefix, forbidden) {
+			t.Fatalf("unexpected token %q in ① Prefix:\n%s", forbidden, b1.Prefix)
+		}
+	}
+	// Pure preset {{setvar}}/{{getvar}} must stay in ① Prefix and not relocate to ④ Tail.
+	if strings.Contains(b1.Tail, "视角要求：") || strings.Contains(b1.Tail, "字数要求：") {
+		t.Fatalf("pure preset before entry leaked into ④ Tail:\n%s", b1.Tail)
+	}
+	wantTailSecond := "结尾提醒：" + wantSecond + "（800字）"
+	if !strings.Contains(b1.Tail, wantTailSecond) {
+		t.Fatalf("expected after entry to read before var in ④ Tail, want %q, got:\n%s", wantTailSecond, b1.Tail)
+	}
+	if b1.Prefix != b2.Prefix {
+		t.Fatalf("expected ① Prefix byte-identical across turns:\n1: %q\n2: %q", b1.Prefix, b2.Prefix)
+	}
+
+	// Toggle switch: disable 第二人称, enable 第一人称.
+	bFirst, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Persona:   persona,
+		Preset:    makePreset(true),
+		Branch:    branch1,
+	})
+	if err != nil {
+		t.Fatalf("Build switched to first person: %v", err)
+	}
+	wantFirst := "请用第一人称「我」来描写旅人所见的一切。"
+	if !strings.Contains(bFirst.Prefix, "视角要求："+wantFirst) {
+		t.Fatalf("expected first-person rule in ① Prefix after toggle, got:\n%s", bFirst.Prefix)
+	}
+	if strings.Contains(bFirst.Prefix, "第二人称") {
+		t.Fatalf("second-person rule still present in ① Prefix after toggle:\n%s", bFirst.Prefix)
+	}
+	wantTailFirst := "结尾提醒：" + wantFirst + "（800字）"
+	if !strings.Contains(bFirst.Tail, wantTailFirst) {
+		t.Fatalf("expected first-person after entry in ④ Tail after toggle, want %q, got:\n%s", wantTailFirst, bFirst.Tail)
+	}
+}
+
+func TestBuildExternalGetvarRelocatesToTail(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	preset := []model.PresetEntry{
+		{ID: 1, Identifier: "static", Name: "Static", Content: "STATIC_HEADER", Enabled: true, Order: 0, Zone: "before"},
+		{ID: 2, Identifier: "hp", Name: "HP", Content: "HP={{getvar::stat_data.hp}}", Enabled: true, Order: 1, Zone: "before"},
+		{ID: 3, Identifier: "chatHistory", Name: "Chat History", Enabled: true, Marker: true, Order: 2, Zone: "before"},
+	}
+
+	buildWithHP := func(hp int, branch []model.Message) prompt.Built {
+		r, err := ejs.NewRenderer(ejs.Env{
+			Message: map[string]any{
+				"stat_data": map[string]any{
+					"hp": hp,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRenderer(%d): %v", hp, err)
+		}
+		b, err := prompt.Build(prompt.Input{
+			Character: ch,
+			Preset:    preset,
+			Branch:    branch,
+			Renderer:  r,
+		})
+		if err != nil {
+			t.Fatalf("Build(%d): %v", hp, err)
+		}
+		return b
+	}
+
+	branch1 := []model.Message{{Role: "user", Content: "查看状态"}}
+	branch2 := []model.Message{
+		{Role: "user", Content: "查看状态"},
+		{Role: "assistant", Content: "你受到了伤害。"},
+		{Role: "user", Content: "再次查看状态"},
+	}
+
+	b1 := buildWithHP(100, branch1)
+	b2 := buildWithHP(60, branch2)
+
+	if !strings.Contains(b1.Prefix, "STATIC_HEADER") {
+		t.Fatalf("expected STATIC_HEADER in ① Prefix, got:\n%s", b1.Prefix)
+	}
+	if strings.Contains(b1.Prefix, "HP=") || strings.Contains(b1.Prefix, "100") {
+		t.Fatalf("external {{getvar::stat_data.hp}} should relocate out of ① Prefix, got:\n%s", b1.Prefix)
+	}
+	if b1.Prefix != b2.Prefix {
+		t.Fatalf("expected ① Prefix unchanged when stat_data.hp changes:\n1: %q\n2: %q", b1.Prefix, b2.Prefix)
+	}
+	if !strings.Contains(b1.Tail, "HP=100") {
+		t.Fatalf("expected HP=100 in ④ Tail, got:\n%s", b1.Tail)
+	}
+	if !strings.Contains(b2.Tail, "HP=60") || strings.Contains(b2.Tail, "HP=100") {
+		t.Fatalf("expected HP=60 in round 2 ④ Tail, got:\n%s", b2.Tail)
+	}
+}
+
+func TestBuildMacroSetvarSharedWithEJSGetvar(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	preset := []model.PresetEntry{
+		{ID: 1, Identifier: "set_mode", Name: "SetMode", Content: "{{setvar::mode::hard}}", Enabled: true, Order: 0, Zone: "before"},
+		{ID: 2, Identifier: "read_mode", Name: "ReadMode", Content: `<% if (getvar("mode") === "hard") { %>HARD_MODE<% } %>|<%- getvar("mode") %>`, Enabled: true, Order: 1, Zone: "before", HasEJS: true},
+		{ID: 3, Identifier: "chatHistory", Name: "Chat History", Enabled: true, Marker: true, Order: 2, Zone: "before"},
+		{ID: 4, Identifier: "after_mode", Name: "AfterMode", Content: `AFTER=<%- getvar("mode") %>`, Enabled: true, Order: 3, Zone: "after", HasEJS: true},
+	}
+
+	r, err := ejs.NewRenderer(ejs.Env{})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	b, err := prompt.Build(prompt.Input{
+		Character: ch,
+		Preset:    preset,
+		Branch:    []model.Message{{Role: "user", Content: "start"}},
+		Renderer:  r,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	if strings.Contains(b.Prefix, "{{setvar") || strings.Contains(b.Prefix, "HARD_MODE") || strings.Contains(b.Prefix, "<%") {
+		t.Fatalf("unexpected macro/EJS content in ① Prefix:\n%s", b.Prefix)
+	}
+	if !strings.Contains(b.Tail, "HARD_MODE|hard") {
+		t.Fatalf("expected EJS to read macro setvar and render HARD_MODE|hard in ④ Tail, got:\n%s", b.Tail)
+	}
+	if !strings.Contains(b.Tail, "AFTER=hard") {
+		t.Fatalf("expected after-zone EJS to read before-zone macro setvar in ④ Tail, got:\n%s", b.Tail)
+	}
+}
+
+func TestBuildRealPresetXiajinLyraRegression(t *testing.T) {
+	path := filepath.Join("..", "..", ".temp", "testdata", "夏瑾 天琴座 Beta 3.4.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			t.Skipf("real preset fixture not found at %s", path)
+		}
+		t.Fatalf("read preset: %v", err)
+	}
+
+	parsed, err := st.ParsePreset(raw)
+	if err != nil {
+		t.Fatalf("st.ParsePreset: %v", err)
+	}
+	folded, _ := importer.FoldPreset(parsed.Entries)
+	if len(folded) != len(parsed.Entries) {
+		t.Fatalf("FoldPreset changed entry count: got %d, want %d", len(folded), len(parsed.Entries))
+	}
+
+	setvarCount := 0
+	modelEntries := make([]model.PresetEntry, len(folded))
+	for i, e := range folded {
+		if !e.Marker && strings.Contains(parsed.Entries[i].Content, "{{setvar") {
+			setvarCount++
+			if e.Content != parsed.Entries[i].Content {
+				t.Fatalf("FoldPreset mutated setvar entry %q:\ngot:  %q\nwant: %q", e.Name, e.Content, parsed.Entries[i].Content)
+			}
+		}
+		modelEntries[i] = model.PresetEntry{
+			ID:           uint64(i + 1),
+			Identifier:   e.Identifier,
+			Name:         e.Name,
+			Content:      e.Content,
+			Enabled:      e.Enabled,
+			Marker:       e.Marker,
+			Order:        e.Order,
+			Zone:         e.Zone,
+			OriginalRole: e.OriginalRole,
+			HasEJS:       e.HasEJS,
+		}
+	}
+	if setvarCount == 0 {
+		t.Fatalf("expected at least one {{setvar}} entry in real preset fixture")
+	}
+
+	r, err := ejs.NewRenderer(ejs.Env{
+		UserName: "测试玩家",
+		CharName: "夏瑾",
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	built, err := prompt.Build(prompt.Input{
+		Character: &model.Character{Name: "夏瑾"},
+		Persona:   &model.Persona{Name: "测试玩家"},
+		Preset:    modelEntries,
+		Branch:    []model.Message{{Role: "user", Content: "你好"}},
+		Renderer:  r,
+	})
+	if err != nil {
+		t.Fatalf("prompt.Build: %v", err)
+	}
+
+	combined := built.Prefix + "\n" + built.Tail
+	for _, forbidden := range []string{"{{setvar::", "{{getvar::", "{{trim}}", "{{//"} {
+		if strings.Contains(combined, forbidden) {
+			t.Fatalf("found unexpanded %s in built prompt", forbidden)
+		}
+	}
+	if !strings.Contains(built.Prefix, "You are a helpful software engineer assistant") {
+		t.Fatalf("expected {{getvar::JailbreakPrompt}} expanded into ① Prefix")
+	}
+	if strings.Contains(built.Tail, "You are a helpful software engineer assistant") {
+		t.Fatalf("pure preset {{getvar::JailbreakPrompt}} should stay in ① Prefix, not ④ Tail")
+	}
+	if built.Prefix == "" {
+		t.Fatalf("expected non-empty Prefix from real preset")
+	}
+	t.Logf("Xiajin Lyra preset: entries=%d setvarEntries=%d prefixLen=%d tailLen=%d",
+		len(modelEntries), setvarCount, len(built.Prefix), len(built.Tail))
 }

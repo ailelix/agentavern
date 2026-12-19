@@ -5,7 +5,8 @@ import {
 	applyDisplayRegexes,
 	applyFooterWidgetRegexes,
 	applySingleRegex,
-	stripEJSTags
+	stripEJSTags,
+	stripThinkingTags
 } from './regex.ts';
 import { extractIframeBlocks } from './split.ts';
 
@@ -174,4 +175,41 @@ test('footer widget: both-side rules render it, display- and prompt-only rules d
 	const displayOnly = makeRule({ ...both, display_only: true });
 	const promptOnly = makeRule({ ...both, prompt_only: true });
 	assert.equal(applyFooterWidgetRegexes([displayOnly, promptOnly], widget, 0, macros), widget);
+});
+
+test('stripThinkingTags hides inline thinking tags while preserving code, comments, and custom tags', () => {
+	assert.equal(
+		stripThinkingTags('<｜begin▁of▁thinking｜>先想一下\n好了<｜end▁of▁thinking｜>\n\n正文开始。'),
+		'正文开始。'
+	);
+	assert.equal(
+		stripThinkingTags('<|begin_of_thinking|>plan<|end_of_thinking|>\nHello'),
+		'Hello'
+	);
+	assert.equal(
+		stripThinkingTags('<think>a</think>\n<thinking>b</thinking>\n<thought>c</thought>\n<seed:think>d</seed:think>\nVisible'),
+		'Visible'
+	);
+	// Dangling closing tag (prefill)
+	assert.equal(
+		stripThinkingTags('思考过程<｜end▁of▁thinking｜>\n\n正文'),
+		'正文'
+	);
+	// Unclosed opening tag
+	assert.equal(stripThinkingTags('<｜begin▁of▁thinking｜>截断的思考'), '');
+	assert.equal(stripThinkingTags('正文\n<think>尾部思考'), '正文\n');
+	// Preserve custom tags, HTML comments, inline and fenced code
+	const preserved =
+		'<think_nya>小猫思考</think_nya>\n<!-- </think> -->\n`<｜begin▁of▁thinking｜>inline`\n```\n<think>fence</think>\n```\n正文';
+	assert.equal(stripThinkingTags(preserved), preserved);
+});
+
+test('applyDisplayRegexes executes dual display_only + prompt_only rules', () => {
+	const dual = makeRule({
+		find_regex: '/noise/g',
+		replace_string: '',
+		display_only: true,
+		prompt_only: true
+	});
+	assert.equal(applyDisplayRegexes([dual], 'hello noise world', 'assistant', 0, macros), 'hello  world');
 });

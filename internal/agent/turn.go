@@ -579,6 +579,15 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 		if text == "" {
 			text = cur.text.String()
 		}
+		cleanText, extraReason := llm.StripThinking(text)
+		text = cleanText
+		if extraReason != "" {
+			if reasoningBuf.Len() > 0 {
+				reasoningBuf.WriteString("\n\n")
+			}
+			reasoningBuf.WriteString(extraReason)
+			emit(Event{Kind: "reasoning", Step: opts.stepOffset + step, Text: extraReason})
+		}
 		toolNames, calls := buildCallSummaries(cur.calls, cur.results)
 		out.summaries = append(out.summaries, stepSummary{
 			Step:         opts.stepOffset + step,

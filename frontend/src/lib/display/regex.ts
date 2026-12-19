@@ -42,6 +42,214 @@ export function stripEJSTags(text: string): string {
 	return out.replace(/\u0000EJSCODE(\d+)\u0000/g, (_m, i: string) => saved[Number(i)] ?? '');
 }
 
+interface ThinkPairDef {
+	opens?: string[];
+	closes?: string[];
+	htmlTag?: string;
+}
+
+const THINK_PAIRS: ThinkPairDef[] = [
+	{
+		opens: [
+			'<｜begin▁of▁thinking｜>',
+			'<|begin▁of▁thinking|>',
+			'<｜begin_of_thinking｜>',
+			'<|begin_of_thinking|>'
+		],
+		closes: [
+			'<｜end▁of▁thinking｜>',
+			'<|end▁of▁thinking|>',
+			'<｜end_of_thinking｜>',
+			'<|end_of_thinking|>'
+		]
+	},
+	{ htmlTag: 'think' },
+	{ htmlTag: 'thinking' },
+	{ htmlTag: 'thought' },
+	{ opens: ['<seed:think>'], closes: ['</seed:think>'] }
+];
+
+const MAX_ATTR_TAG_LEN = 128;
+
+function matchOpenThinkTagAt(s: string, pos: number): { len: number; pair: ThinkPairDef } | null {
+	for (const pair of THINK_PAIRS) {
+		if (pair.htmlTag) {
+			const prefix = `<${pair.htmlTag}`;
+			if (s.slice(pos, pos + prefix.length).toLowerCase() !== prefix) continue;
+			const afterIdx = pos + prefix.length;
+			if (afterIdx >= s.length) continue;
+			const next = s[afterIdx];
+			if (next === '>') {
+				return { len: prefix.length + 1, pair };
+			}
+			if (next !== ' ' && next !== '\t' && next !== '\r' && next !== '\n') continue;
+			const limit = Math.min(s.length, pos + MAX_ATTR_TAG_LEN);
+			for (let k = afterIdx + 1; k < limit; k++) {
+				if (s[k] === '<') break;
+				if (s[k] === '>') {
+					return { len: k - pos + 1, pair };
+				}
+			}
+			continue;
+		}
+		for (const open of pair.opens ?? []) {
+			if (s.slice(pos, pos + open.length).toLowerCase() === open.toLowerCase()) {
+				return { len: open.length, pair };
+			}
+		}
+	}
+	return null;
+}
+
+function matchCloseThinkTagAt(s: string, pos: number, pair: ThinkPairDef): number {
+	if (pair.htmlTag) {
+		const target = `</${pair.htmlTag}>`;
+		if (s.slice(pos, pos + target.length).toLowerCase() === target) {
+			return target.length;
+		}
+		return 0;
+	}
+	for (const cl of pair.closes ?? []) {
+		if (s.slice(pos, pos + cl.length).toLowerCase() === cl.toLowerCase()) {
+			return cl.length;
+		}
+	}
+	return 0;
+}
+
+function matchAnyCloseThinkTagAt(s: string, pos: number): number {
+	for (const pair of THINK_PAIRS) {
+		const n = matchCloseThinkTagAt(s, pos, pair);
+		if (n > 0) return n;
+	}
+	return 0;
+}
+
+function findCloseThinkTag(s: string, from: number, pair: ThinkPairDef): { pos: number; len: number } | null {
+	let pos = from;
+	while (pos < s.length) {
+		const lt = s.indexOf('<', pos);
+		if (lt < 0) return null;
+		const len = matchCloseThinkTagAt(s, lt, pair);
+		if (len > 0) return { pos: lt, len };
+		pos = lt + 1;
+	}
+	return null;
+}
+
+function scanFencedCodeEnd(s: string, lineStart: number): number {
+	const n = s.length;
+	let j = lineStart;
+	while (j < n && (s[j] === ' ' || s[j] === '\t')) j++;
+	if (!s.startsWith('```', j)) return -1;
+	const nl = s.indexOf('\n', j + 3);
+	if (nl < 0) return -1;
+	let pos = nl + 1;
+	while (pos < n) {
+		let k = pos;
+		while (k < n && (s[k] === ' ' || s[k] === '\t')) k++;
+		if (s.startsWith('```', k)) {
+			const endOfLine = s.indexOf('\n', k + 3);
+			const restEnd = endOfLine < 0 ? n : endOfLine;
+			if (s.slice(k + 3, restEnd).trim() === '') {
+				return endOfLine < 0 ? n : endOfLine + 1;
+			}
+		}
+		const nextNL = s.indexOf('\n', pos);
+		if (nextNL < 0) break;
+		pos = nextNL + 1;
+	}
+	return n;
+}
+
+/**
+ * Strip inline chain-of-thought blocks (`<｜begin▁of▁thinking｜>...<｜end▁of▁thinking｜>`,
+ * `<think>...</think>`, `<thinking>...</thinking>`, `<thought>...</thought>`, `<seed:think>...</seed:think>`,
+ * unclosed trailing blocks, and dangling closing tags) outside code blocks and HTML comments.
+ */
+export function stripThinkingTags(text: string): string {
+	if (!text || !text.includes('<')) return text;
+
+	let out = '';
+	const skipAfterClose = (idx: number): number => {
+		if (out.trim() === '') {
+			out = '';
+			while (
+				idx < text.length &&
+				(text[idx] === ' ' || text[idx] === '\t' || text[idx] === '\r' || text[idx] === '\n')
+			) {
+				idx++;
+			}
+			return idx;
+		}
+		if (out.endsWith('\n')) {
+			while (idx < text.length && (text[idx] === '\r' || text[idx] === '\n')) {
+				idx++;
+			}
+		}
+		return idx;
+	};
+
+	const n = text.length;
+	let i = 0;
+	while (i < n) {
+		if (i === 0 || text[i - 1] === '\n') {
+			const fenceEnd = scanFencedCodeEnd(text, i);
+			if (fenceEnd >= 0) {
+				out += text.slice(i, fenceEnd);
+				i = fenceEnd;
+				continue;
+			}
+		}
+
+		if (text[i] === '`') {
+			const endTick = text.indexOf('`', i + 1);
+			const nlIdx = text.indexOf('\n', i + 1);
+			if (endTick >= 0 && (nlIdx < 0 || endTick < nlIdx)) {
+				out += text.slice(i, endTick + 1);
+				i = endTick + 1;
+				continue;
+			}
+		}
+
+		if (text.startsWith('<!--', i)) {
+			const closeIdx = text.indexOf('-->', i + 4);
+			if (closeIdx >= 0) {
+				out += text.slice(i, closeIdx + 3);
+				i = closeIdx + 3;
+				continue;
+			}
+		}
+
+		if (text[i] === '<') {
+			const open = matchOpenThinkTagAt(text, i);
+			if (open) {
+				const bodyStart = i + open.len;
+				const cl = findCloseThinkTag(text, bodyStart, open.pair);
+				if (cl) {
+					i = skipAfterClose(cl.pos + cl.len);
+					continue;
+				}
+				// Unclosed thinking block extends to end of text.
+				break;
+			}
+
+			const closeLen = matchAnyCloseThinkTagAt(text, i);
+			if (closeLen > 0) {
+				// Dangling closing tag (e.g. from prefill): drop everything before and including it.
+				out = '';
+				i = skipAfterClose(i + closeLen);
+				continue;
+			}
+		}
+
+		out += text[i];
+		i++;
+	}
+
+	return out;
+}
+
 function escapeRegExp(s: string): string {
 	return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

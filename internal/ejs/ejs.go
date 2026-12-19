@@ -63,10 +63,36 @@ type renderBudget struct {
 type Renderer struct {
 	mu        sync.Mutex
 	vm        *goja.Runtime
+	env       Env
 	log       *slog.Logger
 	loggedSet bool
 	errCount  atomic.Int64
 	budget    *renderBudget
+}
+
+func cloneEnv(env Env) Env {
+	out := env
+	out.Message = cloneAnyMap(env.Message)
+	out.Chat = cloneAnyMap(env.Chat)
+	out.Character = cloneAnyMap(env.Character)
+	out.Global = cloneAnyMap(env.Global)
+	out.Initial = cloneAnyMap(env.Initial)
+	if env.Messages != nil {
+		out.Messages = make([]EnvMessage, len(env.Messages))
+		copy(out.Messages, env.Messages)
+	}
+	return out
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // NewRenderer creates a Renderer preloaded with lodash 4.17.21 and PT/macro helpers.
@@ -79,6 +105,7 @@ func NewRenderer(env Env) (*Renderer, error) {
 
 	r := &Renderer{
 		vm:  vm,
+		env: cloneEnv(env),
 		log: slog.Default(),
 	}
 
@@ -192,6 +219,41 @@ func NewRenderer(env Env) (*Renderer, error) {
 	}
 
 	return r, nil
+}
+
+// Env returns a copy of the Env snapshot supplied to NewRenderer.
+// When r is nil, it returns the zero Env.
+func (r *Renderer) Env() Env {
+	if r == nil {
+		return Env{}
+	}
+	return cloneEnv(r.env)
+}
+
+// SetLocalVars injects local variables produced by preset {{setvar}} macros into the
+// JS runtime's fallback table (__macroLocal). They are consulted by getvar(key, opts)
+// only when no explicit scope is provided and the key is absent from primary scopes.
+func (r *Renderer) SetLocalVars(vars map[string]string) error {
+	if r == nil || r.vm == nil {
+		return errors.New("ejs: nil renderer")
+	}
+	var raw []byte
+	var err error
+	if len(vars) == 0 {
+		raw = []byte("{}")
+	} else {
+		raw, err = json.Marshal(vars)
+		if err != nil {
+			return fmt.Errorf("ejs: marshal macro local vars: %w", err)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.vm.Set("__macroLocalJSON", string(raw)); err != nil {
+		return err
+	}
+	_, err = r.vm.RunString("var __macroLocal = JSON.parse(__macroLocalJSON);")
+	return err
 }
 
 // SetGlobal registers a Go value or function on the renderer's global JS object during setup.
@@ -536,6 +598,7 @@ var __character = JSON.parse(__charJSON);
 var __global = JSON.parse(__globalJSON);
 var __initial = JSON.parse(__initialJSON);
 var __rawMessages = JSON.parse(__messagesJSON);
+var __macroLocal = {};
 var __MISSING = {};
 
 var variables = _.merge({}, __global, __character, __chat, __message);
@@ -707,6 +770,9 @@ function getvar(key, opts) {
 	var val = _.get(ns, key, __MISSING);
 	if (val !== __MISSING) {
 		return o.clone ? _.cloneDeep(val) : val;
+	}
+	if (!o.scope && Object.prototype.hasOwnProperty.call(__macroLocal, key)) {
+		return __macroLocal[key];
 	}
 	if ('defaults' in o) {
 		return o.defaults;

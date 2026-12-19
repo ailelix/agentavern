@@ -49,6 +49,7 @@ func ApplyMacros(text string, m Macros) string {
 // Regex is a compiled SillyTavern regex script.
 type Regex struct {
 	Name            string
+	MinDepth        *int
 	MaxDepth        *int
 	pattern         string
 	opts            regexp2.RegexOptions
@@ -89,6 +90,7 @@ func CompileRegex(script model.RegexScript) (Regex, bool) {
 
 	r := Regex{
 		Name:            script.Name,
+		MinDepth:        script.MinDepth,
 		MaxDepth:        script.MaxDepth,
 		pattern:         pattern,
 		opts:            opts,
@@ -172,10 +174,13 @@ func parseFindRegex(raw string) (pattern, flags string) {
 
 // AppliesAtDepth reports whether this rule applies to a message at depth (0 = latest).
 func (r *Regex) AppliesAtDepth(depth int) bool {
-	if r.MaxDepth == nil {
-		return true
+	if r.MinDepth != nil && depth < *r.MinDepth {
+		return false
 	}
-	return depth <= *r.MaxDepth
+	if r.MaxDepth != nil && depth > *r.MaxDepth {
+		return false
+	}
+	return true
 }
 
 // Apply executes the regex replacement against text using macros for substitution.

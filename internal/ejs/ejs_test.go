@@ -374,3 +374,152 @@ func TestPTGetChatMessagesDefineAsyncAndMissingFunc(t *testing.T) {
 		t.Fatalf("expected ReferenceError mentioning getpreset, got err=%v errCount=%d", err, r.ErrorCount())
 	}
 }
+
+func TestRendererEnvCopyAndNilSafety(t *testing.T) {
+	var nilR *Renderer
+	zeroEnv := nilR.Env()
+	if zeroEnv.ChatID != 0 || len(zeroEnv.Messages) != 0 || zeroEnv.Message != nil {
+		t.Fatalf("expected zero Env from nil renderer, got %+v", zeroEnv)
+	}
+	if err := nilR.SetLocalVars(map[string]string{"a": "1"}); err == nil {
+		t.Fatalf("expected error from nil Renderer.SetLocalVars")
+	}
+
+	orig := Env{
+		Message:   map[string]any{"hp": 10},
+		Chat:      map[string]any{"tone": "warm"},
+		Character: map[string]any{"mood": "calm"},
+		Global:    map[string]any{"theme": "dark"},
+		Initial:   map[string]any{"level": 1},
+		Messages:  []EnvMessage{{Role: "user", Content: "hello"}},
+		ChatID:    42,
+		Now:       time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC),
+		UserName:  "Alice",
+		CharName:  "Bob",
+	}
+	r, err := NewRenderer(orig)
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	// Mutating original maps/slices after NewRenderer does not affect r.Env().
+	orig.Message["hp"] = 999
+	orig.Messages[0].Content = "mutated"
+
+	got := r.Env()
+	if got.Message["hp"] != 10 || got.Chat["tone"] != "warm" || got.Character["mood"] != "calm" ||
+		got.Global["theme"] != "dark" || got.Initial["level"] != 1 ||
+		got.ChatID != 42 || got.UserName != "Alice" || got.CharName != "Bob" ||
+		len(got.Messages) != 1 || got.Messages[0].Content != "hello" {
+		t.Fatalf("unexpected Env copy: %+v", got)
+	}
+
+	// Mutating the returned copy does not affect subsequent r.Env() calls.
+	got.Chat["tone"] = "cold"
+	got.Messages[0].Content = "changed"
+	again := r.Env()
+	if again.Chat["tone"] != "warm" || again.Messages[0].Content != "hello" {
+		t.Fatalf("r.Env() was mutated through returned copy: %+v", again)
+	}
+}
+
+func TestSetLocalVarsFallbackPrecedenceAndDefaults(t *testing.T) {
+	r, err := NewRenderer(Env{
+		Message: map[string]any{
+			"stat_data": map[string]any{"hp": 80},
+			"msg_key":   "from_message",
+		},
+		Chat: map[string]any{
+			"chat_key": "from_chat",
+		},
+		Character: map[string]any{
+			"char_key": "from_character",
+		},
+		Global: map[string]any{
+			"global_key": "from_global",
+		},
+		Initial: map[string]any{
+			"init_key": "from_initial",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+
+	if err := r.SetLocalVars(map[string]string{
+		"only_macro":  "macro_val",
+		"empty_macro": "",
+		"dotted.key":  "dot_val",
+		"msg_key":     "macro_should_lose_msg",
+		"chat_key":    "macro_should_lose_chat",
+		"char_key":    "macro_should_lose_char",
+		"global_key":  "macro_should_lose_global",
+		"init_key":    "macro_init",
+	}); err != nil {
+		t.Fatalf("SetLocalVars: %v", err)
+	}
+
+	tpl := strings.Join([]string{
+		`<%- getvar("only_macro") %>`,
+		`<%- getvar("only_macro", {defaults: "fb"}) %>`,
+		`<%- JSON.stringify(getvar("empty_macro", {defaults: "fb"})) %>`,
+		`<%- getvar("dotted.key") %>`,
+		`<%- getvar("missing", {defaults: "fb"}) %>`,
+		`<%- getvar("msg_key") %>`,
+		`<%- getvar("chat_key") %>`,
+		`<%- getvar("char_key") %>`,
+		`<%- getvar("global_key") %>`,
+		`<%- getvar("init_key", "initial") %>`,
+		`<%- String(getvar("only_macro", "message")) %>`,
+		`<%- String(getvar("only_macro", "chat")) %>`,
+		`<%- String(getvar("only_macro", "global")) %>`,
+		`<%- String(getvar("only_macro", "cache")) %>`,
+		`<%- String(variables.only_macro) %>`,
+		`<%- String(getvar("stat_data").only_macro) %>`,
+		`<%- getvar("stat_data.hp") %>`,
+	}, "|")
+
+	got, err := r.Render(tpl)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	want := strings.Join([]string{
+		"macro_val",
+		"macro_val",
+		`""`,
+		"dot_val",
+		"fb",
+		"from_message",
+		"from_chat",
+		"from_character",
+		"from_global",
+		"from_initial",
+		"undefined",
+		"undefined",
+		"undefined",
+		"undefined",
+		"undefined",
+		"undefined",
+		"80",
+	}, "|")
+	if got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+
+	// Updating SetLocalVars replaces previous values, and nil clears them.
+	if err := r.SetLocalVars(map[string]string{"only_macro": "updated"}); err != nil {
+		t.Fatalf("SetLocalVars update: %v", err)
+	}
+	out2, err := r.Render(`<%- getvar("only_macro") %>|<%- getvar("dotted.key", {defaults: "cleared"}) %>`)
+	if err != nil || out2 != "updated|cleared" {
+		t.Fatalf("after update: out=%q err=%v", out2, err)
+	}
+
+	if err := r.SetLocalVars(nil); err != nil {
+		t.Fatalf("SetLocalVars nil: %v", err)
+	}
+	out3, err := r.Render(`<%- getvar("only_macro", {defaults: "none"}) %>`)
+	if err != nil || out3 != "none" {
+		t.Fatalf("after nil clear: out=%q err=%v", out3, err)
+	}
+}

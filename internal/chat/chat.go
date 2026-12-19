@@ -19,6 +19,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/jobs"
 	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/macro"
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
@@ -569,23 +570,64 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 }
 
 // renderGreeting evaluates a greeting's dynamic macros and EJS against its initial state.
+// Static macros such as {{user}}/{{char}} are preserved verbatim for display-time substitution.
 // A failed EJS render yields an empty greeting rather than leaking template code.
 func (s *Service) renderGreeting(ctx context.Context, ch *model.Character, chatID uint64, userName string, idx int, text string, initStateData *state.OrderedValue) string {
-	rewritten := prompt.ExpandDynamicMacros(text, "char:greeting")
-	if !strings.Contains(rewritten, "<%") {
-		// Dynamic macros expand to EJS; with none of either the greeting is stored verbatim.
+	hasMacro := strings.Contains(text, "{{")
+	hasEJSTag := strings.Contains(text, "<%")
+	if !hasMacro && !hasEJSTag {
 		return text
 	}
-	renderer, _, err := s.buildRenderer(ctx, ch.ID, chatID, userName, ch.Name, initStateData, nil)
+
+	vars, err := s.loadVarsEnv(ctx, ch.ID, chatID, initStateData)
+	if err != nil {
+		s.log.Warn("load greeting macro vars failed", "chat_id", chatID, "err", err)
+		if hasEJSTag {
+			return ""
+		}
+		vars = macro.Vars{}
+	}
+
+	now := time.Now()
+	eng := macro.New(macro.Env{
+		ChatID: chatID,
+		Now:    now,
+		Vars:   vars,
+	})
+	res := eng.Eval(text, macro.EvalOptions{
+		Source:      "char:greeting",
+		DynamicOnly: true,
+	})
+	if !strings.Contains(res.Text, "<%") {
+		return res.Text
+	}
+
+	renderer, err := ejs.NewRenderer(ejs.Env{
+		Message:   vars.Message,
+		Chat:      vars.Chat,
+		Character: vars.Character,
+		Global:    vars.Global,
+		Initial:   vars.Initial,
+		ChatID:    chatID,
+		Now:       now,
+		UserName:  userName,
+		CharName:  ch.Name,
+	})
 	if err != nil {
 		s.log.Warn("init greeting ejs renderer failed", "chat_id", chatID, "err", err)
 		return ""
 	}
+	if locals := eng.LocalVars(); len(locals) > 0 {
+		if err := renderer.SetLocalVars(locals); err != nil {
+			s.log.Warn("sync greeting macro local vars failed", "chat_id", chatID, "err", err)
+		}
+	}
 	if lore, lbBooks, _ := s.store.ChatLoreEntries(ctx, chatID); len(lore) > 0 {
 		rt := prompt.NewPTRuntime(renderer, lbBooks, lore, prompt.StaticMacros{Char: ch.Name, User: userName})
+		rt.SetMacroEngine(eng)
 		rt.RunPreload()
 	}
-	rendered, err := renderer.Render(rewritten)
+	rendered, err := renderer.Render(res.Text)
 	if err != nil {
 		s.log.Warn("render greeting ejs failed", "chat_id", chatID, "greeting", idx, "err", err)
 		return ""
@@ -1422,18 +1464,18 @@ func (s *Service) persistStickyInjects(ctx context.Context, chatID uint64, stick
 	}
 }
 
-func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, userName, charName string, stateData *state.OrderedValue, branch []model.Message) (*ejs.Renderer, map[string]any, error) {
+func (s *Service) loadVarsEnv(ctx context.Context, charID, chatID uint64, stateData *state.OrderedValue) (macro.Vars, error) {
 	chatVars, err := s.loadVarsMap(ctx, "chat", chatID)
 	if err != nil {
-		return nil, nil, err
+		return macro.Vars{}, err
 	}
 	charVars, err := s.loadVarsMap(ctx, "character", charID)
 	if err != nil {
-		return nil, nil, err
+		return macro.Vars{}, err
 	}
 	globalVars, err := s.loadVarsMap(ctx, "global", 0)
 	if err != nil {
-		return nil, nil, err
+		return macro.Vars{}, err
 	}
 
 	var initialVars map[string]any
@@ -1444,6 +1486,21 @@ func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, user
 	msgEnv := make(map[string]any)
 	if stateData != nil {
 		msgEnv["stat_data"] = stateData
+	}
+
+	return macro.Vars{
+		Message:   msgEnv,
+		Chat:      chatVars,
+		Character: charVars,
+		Global:    globalVars,
+		Initial:   initialVars,
+	}, nil
+}
+
+func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, userName, charName string, stateData *state.OrderedValue, branch []model.Message) (*ejs.Renderer, map[string]any, error) {
+	vars, err := s.loadVarsEnv(ctx, charID, chatID, stateData)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	envMsgs := make([]ejs.EnvMessage, 0, len(branch))
@@ -1458,11 +1515,11 @@ func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, user
 	}
 
 	renderer, err := ejs.NewRenderer(ejs.Env{
-		Message:   msgEnv,
-		Chat:      chatVars,
-		Character: charVars,
-		Global:    globalVars,
-		Initial:   initialVars,
+		Message:   vars.Message,
+		Chat:      vars.Chat,
+		Character: vars.Character,
+		Global:    vars.Global,
+		Initial:   vars.Initial,
 		Messages:  envMsgs,
 		ChatID:    chatID,
 		Now:       time.Now(),
@@ -1472,7 +1529,7 @@ func (s *Service) buildRenderer(ctx context.Context, charID, chatID uint64, user
 	if err != nil {
 		return nil, nil, fmt.Errorf("init ejs renderer: %w", err)
 	}
-	return renderer, chatVars, nil
+	return renderer, vars.Chat, nil
 }
 
 func (s *Service) loadActiveMemory(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {

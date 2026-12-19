@@ -633,3 +633,58 @@ func TestTurnLoreInContextAndOutsideRawWindow(t *testing.T) {
 		t.Fatalf("expected second read of same entry in same turn to return notice, got %q", readOutOfWin2)
 	}
 }
+
+func TestTurnStripsInlineThinkingTags(t *testing.T) {
+	ctx := context.Background()
+	st, db, ch, lore, chat, conn := setupTurnTest(t)
+
+	u1 := &model.Message{ChatID: chat.ID, Role: "user", Content: "Begin.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u1)
+	branch, _ := st.Branch(ctx, u1.ID)
+
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 4)
+		raw := "先在内部想一下。<｜end▁of▁thinking｜>\n\n真正的正文回复。"
+		out <- llm.Event{Kind: llm.EventText, Step: 1, Text: raw}
+		out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false, Text: raw}
+		out <- llm.Event{Kind: llm.EventDone}
+		close(out)
+		return out, nil
+	}
+
+	var doneMsg *model.Message
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       fakeRun,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      branch,
+		Target:      conn,
+		ParentMsgID: u1.ID,
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	})
+
+	if doneMsg == nil {
+		t.Fatalf("expected done message")
+	}
+	if string(doneMsg.Content) != "真正的正文回复。" {
+		t.Fatalf("stored content = %q, want %q", doneMsg.Content, "真正的正文回复。")
+	}
+
+	var run model.AgentRun
+	if err := db.Order("id DESC").First(&run).Error; err != nil {
+		t.Fatalf("load AgentRun: %v", err)
+	}
+	var steps turnRunSteps
+	if err := json.Unmarshal([]byte(run.Steps), &steps); err != nil {
+		t.Fatalf("unmarshal AgentRun.Steps: %v", err)
+	}
+	if steps.Reasoning != "先在内部想一下。" {
+		t.Fatalf("AgentRun reasoning = %q, want %q", steps.Reasoning, "先在内部想一下。")
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/dop251/goja"
 
 	"github.com/ailelix/AgenTavern/internal/ejs"
+	"github.com/ailelix/AgenTavern/internal/macro"
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
@@ -26,15 +27,27 @@ func LoreSource(le model.LoreEntry) string {
 	return "lore:" + le.Title
 }
 
-// PrepareLoreTemplate strips PT decorators (preserving Body), wraps @@private blocks when EJS,
-// and expands static/dynamic macros.
-func PrepareLoreTemplate(e model.LoreEntry, pt PTMeta, macros StaticMacros) (expanded string, isEJS bool) {
-	macros.Source = LoreSource(e)
-	expanded = ExpandMacros(pt.Body, macros)
+// PrepareLoreTemplateWithEngine strips PT decorators (preserving Body), evaluates macros
+// using eng, and wraps @@private blocks when the entry contains EJS.
+func PrepareLoreTemplateWithEngine(e model.LoreEntry, pt PTMeta, eng *macro.Engine) (expanded string, volatile bool, isEJS bool) {
+	if eng == nil {
+		eng = macro.New(macro.Env{})
+	}
+	res := eng.Eval(pt.Body, macro.EvalOptions{Source: LoreSource(e)})
+	expanded = res.Text
+	volatile = res.Volatile
 	isEJS = e.HasEJS || hasEJS(expanded)
 	if pt.Private && isEJS {
 		expanded = "<% { %>" + expanded + "<% } %>"
 	}
+	return expanded, volatile, isEJS
+}
+
+// PrepareLoreTemplate strips PT decorators (preserving Body), wraps @@private blocks when EJS,
+// and expands static/dynamic macros.
+func PrepareLoreTemplate(e model.LoreEntry, pt PTMeta, macros StaticMacros) (expanded string, isEJS bool) {
+	eng := macro.New(MacroEnvFrom(macros, nil, nil))
+	expanded, _, isEJS = PrepareLoreTemplateWithEngine(e, pt, eng)
 	return expanded, isEJS
 }
 
@@ -73,6 +86,7 @@ type PTRuntime struct {
 	Books    map[uint64]string
 	Lore     []model.LoreEntry
 	Macros   StaticMacros
+	macroEng *macro.Engine
 
 	metas        []PTMeta
 	wiDepth      int
@@ -109,6 +123,26 @@ func NewPTRuntime(renderer *ejs.Renderer, books map[uint64]string, lore []model.
 		rt.attach()
 	}
 	return rt
+}
+
+// SetMacroEngine replaces the macro.Engine used by PTRuntime when evaluating lore templates.
+func (rt *PTRuntime) SetMacroEngine(eng *macro.Engine) {
+	if rt == nil {
+		return
+	}
+	rt.macroEng = eng
+}
+
+// MacroEngine returns the PTRuntime's macro.Engine, lazily initializing one from
+// rt.Macros and rt.Renderer.Env() if unset.
+func (rt *PTRuntime) MacroEngine() *macro.Engine {
+	if rt == nil {
+		return nil
+	}
+	if rt.macroEng == nil {
+		rt.macroEng = macro.New(MacroEnvFrom(rt.Macros, nil, rt.Renderer))
+	}
+	return rt.macroEng
 }
 
 func (rt *PTRuntime) attach() {
@@ -552,7 +586,7 @@ func (rt *PTRuntime) RunPreload() {
 			continue
 		}
 		e := rt.Lore[i]
-		expanded, isEJS := PrepareLoreTemplate(e, rt.metas[i], rt.Macros)
+		expanded, _, isEJS := PrepareLoreTemplateWithEngine(e, rt.metas[i], rt.MacroEngine())
 		if isEJS {
 			if _, err := rt.Renderer.Render(expanded); err != nil {
 				slog.Warn("pt preload render failed", "title", e.Title, "entry_id", e.ID, "err", err)
@@ -605,7 +639,7 @@ func (rt *PTRuntime) RunPreprocessing() string {
 			continue
 		}
 		e := rt.Lore[i]
-		expanded, isEJS := PrepareLoreTemplate(e, rt.metas[i], rt.Macros)
+		expanded, _, isEJS := PrepareLoreTemplateWithEngine(e, rt.metas[i], rt.MacroEngine())
 		rendered := expanded
 		if isEJS {
 			out, err := rt.Renderer.Render(expanded)
@@ -697,7 +731,7 @@ func (rt *PTRuntime) evalGetWI(book, kind, strVal string, numVal int, flags stri
 	rt.wiDepth++
 	defer func() { rt.wiDepth-- }()
 
-	expanded, isEJS := PrepareLoreTemplate(e, pt, rt.Macros)
+	expanded, _, isEJS := PrepareLoreTemplateWithEngine(e, pt, rt.MacroEngine())
 	if !isEJS && len(data) == 0 {
 		return expanded
 	}

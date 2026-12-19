@@ -246,7 +246,13 @@ func renderLoreEntryWithMacros(e model.LoreEntry, macros prompt.StaticMacros, re
 
 func renderLoreEntryWithLocals(e model.LoreEntry, macros prompt.StaticMacros, render func(string) (string, error), ptRT *prompt.PTRuntime, locals map[string]any, annotateUnrendered bool) string {
 	pt := prompt.ParsePT(e.Title, e.Content)
-	out, isEJS := prompt.PrepareLoreTemplate(e, pt, macros)
+	var out string
+	var isEJS bool
+	if ptRT != nil {
+		out, _, isEJS = prompt.PrepareLoreTemplateWithEngine(e, pt, ptRT.MacroEngine())
+	} else {
+		out, isEJS = prompt.PrepareLoreTemplate(e, pt, macros)
+	}
 	if !isEJS {
 		return out
 	}

@@ -2050,3 +2050,108 @@ func TestPatchMessageRecordsEdit(t *testing.T) {
 		t.Fatalf("unexpected edit signal: %+v", sigs[0])
 	}
 }
+
+func TestBuildChatDisplayIncludesDualDisplayAndPromptRegexAndRespectsEmptyProfilePreset(t *testing.T) {
+	ctx := context.Background()
+	env := setupTestServer(t, "")
+
+	preset := &model.Preset{Name: "default-preset"}
+	if err := env.store.CreatePreset(ctx, preset, nil, []model.RegexScript{
+		{
+			Scope:         "preset",
+			Name:          "dual-display-prompt",
+			FindRegex:     `/noise/g`,
+			ReplaceString: "",
+			Placement:     []int{2},
+			DisplayOnly:   true,
+			PromptOnly:    true,
+			Order:         0,
+		},
+		{
+			Scope:         "preset",
+			Name:          "prompt-only-only",
+			FindRegex:     `/secret/g`,
+			ReplaceString: "",
+			Placement:     []int{2},
+			DisplayOnly:   false,
+			PromptOnly:    true,
+			Order:         1,
+		},
+		{
+			Scope:         "preset",
+			Name:          "display-only-only",
+			FindRegex:     `/a/g`,
+			ReplaceString: "b",
+			Placement:     []int{2},
+			DisplayOnly:   true,
+			PromptOnly:    false,
+			Order:         2,
+		},
+	}); err != nil {
+		t.Fatalf("CreatePreset: %v", err)
+	}
+
+	prov := &model.Provider{Name: "p", Source: model.SourceCustomOpenAIChat, BaseURL: "https://example.com", Secrets: model.ProviderSecrets{APIKey: "sk-test"}}
+	if err := env.store.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
+	}
+	defaultProf := &model.ModelProfile{Name: "with-preset", ProviderID: prov.ID, ModelID: "m1", PresetID: &preset.ID}
+	if err := env.store.CreateProfile(ctx, defaultProf); err != nil {
+		t.Fatalf("CreateProfile default: %v", err)
+	}
+	noPresetProf := &model.ModelProfile{Name: "no-preset", ProviderID: prov.ID, ModelID: "m1", PresetID: nil}
+	if err := env.store.CreateProfile(ctx, noPresetProf); err != nil {
+		t.Fatalf("CreateProfile no-preset: %v", err)
+	}
+	_ = env.store.PutSetting(ctx, store.SettingDefaultProfile, fmt.Sprintf("%d", defaultProf.ID))
+
+	ch := &model.Character{Name: "Alice", FirstMes: "Hi"}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	// Chat using default profile (with preset): must receive both dual-flag and display-only rules, but not pure prompt-only.
+	chatWithPreset, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	status, raw := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d", env.ts.URL, chatWithPreset.ID), nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET chat status=%d body=%s", status, raw)
+	}
+	var detail struct {
+		Display struct {
+			Regex []struct {
+				Name string `json:"name"`
+			} `json:"regex"`
+		} `json:"display"`
+	}
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		t.Fatalf("unmarshal chat detail: %v", err)
+	}
+	var gotNames []string
+	for _, r := range detail.Display.Regex {
+		gotNames = append(gotNames, r.Name)
+	}
+	wantNames := []string{"dual-display-prompt", "display-only-only"}
+	if len(gotNames) != len(wantNames) || gotNames[0] != wantNames[0] || gotNames[1] != wantNames[1] {
+		t.Fatalf("display regex names = %v, want %v", gotNames, wantNames)
+	}
+
+	// Chat explicitly bound to a profile with PresetID==nil must NOT inherit the default profile's preset regexes.
+	chatNoPreset, err := env.chat.CreateChat(ctx, ch.ID, nil, &noPresetProf.ID)
+	if err != nil {
+		t.Fatalf("CreateChat(noPreset): %v", err)
+	}
+	status, raw = doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d", env.ts.URL, chatNoPreset.ID), nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET chatNoPreset status=%d body=%s", status, raw)
+	}
+	detail.Display.Regex = nil
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		t.Fatalf("unmarshal chatNoPreset detail: %v", err)
+	}
+	if len(detail.Display.Regex) != 0 {
+		t.Fatalf("expected 0 preset regexes for no-preset profile, got %+v", detail.Display.Regex)
+	}
+}

@@ -219,8 +219,22 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 	var stepText strings.Builder
 	var stepToolCalls int
 	var reportedUsage model.TokenUsage
+	splitter := NewThinkSplitter()
 
 	flushStepEnd := func(withTools bool, usage model.TokenUsage) bool {
+		if remText, remReason := splitter.Flush(); remText != "" || remReason != "" {
+			if remReason != "" {
+				if !sendEvent(ctx, out, Event{Kind: EventReasoning, Step: currentStep, Text: remReason}) {
+					return false
+				}
+			}
+			if remText != "" {
+				stepText.WriteString(remText)
+				if !sendEvent(ctx, out, Event{Kind: EventText, Step: currentStep, Text: remText}) {
+					return false
+				}
+			}
+		}
 		ev := Event{
 			Kind:         EventStepEnd,
 			Step:         currentStep,
@@ -228,6 +242,7 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 			Text:         stepText.String(),
 			Usage:        usage,
 		}
+		splitter = NewThinkSplitter()
 		stepText.Reset()
 		stepToolCalls = 0
 		currentStep++
@@ -251,9 +266,17 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 	for chunk := range ts.Stream() {
 		switch chunk.Type {
 		case provider.ChunkText:
-			stepText.WriteString(chunk.Text)
-			if !sendEvent(ctx, out, Event{Kind: EventText, Step: currentStep, Text: chunk.Text}) {
-				return
+			vis, reas := splitter.Feed(chunk.Text)
+			if reas != "" {
+				if !sendEvent(ctx, out, Event{Kind: EventReasoning, Step: currentStep, Text: reas}) {
+					return
+				}
+			}
+			if vis != "" {
+				stepText.WriteString(vis)
+				if !sendEvent(ctx, out, Event{Kind: EventText, Step: currentStep, Text: vis}) {
+					return
+				}
 			}
 		case provider.ChunkReasoning:
 			if !sendEvent(ctx, out, Event{Kind: EventReasoning, Step: currentStep, Text: chunk.Text}) {
@@ -296,7 +319,7 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 	totalUsage := mapUsage(res.TotalUsage)
 
 	// Single-step streams do not emit stepSource=="goai" ChunkStepFinish chunks.
-	if stepText.Len() > 0 || stepToolCalls > 0 || currentStep == 1 {
+	if stepText.Len() > 0 || splitter.HasBuffered() || stepToolCalls > 0 || currentStep == 1 {
 		if !flushStepEnd(stepToolCalls > 0, subtractUsage(totalUsage, reportedUsage)) {
 			return
 		}

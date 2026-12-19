@@ -198,3 +198,25 @@ func TestRegexSelectOrderMaxDepthAndSkipInvalid(t *testing.T) {
 		t.Fatalf("unexpected storage-side rules: %+v", storageRules)
 	}
 }
+
+func TestRegexAppliesAtMinAndMaxDepth(t *testing.T) {
+	r, ok := CompileRegex(model.RegexScript{
+		Name:          "window",
+		FindRegex:     `/foo/g`,
+		ReplaceString: "bar",
+		MinDepth:      intPtr(1),
+		MaxDepth:      intPtr(2),
+	})
+	if !ok {
+		t.Fatalf("CompileRegex failed")
+	}
+	if r.AppliesAtDepth(0) {
+		t.Fatalf("expected depth 0 to be skipped when MinDepth=1")
+	}
+	if !r.AppliesAtDepth(1) || !r.AppliesAtDepth(2) {
+		t.Fatalf("expected depths 1 and 2 to match MinDepth=1, MaxDepth=2")
+	}
+	if r.AppliesAtDepth(3) {
+		t.Fatalf("expected depth 3 to be skipped when MaxDepth=2")
+	}
+}

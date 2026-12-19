@@ -198,14 +198,17 @@ func TestImportCleanPreset(t *testing.T) {
 	if !byID["charDescription"].Marker || !byID["chatHistory"].Marker || !byID["agentTask"].Marker {
 		t.Fatalf("expected marker entries preserved in preset_entries")
 	}
-	if byID["sys-before"].Zone != "before" || !strings.Contains(byID["sys-before"].Content, "Tone: warm\nand steady.") {
+	if byID["cfg-vars"].Zone != "before" || !strings.Contains(byID["cfg-vars"].Content, "{{setvar::tone::warm\nand steady}}") || !strings.Contains(byID["cfg-vars"].Content, "{{// setup config variables") || !strings.Contains(byID["cfg-vars"].Content, "{{trim}}") {
+		t.Fatalf("expected cfg-vars raw macros preserved: %+v", byID["cfg-vars"])
+	}
+	if byID["sys-before"].Zone != "before" || !strings.Contains(byID["sys-before"].Content, "Tone: {{getvar::tone}}.") {
 		t.Fatalf("unexpected sys-before entry: %+v", byID["sys-before"])
 	}
 	if byID["inj-depth"].Zone != "after" {
 		t.Fatalf("expected inj-depth in after zone: %+v", byID["inj-depth"])
 	}
-	if !byID["disabled-before"].HasEJS || !strings.Contains(byID["disabled-before"].Content, "style=concise") {
-		t.Fatalf("expected disabled-before folded with style=concise and HasEJS=true: %+v", byID["disabled-before"])
+	if byID["disabled-before"].HasEJS || !strings.Contains(byID["disabled-before"].Content, "style={{getvar::style}} dynamic={{getvar::mood}}") {
+		t.Fatalf("expected disabled-before raw macros preserved with HasEJS=false: %+v", byID["disabled-before"])
 	}
 
 	regexes, err := stStore.ListRegexScripts(ctx, "preset", p.ID)
@@ -447,22 +450,19 @@ func TestImportGoldenPreset(t *testing.T) {
 			t.Errorf("unexpected zone %q on %q", e.Zone, e.Name)
 		}
 
-		if strings.Contains(e.Content, "{{setvar") || strings.Contains(e.Content, "{{trim}}") || strings.Contains(e.Content, "{{//") {
-			t.Errorf("entry %q still contains unfolded macro", e.Name)
-		}
 		if e.Name == "🛡️准则结束" {
 			foundRuleEnd = true
-			if strings.Contains(e.Content, "{{getvar") {
-				t.Errorf("🛡️准则结束 still contains {{getvar")
+			if !strings.Contains(e.Content, "{{getvar") {
+				t.Errorf("🛡️准则结束 should preserve raw {{getvar")
 			}
-			if !strings.Contains(e.Content, "不少于1200") {
-				t.Errorf("🛡️准则结束 missing folded value 不少于1200")
+			if strings.Contains(e.Content, "不少于1200") {
+				t.Errorf("🛡️准则结束 should not be statically folded with 不少于1200")
 			}
 		}
 		if e.Name == "🛡️ 变量（别动）" {
 			foundVarEntry = true
-			if strings.TrimSpace(e.Content) != "" {
-				t.Errorf("🛡️ 变量（别动） should be blank after folding, got len=%d", len(strings.TrimSpace(e.Content)))
+			if !strings.Contains(e.Content, "{{setvar") {
+				t.Errorf("🛡️ 变量（别动） should preserve raw {{setvar macros, got len=%d", len(e.Content))
 			}
 		}
 	}
@@ -519,7 +519,7 @@ func TestImportLorebookRegexAndUnknown(t *testing.T) {
 		t.Fatalf("unexpected lorebook result: %+v", resLB)
 	}
 	entries, err := stStore.ListLoreEntries(ctx, resLB.ID)
-	if err != nil || len(entries) != 1 || !entries[0].HasEJS || entries[0].Zone != "search" {
+	if err != nil || len(entries) != 1 || entries[0].HasEJS || entries[0].Zone != "search" || entries[0].Content != "Hi {{user}} {{getvar::gold}}" {
 		t.Fatalf("unexpected standalone lore entries: %+v err=%v", entries, err)
 	}
 

@@ -1,6 +1,13 @@
 package prompt
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"github.com/ailelix/AgenTavern/internal/ejs"
+	"github.com/ailelix/AgenTavern/internal/macro"
+	"github.com/ailelix/AgenTavern/internal/model"
+)
 
 func TestExpandMacrosTable(t *testing.T) {
 	st := StaticMacros{
@@ -36,17 +43,8 @@ func TestExpandMacrosTable(t *testing.T) {
 		{name: "newline", input: "a{{newline}}b", want: "a\nb"},
 		{name: "noop_original", input: "x{{noop}}y{{original}}z", want: "xyz"},
 		{name: "model", input: "{{model}}", want: "claude-sonnet-4"},
-
-		{name: "random_double_colon", input: "{{random::a::b}}", want: `<%- __random(["a","b"]) %>`},
-		{name: "random_comma", input: "{{random:a,b}}", want: `<%- __random(["a","b"]) %>`},
-		{name: "random_double_colon_comma", input: "{{random::a,b,c}}", want: `<%- __random(["a","b","c"]) %>`},
-		{name: "random_quotes_backslash", input: `{{random::say "hi"::c\d}}`, want: `<%- __random(["say \"hi\"","c\\d"]) %>`},
-		{name: "pick_twice_distinct_seeds", input: "{{pick::a::b}}|{{pick:x,y}}", want: `<%- __pick(["a","b"], "preset:42#0") %>|<%- __pick(["x","y"], "preset:42#1") %>`},
-		{name: "roll_variants", input: "{{roll:1d6}}|{{roll::2d6+1}}|{{roll 1d999999}}", want: `<%- __roll("1d6") %>|<%- __roll("2d6+1") %>|<%- __roll("1d999999") %>`},
-		{name: "last_macros", input: "{{lastMessage}}|{{lastUserMessage}}|{{lastCharMessage}}|{{lastMessageId}}|{{input}}", want: `<%- __last("message") %>|<%- __last("user") %>|<%- __last("char") %>|<%- __last("id") %>|<%- __last("input") %>`},
-		{name: "now_macros", input: "{{time}}|{{date}}|{{weekday}}|{{isotime}}|{{isodate}}", want: `<%- __now("time") %>|<%- __now("date") %>|<%- __now("weekday") %>|<%- __now("isotime") %>|<%- __now("isodate") %>`},
-		{name: "getv_scopes", input: "{{get_message_variable::stat_data.hp}}|{{get_chat_variable::a}}|{{get_character_variable:b}}|{{get_global_variable c}}", want: `<%- __getv("message", "stat_data.hp") %>|<%- __getv("chat", "a") %>|<%- __getv("character", "b") %>|<%- __getv("global", "c") %>`},
-		{name: "fmtv_scopes", input: "{{format_message_variable::stat_data}}|{{format_chat_variable::a}}|{{format_character_variable::b}}|{{format_global_variable::c}}", want: `<%- __fmtv("message", "stat_data") %>|<%- __fmtv("chat", "a") %>|<%- __fmtv("character", "b") %>|<%- __fmtv("global", "c") %>`},
+		{name: "comment_and_trim", input: "A {{// hidden {{char}}}} {{trim}} B", want: "AB"},
+		{name: "nested_setvar_getvar", input: "{{setvar::greet::Hi {{user}}}}{{getvar::greet}}", want: "Hi Bob"},
 		{name: "unknown_preserved", input: "{{name}} {{weather}} {{custom::x}}", want: "{{name}} {{weather}} {{custom::x}}"},
 	}
 
@@ -57,5 +55,48 @@ func TestExpandMacrosTable(t *testing.T) {
 				t.Fatalf("ExpandMacros(%q) = %q, want %q", tc.input, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestExpandDynamicMacrosDirectEval(t *testing.T) {
+	got := ExpandDynamicMacros("Hi {{user}}, {{// drop}}pick={{random::only}} trim {{trim}} end", "char:greeting")
+	want := "Hi {{user}}, pick=only trimend"
+	if got != want {
+		t.Fatalf("ExpandDynamicMacros = %q, want %q", got, want)
+	}
+}
+
+func TestMacroEnvFromMergesRendererAndBranch(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 30, 0, 0, time.UTC)
+	r, err := ejs.NewRenderer(ejs.Env{
+		Message:   map[string]any{"stat_data": map[string]any{"hp": 77}},
+		Chat:      map[string]any{"mood": "bright"},
+		Character: map[string]any{"role": "mage"},
+		Global:    map[string]any{"theme": "dark"},
+		Initial:   map[string]any{"init": "yes"},
+		ChatID:    99,
+		Now:       now,
+		UserName:  "Hero",
+		CharName:  "Aria",
+	})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+	branch := []model.Message{
+		{Role: "system", Content: "ignore"},
+		{Role: "assistant", Content: "Welcome"},
+		{Role: "user", Content: "Status"},
+	}
+	env := MacroEnvFrom(StaticMacros{}, branch, r)
+	if env.Char != "Aria" || env.User != "Hero" || env.ChatID != 99 || !env.Now.Equal(now) {
+		t.Fatalf("unexpected merged metadata: %+v", env)
+	}
+	if len(env.Messages) != 2 || env.Messages[1].Content != "Status" {
+		t.Fatalf("expected branch fallback messages, got %+v", env.Messages)
+	}
+	eng := macro.New(env)
+	res := eng.Eval("{{get_message_variable::stat_data.hp}}|{{get_chat_variable::mood}}|{{get_character_variable::role}}|{{get_global_variable::theme}}|{{lastMessage}}", macro.EvalOptions{Source: "test"})
+	if !res.Volatile || res.Text != "77|bright|mage|dark|Status" {
+		t.Fatalf("unexpected eval result: %+v", res)
 	}
 }

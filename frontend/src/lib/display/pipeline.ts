@@ -6,6 +6,7 @@ import {
 	applyDisplayRegexes,
 	applyFooterWidgetRegexes,
 	stripEJSTags,
+	stripThinkingTags,
 	type DisplayMacros
 } from './regex.ts';
 import { extractIframeBlocks, type ExtractedFrame } from './split.ts';
@@ -179,8 +180,9 @@ export function runDisplayPipeline(
 		}
 	}
 
-	// 2.5. Strip <% ... %> from assistant messages outside code blocks before display regexes
+	// 2.5. Strip inline thinking tags and <% ... %> from assistant messages outside code blocks before display regexes
 	if (opts.role === 'assistant') {
+		text = stripThinkingTags(text);
 		text = stripEJSTags(text);
 	}
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/macro"
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/tokens"
@@ -49,6 +50,7 @@ type Input struct {
 	Render        func(tpl string) (string, error)
 	Renderer      *ejs.Renderer
 	PT            *PTRuntime
+	MacroEnv      *macro.Env
 	ScriptInjects []ScriptInject
 }
 
@@ -124,16 +126,39 @@ func Build(in Input) (Built, error) {
 		User: baseMacros.User,
 	}
 
+	var mEnv macro.Env
+	if in.MacroEnv != nil {
+		mEnv = *in.MacroEnv
+	} else {
+		mEnv = MacroEnvFrom(baseMacros, in.Branch, in.Renderer)
+	}
+	eng := macro.New(mEnv)
+
+	syncLocalVars := func() {
+		if in.Renderer == nil {
+			return
+		}
+		if vars := eng.LocalVars(); len(vars) > 0 {
+			if err := in.Renderer.SetLocalVars(vars); err != nil {
+				slog.Warn("sync macro local vars to ejs renderer failed", "err", err)
+			}
+		}
+	}
+
 	rt := in.PT
 	if rt == nil && in.Renderer != nil {
 		rt = NewPTRuntime(in.Renderer, in.Lorebooks, in.Lore, baseMacros)
+		rt.SetMacroEngine(eng)
 		rt.RunPreload()
 		_ = rt.RunPreprocessing()
+	} else if rt != nil {
+		rt.SetMacroEngine(eng)
 	}
 
 	sections := make(Sections)
 	loreBuckets := classifyLore(in, rt)
-	prefix, dynamicFromPrefix := buildPrefix(in, loreBuckets, baseMacros, sections)
+	prefix, dynamicFromPrefix := buildPrefix(in, loreBuckets, baseMacros, eng, sections)
+	syncLocalVars()
 
 	sysParts := make([]llm.Part, 0, 2)
 	if prefix != "" {
@@ -160,7 +185,7 @@ func Build(in Input) (Built, error) {
 		}
 	}
 
-	convMsgs, err := buildHistory(in.Branch, in.Regex, macros, baseMacros, sections)
+	convMsgs, err := buildHistory(in.Branch, in.Regex, macros, eng, sections)
 	if err != nil {
 		return Built{}, err
 	}
@@ -178,8 +203,8 @@ func Build(in Input) (Built, error) {
 		}
 	}
 
-	exactBefore, exactAfter, flatInjects := resolveInjections(in, rt, loreBuckets.injects, len(sysParts) > 0, convMsgs, lastUserConvIdx, baseMacros)
-	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, baseMacros, sections)
+	exactBefore, exactAfter, flatInjects := resolveInjections(in, rt, loreBuckets.injects, len(sysParts) > 0, convMsgs, lastUserConvIdx, eng, syncLocalVars)
+	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, eng, syncLocalVars, sections)
 
 	if lastUserConvIdx >= 0 && (len(exactBefore) > 0 || len(exactAfter) > 0) {
 		origParts := convMsgs[lastUserConvIdx].Parts
@@ -361,7 +386,7 @@ func presetSource(e model.PresetEntry) string {
 	return "preset:" + e.Identifier
 }
 
-func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, sections Sections) (string, []dynamicSegment) {
+func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, eng *macro.Engine, sections Sections) (string, []dynamicSegment) {
 	var segs []string
 	var dynamic []dynamicSegment
 
@@ -369,20 +394,24 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, section
 		if strings.TrimSpace(raw) == "" {
 			return
 		}
-		st := baseMacros
-		st.Source = label
-		expanded := ExpandMacros(raw, st)
-		if flaggedEJS || hasEJS(expanded) {
+		res := eng.Eval(raw, macro.EvalOptions{Source: label})
+		if flaggedEJS || hasEJS(res.Text) {
 			if in.Render == nil {
 				slog.Debug("skipping EJS content in prefix", "source", label)
 			} else {
-				dynamic = append(dynamic, dynamicSegment{label: label, raw: expanded, hasEJS: true})
+				dynamic = append(dynamic, dynamicSegment{label: label, raw: res.Text, hasEJS: true})
 			}
 			return
 		}
-		if strings.TrimSpace(expanded) != "" {
-			segs = append(segs, expanded)
-			sections.add(categoryForLabel(label), expanded)
+		if res.Volatile {
+			if strings.TrimSpace(res.Text) != "" {
+				dynamic = append(dynamic, dynamicSegment{label: label, raw: res.Text, preRendered: true})
+			}
+			return
+		}
+		if strings.TrimSpace(res.Text) != "" {
+			segs = append(segs, res.Text)
+			sections.add(categoryForLabel(label), res.Text)
 		}
 	}
 
@@ -394,15 +423,21 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, section
 			}
 			return
 		}
-		expanded, isEJS := PrepareLoreTemplate(rl.entry, rl.pt, baseMacros)
+		expanded, volatile, isEJS := PrepareLoreTemplateWithEngine(rl.entry, rl.pt, eng)
 		if strings.TrimSpace(expanded) == "" && !rl.entry.HasEJS {
 			return
 		}
-		if isEJS || rl.forceTail {
-			if in.Render == nil && isEJS {
+		if isEJS {
+			if in.Render == nil {
 				slog.Debug("skipping EJS content in prefix", "source", label)
 			} else {
-				dynamic = append(dynamic, dynamicSegment{label: label, raw: expanded, hasEJS: isEJS})
+				dynamic = append(dynamic, dynamicSegment{label: label, raw: expanded, hasEJS: true})
+			}
+			return
+		}
+		if volatile || rl.forceTail {
+			if strings.TrimSpace(expanded) != "" {
+				dynamic = append(dynamic, dynamicSegment{label: label, raw: expanded, preRendered: true})
 			}
 			return
 		}
@@ -476,7 +511,8 @@ func resolveInjections(
 	hasSys bool,
 	convMsgs []llm.Message,
 	lastUserConvIdx int,
-	baseMacros StaticMacros,
+	eng *macro.Engine,
+	syncLocalVars func(),
 ) (exactBefore, exactAfter, flattened []string) {
 	if len(injects) == 0 {
 		return nil, nil, nil
@@ -520,12 +556,13 @@ func resolveInjections(
 	}
 
 	for _, rl := range sorted {
-		expanded, isEJS := PrepareLoreTemplate(rl.entry, rl.pt, baseMacros)
+		expanded, _, isEJS := PrepareLoreTemplateWithEngine(rl.entry, rl.pt, eng)
 		text := expanded
 		if isEJS {
 			if in.Render == nil {
 				continue
 			}
+			syncLocalVars()
 			out, err := in.Render(expanded)
 			if err != nil {
 				slog.Warn("ejs render failed in injection", "source", LoreSource(rl.entry), "err", err)
@@ -592,7 +629,7 @@ func resolveInjections(
 	return exactBefore, exactAfter, flattened
 }
 
-func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, flatInjects []string, baseMacros StaticMacros, sections Sections) string {
+func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, flatInjects []string, eng *macro.Engine, syncLocalVars func(), sections Sections) string {
 	var segs []string
 
 	appendExpanded := func(expanded string, label string, flaggedEJS bool) {
@@ -605,6 +642,7 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 				slog.Debug("skipping EJS content in tail", "source", label)
 				return
 			}
+			syncLocalVars()
 			out, err := in.Render(expanded)
 			if err != nil {
 				slog.Warn("ejs render failed in prompt", "source", label, "err", err)
@@ -622,9 +660,8 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 		if strings.TrimSpace(raw) == "" {
 			return
 		}
-		st := baseMacros
-		st.Source = label
-		appendExpanded(ExpandMacros(raw, st), label, flaggedEJS)
+		res := eng.Eval(raw, macro.EvalOptions{Source: label})
+		appendExpanded(res.Text, label, flaggedEJS)
 	}
 
 	appendLore := func(rl resolvedLore) {
@@ -636,7 +673,7 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 			}
 			return
 		}
-		expanded, isEJS := PrepareLoreTemplate(rl.entry, rl.pt, baseMacros)
+		expanded, _, isEJS := PrepareLoreTemplateWithEngine(rl.entry, rl.pt, eng)
 		appendExpanded(expanded, label, isEJS)
 	}
 
@@ -728,7 +765,7 @@ func formatMemory(m *model.MemoryVersion) string {
 	return memory.Format(m)
 }
 
-func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Macros, baseMacros StaticMacros, sections Sections) ([]llm.Message, error) {
+func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Macros, eng *macro.Engine, sections Sections) ([]llm.Message, error) {
 	var turns []model.Message
 	for _, m := range branch {
 		if m.Role == "system" {
@@ -787,10 +824,11 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 		if m.Role == "user" {
 			text = ApplyScripts(userScripts, text, depth, macros)
 		} else {
+			text, _ = llm.StripThinking(text)
 			text = stripEJSTagsOutsideCode(text)
 			text = ApplyScripts(assistantScripts, text, depth, macros)
 		}
-		text = ExpandStaticMacros(text, baseMacros)
+		text = eng.Eval(text, macro.EvalOptions{StaticOnly: true}).Text
 		out = append(out, llm.Message{
 			Role:  m.Role,
 			Parts: []llm.Part{{Text: text}},
