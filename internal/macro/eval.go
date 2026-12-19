@@ -17,9 +17,12 @@ var chineseWeekdays = [...]string{"星期日", "星期一", "星期二", "星期
 
 func isStaticMacro(name string) bool {
 	switch name {
-	case "char", "user", "model", "newline", "noop", "original",
+	case "char", "user", "group", "groupnotmuted", "notchar",
+		"model", "newline", "space", "noop", "original",
 		"description", "personality", "scenario", "persona",
-		"mesexamples", "mesexamplesraw", "charprompt", "charjailbreak", "charinstruction":
+		"mesexamples", "mesexamplesraw", "charprompt", "charjailbreak", "charinstruction",
+		"charcreatornotes", "charfirstmessage", "charversion", "ismobile",
+		"hasextension", "banned", "outlet":
 		return true
 	default:
 		return false
@@ -63,16 +66,74 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 			return raw
 		}
 		return c.engine.env.Model
+	case "group":
+		if hasArg {
+			return raw
+		}
+		return c.engine.env.Group
+	case "groupnotmuted":
+		if hasArg {
+			return raw
+		}
+		return c.engine.env.GroupNotMuted
+	case "notchar":
+		if hasArg {
+			return raw
+		}
+		return c.engine.env.NotChar
+	case "charversion":
+		if hasArg {
+			return raw
+		}
+		return c.engine.env.CharVersion
+	case "ismobile":
+		if hasArg {
+			return raw
+		}
+		if c.engine.env.IsMobile {
+			return "true"
+		}
+		return "false"
 	case "newline":
 		if hasArg {
 			return raw
 		}
 		return "\n"
-	case "noop":
-		if hasArg {
+	case "space":
+		if !hasArg {
+			return " "
+		}
+		countStr := strings.TrimSpace(arg)
+		if countStr == "" {
+			return " "
+		}
+		count, err := strconv.Atoi(countStr)
+		if err != nil || count < 0 {
+			return raw
+		}
+		if count > maxOutputBytes {
+			count = maxOutputBytes
+		}
+		return strings.Repeat(" ", count)
+	case "noop", "banned", "outlet":
+		return ""
+	case "comment":
+		if !hasArg {
 			return raw
 		}
 		return ""
+	case "hasextension":
+		if !hasArg {
+			return raw
+		}
+		ext := strings.TrimSpace(arg)
+		if ext == "" {
+			return raw
+		}
+		if c.engine.hasExtension(ext) {
+			return "true"
+		}
+		return "false"
 	case "original":
 		if hasArg {
 			return raw
@@ -98,6 +159,10 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		return c.expandField("charjailbreak", c.engine.env.CharJailbreak, hasArg, raw, depth)
 	case "charinstruction":
 		return c.expandField("charinstruction", c.engine.env.CharJailbreak, hasArg, raw, depth)
+	case "charcreatornotes":
+		return c.expandField("charcreatornotes", c.engine.env.CharCreatorNotes, hasArg, raw, depth)
+	case "charfirstmessage":
+		return c.expandField("charfirstmessage", c.engine.env.CharFirstMessage, hasArg, raw, depth)
 
 	// Pure string helper
 	case "reverse":
@@ -185,6 +250,30 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		}
 		c.engine.flushLocal(key)
 		return ""
+	case "deletevar":
+		if !hasArg {
+			return raw
+		}
+		key := strings.TrimSpace(arg)
+		if key == "" {
+			return raw
+		}
+		c.volatile = true
+		c.engine.flushLocal(key)
+		return ""
+	case "hasvar":
+		if !hasArg {
+			return raw
+		}
+		key := strings.TrimSpace(arg)
+		if key == "" {
+			return raw
+		}
+		c.volatile = true
+		if c.engine.hasLocalVar(key) {
+			return "true"
+		}
+		return "false"
 
 	// Global variable macros
 	case "setglobalvar":
@@ -249,6 +338,38 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		}
 		c.engine.flushGlobal(key)
 		return ""
+	case "deleteglobalvar":
+		if !hasArg {
+			return raw
+		}
+		key := strings.TrimSpace(arg)
+		if key == "" {
+			return raw
+		}
+		c.volatile = true
+		c.engine.flushGlobal(key)
+		return ""
+	case "hasglobalvar":
+		if !hasArg {
+			return raw
+		}
+		key := strings.TrimSpace(arg)
+		if key == "" {
+			return raw
+		}
+		c.volatile = true
+		if c.engine.hasGlobalVar(key) {
+			return "true"
+		}
+		return "false"
+
+	// Volatile LittleWhiteBox chat variable macros
+	case "xbgetvar":
+		return c.evalXBGetVar(arg, hasArg, xbFmtPlain, raw)
+	case "xbgetvar_yaml":
+		return c.evalXBGetVar(arg, hasArg, xbFmtYAML, raw)
+	case "xbgetvar_yaml_idx":
+		return c.evalXBGetVar(arg, hasArg, xbFmtYAMLIdx, raw)
 
 	// Deterministic chat-seeded choice (Volatile = false)
 	case "pick":
@@ -310,6 +431,99 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		}
 		c.volatile = true
 		return evalTimeUTC(c.engine.now, offset)
+	case "idleduration":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		if c.engine.env.LastMessageTime.IsZero() {
+			return ""
+		}
+		return formatDuration(c.engine.now.Sub(c.engine.env.LastMessageTime))
+	case "timediff":
+		if !hasArg {
+			return raw
+		}
+		t1Raw, t2Raw, ok := splitKeyVal(arg, kind)
+		if !ok || strings.TrimSpace(t1Raw) == "" || strings.TrimSpace(t2Raw) == "" {
+			return raw
+		}
+		c.volatile = true
+		t1, ok1 := parseMacroTime(t1Raw, c.engine.now.Location())
+		t2, ok2 := parseMacroTime(t2Raw, c.engine.now.Location())
+		if !ok1 || !ok2 {
+			return ""
+		}
+		d := t2.Sub(t1)
+		if d < 0 {
+			d = -d
+		}
+		return formatDuration(d)
+	case "datetimeformat":
+		if !hasArg {
+			return raw
+		}
+		c.volatile = true
+		return formatMomentTime(c.engine.now, arg)
+
+	// Volatile chat / swipe / limit / state macros
+	case "lastswipeid":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return strconv.Itoa(c.engine.env.LastSwipeID)
+	case "currentswipeid":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return strconv.Itoa(c.engine.env.CurrentSwipeID)
+	case "firstincludedmessageid":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return strconv.Itoa(c.engine.env.FirstIncludedMessageID)
+	case "firstdisplayedmessageid":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return strconv.Itoa(c.engine.env.FirstDisplayedMessageID)
+	case "allchatrange":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		if len(c.engine.env.Messages) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("0-%d", len(c.engine.env.Messages)-1)
+	case "maxprompt":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return strconv.Itoa(c.engine.env.MaxPrompt)
+	case "maxcontext":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return strconv.Itoa(c.engine.env.MaxContext)
+	case "maxresponse":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return strconv.Itoa(c.engine.env.MaxResponse)
+	case "lastgenerationtype":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return c.engine.env.LastGenerationType
 
 	// Volatile message context macros
 	case "lastmessage":
@@ -366,6 +580,16 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 
 	default:
 		if !hasArg {
+			trimmed := strings.TrimSpace(inner)
+			if strings.HasPrefix(trimmed, "#") && len(trimmed) > 1 {
+				trimmed = trimmed[1:]
+			}
+			if isVarShorthandName(trimmed) {
+				if trimmed[0] == '.' {
+					return c.evalLocalShorthand(trimmed[1:])
+				}
+				return c.evalGlobalShorthand(trimmed[1:])
+			}
 			if offset, ok := parseTimeUTCName(name); ok {
 				c.volatile = true
 				return evalTimeUTC(c.engine.now, offset)
@@ -436,6 +660,107 @@ func (e *Engine) getGlobal(key string) string {
 		return formatVarValue(val)
 	}
 	return ""
+}
+
+type xbFormat int
+
+const (
+	xbFmtPlain xbFormat = iota
+	xbFmtYAML
+	xbFmtYAMLIdx
+)
+
+func (e *Engine) hasExtension(name string) bool {
+	if len(e.env.InstalledExtensions) == 0 {
+		return false
+	}
+	if v, ok := e.env.InstalledExtensions[name]; ok {
+		return v
+	}
+	lower := strings.ToLower(name)
+	for k, v := range e.env.InstalledExtensions {
+		if strings.ToLower(k) == lower {
+			return v
+		}
+	}
+	return false
+}
+
+func (e *Engine) hasLocalVar(key string) bool {
+	if _, ok := e.local[key]; ok {
+		return true
+	}
+	if e.localFlushed[key] {
+		return false
+	}
+	if _, ok := lookupNamespace(e.env.Vars.Chat, key); ok {
+		return true
+	}
+	_, ok := lookupNamespace(e.env.ChatVarsRaw, key)
+	return ok
+}
+
+func (e *Engine) hasGlobalVar(key string) bool {
+	if _, ok := e.globalOverlay[key]; ok {
+		return true
+	}
+	if e.globalFlushed[key] {
+		return false
+	}
+	_, ok := lookupNamespace(e.env.Vars.Global, key)
+	return ok
+}
+
+func (c *evalContext) evalLocalShorthand(key string) string {
+	c.volatile = true
+	if val, ok := c.engine.local[key]; ok {
+		return val
+	}
+	if c.engine.localFlushed[key] {
+		return ""
+	}
+	if val, ok := lookupNamespace(c.engine.env.Vars.Chat, key); ok {
+		return formatVarValue(val)
+	}
+	if val, ok := lookupNamespace(c.engine.env.ChatVarsRaw, key); ok {
+		return formatVarValue(val)
+	}
+	return ""
+}
+
+func (c *evalContext) evalGlobalShorthand(key string) string {
+	c.volatile = true
+	return c.engine.getGlobal(key)
+}
+
+func (c *evalContext) evalXBGetVar(arg string, hasArg bool, mode xbFormat, raw string) string {
+	path := strings.TrimSpace(arg)
+	if !hasArg || path == "" {
+		return raw
+	}
+	c.volatile = true
+	var val any
+	found := false
+	if s, ok := c.engine.local[path]; ok {
+		val, found = s, true
+	} else if c.engine.localFlushed[path] {
+		return ""
+	} else if v, ok := lookupNamespace(c.engine.env.ChatVarsRaw, path); ok {
+		val, found = v, true
+	} else if v, ok := lookupNamespace(c.engine.env.Vars.Chat, path); ok {
+		val, found = v, true
+	}
+	if !found {
+		return ""
+	}
+	switch mode {
+	case xbFmtYAML:
+		return formatVarYAML(val)
+	case xbFmtYAMLIdx:
+		return formatVarYAMLIndexed(val)
+	default:
+		return formatVarValue(val)
+	}
 }
 
 func (c *evalContext) evalScopedVar(scope, arg string, hasArg, asYAML bool, raw string) string {

@@ -29,16 +29,23 @@ func seqRNG(vals ...int) func(int) int {
 
 func TestIsSupported(t *testing.T) {
 	supported := []string{
-		"char", "CHAR", " user ", "model", "newline", "noop", "original",
+		"char", "CHAR", " user ", "model", "newline", "space", "noop", "original",
+		"group", "groupNotMuted", "notChar", "charCreatorNotes", "charFirstMessage", "charVersion", "isMobile",
+		"banned", "outlet", "hasExtension",
+		"if", "IF", "#if", "else", "/if", "#/if",
 		"description", "personality", "scenario", "persona",
 		"mesExamples", "mesExamplesRaw", "charPrompt", "charJailbreak", "charInstruction",
-		"//", "trim", "reverse", "pick",
-		"setvar", "getvar", "addvar", "incvar", "decvar", "var",
-		"setglobalvar", "getglobalvar", "addglobalvar", "incglobalvar", "decglobalvar",
+		"//", "comment", "trim", "reverse", "pick",
+		"setvar", "getvar", "addvar", "incvar", "decvar", "var", "flushvar", "hasvar", "deletevar",
+		"setglobalvar", "getglobalvar", "addglobalvar", "incglobalvar", "decglobalvar", "flushglobalvar", "hasglobalvar", "deleteglobalvar",
+		"xbgetvar", "xbgetvar_yaml", "xbgetvar_yaml_idx",
+		".hp", ".stat_data.hp", "$theme",
 		"random", "roll",
-		"time", "date", "weekday", "isotime", "isodate",
+		"time", "date", "weekday", "isotime", "isodate", "idleDuration", "timeDiff", "datetimeformat",
 		"time_UTC", "time_utc+8", "time_UTC-5", "time_utc+5.5",
 		"lastMessage", "lastUserMessage", "lastCharMessage", "lastMessageId", "input",
+		"lastSwipeId", "currentSwipeId", "firstIncludedMessageId", "firstDisplayedMessageId", "allChatRange",
+		"maxPrompt", "maxContext", "maxResponse", "lastGenerationType",
 		"get_message_variable", "get_chat_variable", "get_character_variable", "get_global_variable",
 		"format_message_variable", "format_chat_variable", "format_character_variable", "format_global_variable",
 	}
@@ -48,7 +55,7 @@ func TestIsSupported(t *testing.T) {
 		}
 	}
 
-	unsupported := []string{"", "unknown", "foo", "time_utc+99", "time_utcx", "set_message_variable"}
+	unsupported := []string{"", "unknown", "foo", "time_utc+99", "time_utcx", "set_message_variable", ".", "$", ".5", "#unknown"}
 	for _, name := range unsupported {
 		if IsSupported(name) {
 			t.Errorf("IsSupported(%q) = true, want false", name)
@@ -543,5 +550,340 @@ func TestVarWritesAndFlushMacros(t *testing.T) {
 		if writes[i] != want[i] {
 			t.Fatalf("VarWrites[%d] = %+v, want %+v", i, writes[i], want[i])
 		}
+	}
+}
+
+func TestConditionalIfBlocks(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	t.Run("truthy_falsy_and_comparisons", func(t *testing.T) {
+		eng := New(Env{
+			Char: "Alice",
+			Now:  now,
+			Vars: Vars{
+				Chat:   map[string]any{"hp": 80, "name": "Alice", "flag": false},
+				Global: map[string]any{"mode": "hard"},
+			},
+		})
+		cases := []struct {
+			name     string
+			in       string
+			want     string
+			volatile bool
+		}{
+			{"empty_cond", "{{if::}}Y{{else}}N{{/if}}", "N", false},
+			{"false_literal", "{{if false}}Y{{else}}N{{/if}}", "N", false},
+			{"FALSE_upper", "{{IF FALSE}}Y{{ELSE}}N{{/IF}}", "N", false},
+			{"zero_literal", "{{if 0}}Y{{else}}N{{/if}}", "N", false},
+			{"null_literal", "{{if null}}Y{{else}}N{{/if}}", "N", false},
+			{"undefined_literal", "{{if undefined}}Y{{else}}N{{/if}}", "N", false},
+			{"true_literal", "{{if true}}Y{{else}}N{{/if}}", "Y", false},
+			{"one_literal", "{{if 1}}Y{{else}}N{{/if}}", "Y", false},
+			{"nonempty_literal", "{{if hello}}Y{{else}}N{{/if}}", "Y", false},
+			{"eq_numeric", "{{if 1 == 1.0}}Y{{else}}N{{/if}}", "Y", false},
+			{"eq_string_macro", "{{if {{char}} == Alice}}Y{{else}}N{{/if}}", "Y", false},
+			{"neq_string_quoted", `{{if "a" != "b"}}Y{{else}}N{{/if}}`, "Y", false},
+			{"gt_numeric", "{{if 10 > 2}}Y{{else}}N{{/if}}", "Y", false},
+			{"lt_numeric", "{{if 2 < 10}}Y{{else}}N{{/if}}", "Y", false},
+			{"gte_numeric", "{{if 5 >= 5}}Y{{else}}N{{/if}}", "Y", false},
+			{"lte_numeric", "{{if 4 <= 5}}Y{{else}}N{{/if}}", "Y", false},
+			{"float_dot_literal", "{{if .5 > 0}}Y{{else}}N{{/if}}", "Y", false},
+			{"nested_if", "{{if true}}{{if false}}A{{else}}B{{/if}}{{else}}C{{/if}}", "B", false},
+			{"untaken_dynamic_branch_stays_static", "{{if false}}{{time}}{{else}}static{{/if}}", "static", false},
+			{"taken_dynamic_branch_is_volatile", "{{if true}}{{time}}{{else}}static{{/if}}", "10:00", true},
+			{"dynamic_cond_getvar", "{{if {{getvar::hp}} > 50}}healthy{{else}}hurt{{/if}}", "healthy", true},
+			{"dynamic_cond_local_shorthand", "{{if .hp >= 80}}full{{else}}low{{/if}}", "full", true},
+			{"dynamic_cond_local_shorthand_falsy", "{{if .flag}}on{{else}}off{{/if}}", "off", true},
+			{"dynamic_cond_global_shorthand", "{{if $mode == hard}}HARD{{else}}EASY{{/if}}", "HARD", true},
+			{"dynamic_cond_braced_shorthand", "{{if {{.name}} == Alice}}HI{{else}}BYE{{/if}}", "HI", true},
+			{"dynamic_cond_hasvar", "{{if {{hasvar::hp}}}}yes{{else}}no{{/if}}", "yes", true},
+			{"empty_then", "{{if true}}{{else}}N{{/if}}", "", false},
+			{"empty_else", "{{if false}}Y{{else}}{{/if}}", "", false},
+			{"unclosed_if_preserved", "a{{if true}}b", "a{{if true}}b", false},
+			{"multiline_strip_true", "A\n{{if true}}\nB\n{{/if}}\nC", "A\nB\nC", false},
+			{"multiline_strip_false_empty", "A\n{{if false}}\nB\n{{/if}}\nC", "A\nC", false},
+			{"multiline_strip_else", "A\n{{if false}}\nno\n{{else}}\nyes\n{{/if}}\nC", "A\nyes\nC", false},
+			{"hash_preserve_true", "A\n{{#if true}}\nB\n{{/if}}\nC", "A\n\nB\n\nC", false},
+			{"hash_preserve_false", "A\n{{#if false}}\nB\n{{/if}}\nC", "A\n\nC", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := eng.Eval(tc.in, EvalOptions{})
+				if res.Text != tc.want || res.Volatile != tc.volatile {
+					t.Errorf("Eval(%q) = %+v, want text=%q volatile=%v", tc.in, res, tc.want, tc.volatile)
+				}
+			})
+		}
+	})
+
+	t.Run("lazy_branch_evaluation_no_side_effects", func(t *testing.T) {
+		eng := New(Env{})
+		res := eng.Eval("{{if false}}{{setvar::skip1::1}}{{incvar::skip2}}{{setglobalvar::skip3::1}}{{else}}{{setvar::ran::yes}}ok{{/if}}|{{if true}}hit{{else}}{{setvar::skip4::1}}{{/if}}|{{if true}}{{if false}}{{setvar::skip5::1}}{{else}}deep{{/if}}{{else}}{{setvar::skip6::1}}{{/if}}", EvalOptions{})
+		if res.Text != "ok|hit|deep" {
+			t.Fatalf("got %q, want %q", res.Text, "ok|hit|deep")
+		}
+		lv := eng.LocalVars()
+		if lv["ran"] != "yes" || len(lv) != 1 {
+			t.Fatalf("unexpected LocalVars (untaken branch executed?): %v", lv)
+		}
+		if len(eng.GlobalVars()) != 0 {
+			t.Fatalf("unexpected GlobalVars (untaken branch executed?): %v", eng.GlobalVars())
+		}
+	})
+
+	t.Run("static_only_and_dynamic_only", func(t *testing.T) {
+		eng := New(Env{Char: "Alice"})
+		stIn := "{{char}} {{if true}}{{setvar::x::1}}Y{{else}}N{{/if}}"
+		stRes := eng.Eval(stIn, EvalOptions{StaticOnly: true})
+		if stRes.Text != "Alice {{if true}}{{setvar::x::1}}Y{{else}}N{{/if}}" || stRes.Volatile {
+			t.Errorf("StaticOnly got %+v", stRes)
+		}
+		if len(eng.LocalVars()) != 0 {
+			t.Errorf("StaticOnly must not evaluate if branch, got %v", eng.LocalVars())
+		}
+		dynRes := eng.Eval("{{if true}}{{char}}!{{/if}}", EvalOptions{DynamicOnly: true})
+		if dynRes.Text != "{{char}}!" || dynRes.Volatile {
+			t.Errorf("DynamicOnly got %+v", dynRes)
+		}
+	})
+
+	t.Run("hash_flag_non_if_macro", func(t *testing.T) {
+		eng := New(Env{Char: "Alice"})
+		res := eng.Eval("A\n{{#setvar::k::v}}\n{{#char}}\nB", EvalOptions{})
+		if res.Text != "A\n\nAlice\nB" || res.Volatile {
+			t.Errorf("hash flag non-if got %+v", res)
+		}
+		if eng.LocalVars()["k"] != "v" {
+			t.Errorf("expected k=v in LocalVars, got %v", eng.LocalVars())
+		}
+	})
+}
+
+func TestVarShorthandAndCommentsAndSpace(t *testing.T) {
+	eng := New(Env{
+		Vars: Vars{
+			Chat:   map[string]any{"Mood": "happy", "nested": map[string]any{"lv": 3}},
+			Global: map[string]any{"UserTheme": "dark", "shared": "G"},
+		},
+		ChatVarsRaw: map[string]any{"rawOnly": "R1"},
+	})
+
+	// Shorthands always mark Volatile=true, even for local/global overlays set on Engine.
+	if res := eng.Eval("{{setvar::LocalX::42}}{{.LocalX}}|{{.Mood}}|{{.nested.lv}}|{{.rawOnly}}|{{.UserTheme}}", EvalOptions{}); res.Text != "42|happy|3|R1|" || !res.Volatile {
+		t.Errorf("local shorthand got %+v, want '42|happy|3|R1|' (volatile=true)", res)
+	}
+	if res := eng.Eval("{{setglobalvar::GlobalX::ok}}{{$GlobalX}}|{{$UserTheme}}|{{$Mood}}", EvalOptions{}); res.Text != "ok|dark|" || !res.Volatile {
+		t.Errorf("global shorthand got %+v, want 'ok|dark|' (volatile=true)", res)
+	}
+	// Deleted via deletevar / deleteglobalvar.
+	if res := eng.Eval("{{deletevar::Mood}}{{.Mood}}|{{deleteglobalvar::UserTheme}}{{$UserTheme}}", EvalOptions{}); res.Text != "|" || !res.Volatile {
+		t.Errorf("deleted shorthand got %+v, want '|' (volatile=true)", res)
+	}
+
+	// Comments, space, and comment side-effect suppression.
+	eng2 := New(Env{Char: "Alice"})
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"comment_macro", "a{{comment::hidden {{setvar::leaked::1}} end}}b", "ab"},
+		{"comment_space_form", "a{{comment hidden note}}b", "ab"},
+		{"comment_preserves_commentary", "{{commentary}}", "{{commentary}}"},
+		{"space_single", "a{{space}}b", "a b"},
+		{"space_count_colons", "a{{space::4}}b", "a    b"},
+		{"space_count_space", "a{{space 3}}b", "a   b"},
+		{"space_zero", "a{{space::0}}b", "ab"},
+		{"space_invalid_neg", "a{{space::-1}}b", "a{{space::-1}}b"},
+		{"space_invalid_text", "a{{space::abc}}b", "a{{space::abc}}b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := eng2.Eval(tc.in, EvalOptions{})
+			if res.Text != tc.want || res.Volatile {
+				t.Errorf("got %+v, want %q (volatile=false)", res, tc.want)
+			}
+		})
+	}
+	if _, leaked := eng2.LocalVars()["leaked"]; leaked {
+		t.Errorf("comment:: setvar should not execute")
+	}
+	if res := eng2.Eval("{{comment::keep me}}", EvalOptions{StaticOnly: true}); res.Text != "{{comment::keep me}}" || res.Volatile {
+		t.Errorf("StaticOnly comment:: got %+v", res)
+	}
+}
+
+func TestNewStaticBuiltins(t *testing.T) {
+	eng := New(Env{
+		Char:                "Alice",
+		User:                "Bob",
+		Group:               "Alice, Carol",
+		GroupNotMuted:       "Alice",
+		NotChar:             "Bob, Carol",
+		CharCreatorNotes:    "Made for {{char}}",
+		CharFirstMessage:    "Hello {{user}}!",
+		CharVersion:         "2.1.0",
+		Original:            "BASE_PROMPT",
+		IsMobile:            true,
+		InstalledExtensions: map[string]bool{"LittleWhiteBox": true, "DisabledExt": false},
+	})
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"original", "{{original}}", "BASE_PROMPT"},
+		{"group", "{{group}}", "Alice, Carol"},
+		{"groupNotMuted", "{{groupNotMuted}}", "Alice"},
+		{"notChar", "{{notChar}}", "Bob, Carol"},
+		{"charCreatorNotes", "{{charCreatorNotes}}", "Made for Alice"},
+		{"charFirstMessage", "{{charFirstMessage}}", "Hello Bob!"},
+		{"charVersion", "{{charVersion}}", "2.1.0"},
+		{"isMobile_true", "{{isMobile}}", "true"},
+		{"hasExtension_exact", "{{hasExtension::LittleWhiteBox}}", "true"},
+		{"hasExtension_case_insensitive", "{{hasExtension::littlewhitebox}}", "true"},
+		{"hasExtension_disabled", "{{hasExtension::DisabledExt}}", "false"},
+		{"hasExtension_missing", "{{hasExtension::NonExistent}}", "false"},
+		{"banned_empty", "{{banned}}", ""},
+		{"banned_arg", "{{banned::spoiler}}", ""},
+		{"outlet_arg", "{{outlet::my_outlet}}", ""},
+		{"outlet_empty", "{{outlet}}", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := eng.Eval(tc.in, EvalOptions{})
+			if res.Text != tc.want {
+				t.Errorf("%s -> got %q, want %q", tc.in, res.Text, tc.want)
+			}
+			if res.Volatile {
+				t.Errorf("%s -> expected Volatile=false", tc.in)
+			}
+		})
+	}
+
+	engDesktop := New(Env{IsMobile: false})
+	if res := engDesktop.Eval("{{isMobile}}", EvalOptions{}); res.Text != "false" || res.Volatile {
+		t.Errorf("isMobile=false got %+v", res)
+	}
+}
+
+func TestNewDynamicBuiltinsAndVolatileFlags(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 5, 9, 0, time.UTC)
+	ov, err := state.ParseJSON([]byte(`{"hp":120,"items":["sword",{"name":"ring","qty":2}],"meta":{"ok":true}}`))
+	if err != nil {
+		t.Fatalf("parse json: %v", err)
+	}
+	eng := New(Env{
+		Now:                     now,
+		LastMessageTime:         now.Add(-(2*time.Hour + 15*time.Minute)),
+		Messages:                []Message{{Role: "user", Content: "hi"}, {Role: "assistant", Content: "yo"}, {Role: "user", Content: "next"}},
+		MaxPrompt:               8192,
+		MaxContext:              32768,
+		MaxResponse:             1024,
+		LastSwipeID:             3,
+		CurrentSwipeID:          1,
+		FirstIncludedMessageID:  2,
+		FirstDisplayedMessageID: 0,
+		LastGenerationType:      "normal",
+		Vars: Vars{
+			Chat:   map[string]any{"chatOnly": "c1", "fallback": "from_chat"},
+			Global: map[string]any{"globOnly": "g1"},
+		},
+		ChatVarsRaw: map[string]any{
+			"stat": ov,
+			"list": []any{"alpha", "beta"},
+		},
+	})
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"idleDuration", "{{idleDuration}}", "2h 15m"},
+		{"timeDiff_iso", "{{timeDiff::2026-12-19T10:00:00Z::2026-12-19T12:30:00Z}}", "2h 30m"},
+		{"timeDiff_reversed", "{{timeDiff::2026-12-21T10:00:00Z::2026-12-19T06:00:00Z}}", "2d 4h"},
+		{"timeDiff_unix_sec", "{{timeDiff::1700000000::1700000045}}", "45s"},
+		{"timeDiff_unix_ms", "{{timeDiff::1700000000000::1700000300000}}", "5m"},
+		{"datetimeformat_full", "{{datetimeformat::YYYY-MM-DD HH:mm:ss}}", "2026-12-19 14:05:09"},
+		{"datetimeformat_12h_ampm", "{{datetimeformat::hh:mm A [UTC]Z}}", "02:05 PM UTC+00:00"},
+		{"datetimeformat_weekday_month", "{{datetimeformat::dddd, MMMM D, YYYY}}", "Saturday, December 19, 2026"},
+		{"lastGenerationType", "{{lastGenerationType}}", "normal"},
+		{"currentSwipeId", "{{currentSwipeId}}", "1"},
+		{"lastSwipeId", "{{lastSwipeId}}", "3"},
+		{"firstIncludedMessageId", "{{firstIncludedMessageId}}", "2"},
+		{"firstDisplayedMessageId", "{{firstDisplayedMessageId}}", "0"},
+		{"allChatRange", "{{allChatRange}}", "0-2"},
+		{"maxPrompt", "{{maxPrompt}}", "8192"},
+		{"maxContext", "{{maxContext}}", "32768"},
+		{"maxResponse", "{{maxResponse}}", "1024"},
+		{"hasvar_chat_true", "{{hasvar::chatOnly}}", "true"},
+		{"hasvar_raw_true", "{{hasvar::stat.hp}}", "true"},
+		{"hasvar_global_false", "{{hasvar::globOnly}}", "false"},
+		{"hasvar_missing_false", "{{hasvar::nope}}", "false"},
+		{"hasglobalvar_true", "{{hasglobalvar::globOnly}}", "true"},
+		{"hasglobalvar_chat_false", "{{hasglobalvar::chatOnly}}", "false"},
+		{"xbgetvar_scalar", "{{xbgetvar::stat.hp}}", "120"},
+		{"xbgetvar_nested_bracket", "{{xbgetvar::stat.items[1].name}}", "ring"},
+		{"xbgetvar_object_json", "{{xbgetvar::stat.meta}}", `{"ok":true}`},
+		{"xbgetvar_array_json", "{{xbgetvar::list}}", `["alpha","beta"]`},
+		{"xbgetvar_fallback_chat", "{{xbgetvar::fallback}}", "from_chat"},
+		{"xbgetvar_missing", "{{xbgetvar::no.such.path}}", ""},
+		{"xbgetvar_yaml", "{{xbgetvar_yaml::stat.meta}}", "ok: true"},
+		{"shorthand_local", "{{.chatOnly}}", "c1"},
+		{"shorthand_global", "{{$globOnly}}", "g1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := eng.Eval(tc.in, EvalOptions{})
+			if res.Text != tc.want {
+				t.Errorf("%s -> got %q, want %q", tc.in, res.Text, tc.want)
+			}
+			if !res.Volatile {
+				t.Errorf("%s -> MUST have Volatile=true (ADR-0003)", tc.in)
+			}
+		})
+	}
+
+	// xbgetvar_yaml_idx must emit # [0] and # [1] array index comments and set Volatile=true.
+	idxRes := eng.Eval("{{xbgetvar_yaml_idx::stat.items}}", EvalOptions{})
+	if !idxRes.Volatile {
+		t.Errorf("xbgetvar_yaml_idx MUST have Volatile=true")
+	}
+	if !strings.Contains(idxRes.Text, "# [0]") || !strings.Contains(idxRes.Text, "# [1]") || !strings.Contains(idxRes.Text, "sword") || !strings.Contains(idxRes.Text, "name: ring") {
+		t.Errorf("xbgetvar_yaml_idx unexpected output:\n%s", idxRes.Text)
+	}
+
+	// deletevar / deleteglobalvar mark Volatile=true and record deletions.
+	delRes := eng.Eval("{{deletevar::chatOnly}}{{hasvar::chatOnly}}|{{deleteglobalvar::globOnly}}{{hasglobalvar::globOnly}}", EvalOptions{})
+	if delRes.Text != "false|false" || !delRes.Volatile {
+		t.Errorf("deletevar/deleteglobalvar got %+v, want 'false|false' (volatile=true)", delRes)
+	}
+	delWrites := eng.VarWrites()
+	if len(delWrites) != 2 || delWrites[0] != (VarWrite{Scope: "chat", Key: "chatOnly", Deleted: true}) || delWrites[1] != (VarWrite{Scope: "global", Key: "globOnly", Deleted: true}) {
+		t.Errorf("unexpected VarWrites after deletevar/deleteglobalvar: %+v", delWrites)
+	}
+
+	// Isolated Volatile check for deletevar and deleteglobalvar individually.
+	if r := New(Env{}).Eval("{{deletevar::x}}", EvalOptions{}); !r.Volatile {
+		t.Errorf("deletevar MUST set Volatile=true")
+	}
+	if r := New(Env{}).Eval("{{deleteglobalvar::x}}", EvalOptions{}); !r.Volatile {
+		t.Errorf("deleteglobalvar MUST set Volatile=true")
+	}
+
+	// Edge cases: empty Messages allChatRange, zero LastMessageTime idleDuration.
+	emptyEng := New(Env{Now: now})
+	if r := emptyEng.Eval("{{allChatRange}}", EvalOptions{}); r.Text != "" || !r.Volatile {
+		t.Errorf("empty allChatRange got %+v", r)
+	}
+	if r := emptyEng.Eval("{{idleDuration}}", EvalOptions{}); r.Text != "" || !r.Volatile {
+		t.Errorf("zero idleDuration got %+v", r)
+	}
+	// xbgetvar sees local overlay written via setvar.
+	localEng := New(Env{ChatVarsRaw: map[string]any{"k": "old"}})
+	if r := localEng.Eval("{{setvar::k::new}}{{xbgetvar::k}}", EvalOptions{}); r.Text != "new" || !r.Volatile {
+		t.Errorf("xbgetvar local overlay got %+v", r)
 	}
 }

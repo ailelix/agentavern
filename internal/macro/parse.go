@@ -79,13 +79,26 @@ func skipEJS(s string, i int) (next int, isTag bool) {
 	return i + 2 + end + 2, true
 }
 
-// isCommentOpen reports whether s[i:] (starting at "{{") opens a {{// ...}} comment.
+// isCommentOpen reports whether s[i:] (starting at "{{") opens a {{// ...}} or {{comment::...}} comment.
 func isCommentOpen(s string, i int) bool {
 	j := i + 2
 	for j < len(s) && isMacroWS(s[j]) {
 		j++
 	}
-	return strings.HasPrefix(s[j:], "//")
+	if strings.HasPrefix(s[j:], "//") {
+		return true
+	}
+	if j < len(s) && s[j] == '#' {
+		j++
+	}
+	const kw = "comment"
+	if j+len(kw) <= len(s) && strings.EqualFold(s[j:j+len(kw)], kw) {
+		after := j + len(kw)
+		if after < len(s) && (s[after] == ':' || isMacroWS(s[after])) {
+			return true
+		}
+	}
+	return false
 }
 
 // scanCommentEnd returns the index right after the matching "}}" of a comment starting at i.
@@ -212,6 +225,34 @@ func (c *evalContext) evalText(text string, depth int) string {
 				i = end
 				continue
 			}
+			// Intercept scoped {{if condition}}...{{else}}...{{/if}} for lazy branch evaluation.
+			if condRaw, openEnd, preserveWS, ok := parseIfOpen(text, i); ok {
+				thenBody, elseBody, closeEnd, found := scanIfBlock(text, openEnd)
+				if found {
+					if c.opts.StaticOnly || overflow > 0 || len(stack)-1+depth >= maxDepth {
+						stack[len(stack)-1].write(text[i:closeEnd])
+					} else {
+						chosen := elseBody
+						if c.evalCondition(condRaw, depth+len(stack)) {
+							chosen = thenBody
+						}
+						if !preserveWS {
+							chosen = stripOneLeadingNewline(chosen)
+							chosen = stripOneTrailingNewline(chosen)
+						}
+						out := c.evalText(chosen, depth+len(stack))
+						parent := &stack[len(stack)-1]
+						parent.write(out)
+						i = closeEnd
+						if !preserveWS && out == "" && (len(parent.buf) == 0 || parent.buf[len(parent.buf)-1] == '\n') {
+							i += leadingNewlineLen(text[i:])
+						}
+						continue
+					}
+					i = closeEnd
+					continue
+				}
+			}
 			if overflow > 0 || len(stack)-1+depth >= maxDepth {
 				overflow++
 				stack[len(stack)-1].write("{{")
@@ -277,12 +318,24 @@ func (c *evalContext) isTrimTag(inner string) bool {
 }
 
 func parseMacroTag(inner string) (name, arg string, hasArg bool, kind sepKind) {
+	name, arg, hasArg, kind, _ = parseMacroTagFlags(inner)
+	return
+}
+
+func parseMacroTagFlags(inner string) (name, arg string, hasArg bool, kind sepKind, preserveWS bool) {
 	trimmed := strings.TrimLeftFunc(inner, unicode.IsSpace)
 	if trimmed == "" {
-		return "", "", false, sepNone
+		return "", "", false, sepNone, false
 	}
 	if strings.HasPrefix(trimmed, "//") {
-		return "//", trimmed[2:], true, sepNone
+		return "//", trimmed[2:], true, sepNone, false
+	}
+	if strings.HasPrefix(trimmed, "#") {
+		preserveWS = true
+		trimmed = trimmed[1:]
+		if trimmed == "" {
+			return "", "", false, sepNone, true
+		}
 	}
 
 	end := len(trimmed)
@@ -306,23 +359,270 @@ func parseMacroTag(inner string) (name, arg string, hasArg bool, kind sepKind) {
 	name = strings.ToLower(trimmed[:end])
 	switch kind {
 	case sepDoubleColon:
-		return name, trimmed[end+2:], true, sepDoubleColon
+		return name, trimmed[end+2:], true, sepDoubleColon, preserveWS
 	case sepColon:
-		return name, trimmed[end+1:], true, sepColon
+		return name, trimmed[end+1:], true, sepColon, preserveWS
 	case sepSpace:
 		rest := strings.TrimLeftFunc(trimmed[end:], unicode.IsSpace)
 		if rest == "" {
-			return name, "", false, sepNone
+			return name, "", false, sepNone, preserveWS
 		}
 		if strings.HasPrefix(rest, "::") {
-			return name, rest[2:], true, sepDoubleColon
+			return name, rest[2:], true, sepDoubleColon, preserveWS
 		}
 		if strings.HasPrefix(rest, ":") {
-			return name, rest[1:], true, sepColon
+			return name, rest[1:], true, sepColon, preserveWS
 		}
-		return name, rest, true, sepSpace
+		return name, rest, true, sepSpace, preserveWS
 	default:
-		return name, "", false, sepNone
+		return name, "", false, sepNone, preserveWS
+	}
+}
+
+// parseIfOpen checks whether s[i:] opens a scoped {{if cond}} or {{#if cond}} tag.
+// It depth-matches nested {{...}} inside the condition.
+func parseIfOpen(s string, i int) (condRaw string, openEnd int, preserveWS, ok bool) {
+	j := i + 2
+	for j < len(s) && isMacroWS(s[j]) {
+		j++
+	}
+	if j < len(s) && s[j] == '#' {
+		preserveWS = true
+		j++
+	}
+	if j+2 > len(s) || !strings.EqualFold(s[j:j+2], "if") {
+		return "", 0, false, false
+	}
+	after := j + 2
+	if after >= len(s) || (s[after] != ':' && !isMacroWS(s[after])) {
+		return "", 0, false, false
+	}
+	end, closed := scanCommentEnd(s, i)
+	if !closed {
+		return "", 0, false, false
+	}
+	inner := s[i+2 : end-2]
+	name, arg, hasArg, _, pws := parseMacroTagFlags(inner)
+	if name != "if" || !hasArg {
+		return "", 0, false, false
+	}
+	return arg, end, pws, true
+}
+
+func isElseTag(inner string) bool {
+	name, _, hasArg, _ := parseMacroTag(inner)
+	return name == "else" && !hasArg
+}
+
+func isIfCloseTag(inner string) bool {
+	name, _, hasArg, _ := parseMacroTag(inner)
+	return name == "/if" && !hasArg
+}
+
+// scanIfBlock scans from right after the opening {{if ...}} tag to find the matching
+// top-level {{else}} (optional) and {{/if}}, skipping EJS blocks, escapes, comments,
+// and nested {{if}}...{{/if}} blocks.
+func scanIfBlock(s string, openEnd int) (thenBody, elseBody string, closeEnd int, found bool) {
+	n := len(s)
+	depth := 0
+	elseStart := -1
+	elseBodyStart := -1
+	for i := openEnd; i < n; {
+		if i+1 < n && s[i] == '<' && s[i+1] == '%' {
+			next, _ := skipEJS(s, i)
+			i = next
+			continue
+		}
+		if s[i] == '\\' && i+2 < n && ((s[i+1] == '{' && s[i+2] == '{') || (s[i+1] == '}' && s[i+2] == '}')) {
+			i += 3
+			continue
+		}
+		if i+1 < n && s[i] == '{' && s[i+1] == '{' {
+			if isCommentOpen(s, i) {
+				end, _ := scanCommentEnd(s, i)
+				i = end
+				continue
+			}
+			if _, nestedEnd, _, ok := parseIfOpen(s, i); ok {
+				depth++
+				i = nestedEnd
+				continue
+			}
+			end, closed := scanCommentEnd(s, i)
+			if !closed {
+				return "", "", 0, false
+			}
+			inner := s[i+2 : end-2]
+			if isIfCloseTag(inner) {
+				if depth == 0 {
+					if elseStart >= 0 {
+						return s[openEnd:elseStart], s[elseBodyStart:i], end, true
+					}
+					return s[openEnd:i], "", end, true
+				}
+				depth--
+				i = end
+				continue
+			}
+			if depth == 0 && elseStart < 0 && isElseTag(inner) {
+				elseStart = i
+				elseBodyStart = end
+				i = end
+				continue
+			}
+			i = end
+			continue
+		}
+		i++
+	}
+	return "", "", 0, false
+}
+
+func leadingNewlineLen(s string) int {
+	if strings.HasPrefix(s, "\r\n") {
+		return 2
+	}
+	if strings.HasPrefix(s, "\n") {
+		return 1
+	}
+	return 0
+}
+
+func stripOneLeadingNewline(s string) string {
+	return s[leadingNewlineLen(s):]
+}
+
+func stripOneTrailingNewline(s string) string {
+	if strings.HasSuffix(s, "\r\n") {
+		return s[:len(s)-2]
+	}
+	if strings.HasSuffix(s, "\n") {
+		return s[:len(s)-1]
+	}
+	return s
+}
+
+func (c *evalContext) evalCondition(condRaw string, depth int) bool {
+	if leftRaw, op, rightRaw, ok := splitConditionOp(condRaw); ok {
+		left := c.evalCondValue(leftRaw, depth)
+		right := c.evalCondValue(rightRaw, depth)
+		lf, lok := parseFloatStrict(left)
+		rf, rok := parseFloatStrict(right)
+		switch op {
+		case "==":
+			if lok && rok {
+				return lf == rf
+			}
+			return left == right
+		case "!=":
+			if lok && rok {
+				return lf != rf
+			}
+			return left != right
+		case ">":
+			if lok && rok {
+				return lf > rf
+			}
+			return left > right
+		case "<":
+			if lok && rok {
+				return lf < rf
+			}
+			return left < right
+		case ">=":
+			if lok && rok {
+				return lf >= rf
+			}
+			return left >= right
+		case "<=":
+			if lok && rok {
+				return lf <= rf
+			}
+			return left <= right
+		}
+	}
+	return isTruthy(c.evalCondValue(condRaw, depth))
+}
+
+func (c *evalContext) evalCondValue(raw string, depth int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "{{") {
+		return stripMatchingQuotes(strings.TrimSpace(c.evalText(trimmed, depth)))
+	}
+	// Support bare variable shorthand (.name / $name) inside {{if ...}} conditions.
+	if isVarShorthandName(trimmed) {
+		if trimmed[0] == '.' {
+			return c.evalLocalShorthand(trimmed[1:])
+		}
+		return c.evalGlobalShorthand(trimmed[1:])
+	}
+	return stripMatchingQuotes(trimmed)
+}
+
+func splitConditionOp(s string) (left, op, right string, ok bool) {
+	braceDepth := 0
+	var quote byte
+	n := len(s)
+	for i := 0; i < n; i++ {
+		ch := s[i]
+		if quote != 0 {
+			if ch == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if i+1 < n && ch == '{' && s[i+1] == '{' {
+			braceDepth++
+			i++
+			continue
+		}
+		if i+1 < n && ch == '}' && s[i+1] == '}' {
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			i++
+			continue
+		}
+		if braceDepth > 0 {
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			continue
+		}
+		if i+1 < n {
+			two := s[i : i+2]
+			if two == "==" || two == "!=" || two == ">=" || two == "<=" {
+				return s[:i], two, s[i+2:], true
+			}
+		}
+		if ch == '>' || ch == '<' {
+			return s[:i], s[i : i+1], s[i+1:], true
+		}
+	}
+	return s, "", "", false
+}
+
+func stripMatchingQuotes(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func isTruthy(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "false", "0", "null", "undefined":
+		return false
+	default:
+		return true
 	}
 }
 

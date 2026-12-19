@@ -10,43 +10,69 @@ import (
 
 var supported = map[string]bool{
 	// Static / character / base macros
-	"char":            true,
-	"user":            true,
-	"description":     true,
-	"personality":     true,
-	"scenario":        true,
-	"persona":         true,
-	"mesexamples":     true,
-	"mesexamplesraw":  true,
-	"charprompt":      true,
-	"charjailbreak":   true,
-	"charinstruction": true,
-	"newline":         true,
-	"noop":            true,
-	"original":        true,
-	"model":           true,
+	"char":             true,
+	"user":             true,
+	"group":            true,
+	"groupnotmuted":    true,
+	"notchar":          true,
+	"description":      true,
+	"personality":      true,
+	"scenario":         true,
+	"persona":          true,
+	"mesexamples":      true,
+	"mesexamplesraw":   true,
+	"charprompt":       true,
+	"charjailbreak":    true,
+	"charinstruction":  true,
+	"charcreatornotes": true,
+	"charfirstmessage": true,
+	"charversion":      true,
+	"ismobile":         true,
+	"newline":          true,
+	"space":            true,
+	"noop":             true,
+	"original":         true,
+	"model":            true,
+	"banned":           true,
+	"outlet":           true,
+	"hasextension":     true,
+
+	// Control flow
+	"if":   true,
+	"else": true,
+	"/if":  true,
 
 	// Comments, whitespace, string utilities
 	"//":      true,
+	"comment": true,
 	"trim":    true,
 	"reverse": true,
 
 	// Local variable macros
-	"setvar":   true,
-	"getvar":   true,
-	"addvar":   true,
-	"incvar":   true,
-	"decvar":   true,
-	"var":      true,
-	"flushvar": true,
+	"setvar":    true,
+	"getvar":    true,
+	"addvar":    true,
+	"incvar":    true,
+	"decvar":    true,
+	"var":       true,
+	"flushvar":  true,
+	"hasvar":    true,
+	"deletevar": true,
 
 	// Global variable macros
-	"setglobalvar":   true,
-	"getglobalvar":   true,
-	"addglobalvar":   true,
-	"incglobalvar":   true,
-	"decglobalvar":   true,
-	"flushglobalvar": true,
+	"setglobalvar":    true,
+	"getglobalvar":    true,
+	"addglobalvar":    true,
+	"incglobalvar":    true,
+	"decglobalvar":    true,
+	"flushglobalvar":  true,
+	"hasglobalvar":    true,
+	"deleteglobalvar": true,
+
+	// LittleWhiteBox chat variable macros
+	"xbgetvar":          true,
+	"xbgetvar_yaml":     true,
+	"xbgetvar_yaml_idx": true,
 
 	// Deterministic chat-seeded choice
 	"pick": true,
@@ -58,6 +84,18 @@ var supported = map[string]bool{
 	"lastusermessage":           true,
 	"lastcharmessage":           true,
 	"lastmessageid":             true,
+	"lastswipeid":               true,
+	"currentswipeid":            true,
+	"firstincludedmessageid":    true,
+	"firstdisplayedmessageid":   true,
+	"allchatrange":              true,
+	"maxprompt":                 true,
+	"maxcontext":                true,
+	"maxresponse":               true,
+	"lastgenerationtype":        true,
+	"idleduration":              true,
+	"timediff":                  true,
+	"datetimeformat":            true,
 	"input":                     true,
 	"time":                      true,
 	"date":                      true,
@@ -78,11 +116,35 @@ var supported = map[string]bool{
 // IsSupported reports whether the macro name (case-insensitive) is supported.
 func IsSupported(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasPrefix(lower, "#") && len(lower) > 1 {
+		lower = lower[1:]
+	}
 	if supported[lower] {
+		return true
+	}
+	if isVarShorthandName(lower) {
 		return true
 	}
 	_, ok := parseTimeUTCName(lower)
 	return ok
+}
+
+func isVarShorthandName(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	if s[0] != '.' && s[0] != '$' {
+		return false
+	}
+	if s[0] == '.' && s[1] >= '0' && s[1] <= '9' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if isMacroWS(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // parseTimeUTCName parses names of the form "time_utc+8", "time_utc-5", or "time_utc+5.5".
@@ -119,23 +181,41 @@ type Vars struct {
 // Env supplies static fields, dynamic turn context, and variable snapshots to an Engine.
 type Env struct {
 	// Static / character / persona fields
-	Char          string
-	User          string
-	Description   string
-	Personality   string
-	Scenario      string
-	Persona       string
-	MesExamples   string
-	CharPrompt    string
-	CharJailbreak string
-	Model         string
-	Original      string
+	Char             string
+	User             string
+	Group            string
+	GroupNotMuted    string
+	NotChar          string
+	Description      string
+	Personality      string
+	Scenario         string
+	Persona          string
+	MesExamples      string
+	CharPrompt       string
+	CharJailbreak    string
+	CharCreatorNotes string
+	CharFirstMessage string
+	CharVersion      string
+	IsMobile         bool
+	Model            string
+	Original         string
 
 	// Dynamic context
-	ChatID   uint64
-	Now      time.Time
-	Messages []Message
-	Input    string // defaults to last user message in Messages when empty
+	ChatID                  uint64
+	Now                     time.Time
+	Messages                []Message
+	Input                   string // defaults to last user message in Messages when empty
+	MaxPrompt               int
+	MaxContext              int
+	MaxResponse             int
+	LastSwipeID             int
+	CurrentSwipeID          int
+	FirstIncludedMessageID  int
+	FirstDisplayedMessageID int
+	LastGenerationType      string
+	InstalledExtensions     map[string]bool
+	LastMessageTime         time.Time
+	ChatVarsRaw             map[string]any
 
 	// Variable namespaces (read-only snapshots from chat/character/global/state)
 	Vars Vars

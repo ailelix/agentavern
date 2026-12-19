@@ -3,6 +3,7 @@ package macro
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -237,7 +238,7 @@ func formatVarValue(v any) string {
 	}
 }
 
-func formatVarYAML(v any) string {
+func toOrderedYAMLNode(v any) *yaml.Node {
 	var ov *state.OrderedValue
 	switch x := v.(type) {
 	case *state.OrderedValue:
@@ -247,22 +248,60 @@ func formatVarYAML(v any) string {
 	default:
 		raw := marshalCompactJSON(v)
 		if raw == "" {
-			return ""
+			return nil
 		}
 		parsed, err := state.ParseJSON([]byte(raw))
 		if err != nil {
-			return ""
+			return nil
 		}
 		ov = parsed
 	}
 	if ov == nil {
-		return "null"
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
 	}
-	b, err := yaml.Marshal(ov.ToYAMLNode())
+	return ov.ToYAMLNode()
+}
+
+func formatVarYAML(v any) string {
+	node := toOrderedYAMLNode(v)
+	if node == nil {
+		return ""
+	}
+	b, err := yaml.Marshal(node)
 	if err != nil {
 		return ""
 	}
 	return strings.TrimRight(string(b), "\n")
+}
+
+func formatVarYAMLIndexed(v any) string {
+	node := toOrderedYAMLNode(v)
+	if node == nil {
+		return ""
+	}
+	annotateYAMLIndices(node)
+	b, err := yaml.Marshal(node)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimRight(string(b), "\n")
+}
+
+func annotateYAMLIndices(node *yaml.Node) {
+	if node == nil {
+		return
+	}
+	switch node.Kind {
+	case yaml.SequenceNode:
+		for i, item := range node.Content {
+			item.HeadComment = fmt.Sprintf("[%d]", i)
+			annotateYAMLIndices(item)
+		}
+	case yaml.MappingNode, yaml.DocumentNode:
+		for _, child := range node.Content {
+			annotateYAMLIndices(child)
+		}
+	}
 }
 
 func marshalCompactJSON(v any) string {
