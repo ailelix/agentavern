@@ -681,11 +681,13 @@ export const api = {
 			mode: 'generate' | 'raw';
 			user_input?: string;
 			prompts?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
-		}
+		},
+		signal?: AbortSignal
 	) =>
 		apiFetch<{ text: string }>(`/api/chats/${chatId}/generate`, {
 			method: 'POST',
-			body: JSON.stringify(req)
+			body: JSON.stringify(req),
+			signal
 		}),
 
 	listCharacterScripts: (charId: number) =>

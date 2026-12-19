@@ -294,6 +294,11 @@
 				const failure = await run();
 				if (failure) throw new Error(failure);
 			},
+			onStopGeneration: () => {
+				if (!abortCtrl) return false;
+				abortCtrl.abort();
+				return true;
+			},
 			onNewChat: async () => {
 				if (!chat) return;
 				const created = await api.createCharacterChat(chat.character_id, {

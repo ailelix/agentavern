@@ -42,6 +42,7 @@ export interface ScriptButton {
 }
 
 export interface GenerateOptions {
+	generation_id?: string;
 	user_input?: string;
 	should_stream?: boolean;
 	should_silence?: boolean;
@@ -70,6 +71,8 @@ export interface CompatHostHooks {
 	onNewChat?: () => Promise<void>;
 	/** Runs a turn and resolves once the reply is saved; rejects with the reason otherwise. */
 	onGenerate?: (type: GenerateTurnType) => Promise<void>;
+	/** Aborts the host's active chat generation stream; returns true if one was aborted. */
+	onStopGeneration?: () => boolean;
 	onScriptButtonsChange?: (scriptId: string, buttons: ScriptButton[]) => void;
 	onVariablesChanged?: (scope: string, data: Record<string, unknown>, key?: string) => void;
 	onStateChanged?: (floor: number, statData: Record<string, unknown>) => void;

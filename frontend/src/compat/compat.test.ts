@@ -1083,7 +1083,6 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		host.unregisterIframe('script-zero-cost');
 	});
 
-
 	it('delegates legacy lorebook APIs and remaining worldbook helpers cleanly', async () => {
 		const host = installCompatHost();
 		setupMockChat(host, [{ id: 101, floor: 0, role: 'assistant', content: 'hi' }]);
@@ -1460,5 +1459,56 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		assert.deepEqual(globalRules[0].destination, { display: true, prompt: true });
 
 		host.unregisterIframe('script-regex-test');
+	});
+
+	it('aborts active compat generations and calls onStopGeneration hook', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 101, floor: 0, role: 'assistant', content: 'hi' }]);
+
+		let hostStopped = 0;
+		host.setHooks({
+			onStopGeneration: () => {
+				hostStopped++;
+				return true;
+			}
+		});
+
+		fetchHandler = (_url, init) =>
+			new Promise<Response>((_resolve, reject) => {
+				const signal = init?.signal;
+				if (signal?.aborted) {
+					reject(new DOMException('Aborted', 'AbortError'));
+					return;
+				}
+				signal?.addEventListener('abort', () => {
+					reject(new DOMException('Aborted', 'AbortError'));
+				});
+			});
+
+		const b = host.createIframeBindings({ iframeId: 'script-stop-test', scriptId: 'sst' });
+		const generate = b.generate as (cfg: {
+			generation_id?: string;
+			user_input?: string;
+		}) => Promise<string>;
+		const stopGenerationById = b.stopGenerationById as (id: string) => boolean;
+		const stopAllGeneration = b.stopAllGeneration as () => boolean;
+
+		assert.equal(stopGenerationById('nonexistent'), false);
+
+		const p1 = generate({ generation_id: 'g-1', user_input: 'hello' });
+		await Promise.resolve();
+		assert.equal(stopGenerationById('g-1'), true);
+		await assert.rejects(() => p1, { name: 'AbortError' });
+		assert.equal(stopGenerationById('g-1'), false);
+
+		const p2 = generate({ generation_id: 'g-2', user_input: 'world' });
+		await Promise.resolve();
+		assert.equal(stopAllGeneration(), true);
+		assert.equal(hostStopped, 1);
+		await assert.rejects(() => p2, { name: 'AbortError' });
+
+		host.setHooks({});
+		assert.equal(stopAllGeneration(), false);
+		host.unregisterIframe('script-stop-test');
 	});
 });

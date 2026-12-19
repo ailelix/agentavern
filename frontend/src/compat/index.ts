@@ -181,6 +181,7 @@ class CompatHostRuntime implements CompatGlobal {
 	>();
 	private initPromise: Promise<void> | null = null;
 	private loadedChatId = 0;
+	private activeGenerations = new Map<string, AbortController>();
 	readonly topMvu = createMvuGlobal(this.cache, this.bus, () => undefined);
 	readonly topST = new TopSillyTavern(this.bus, this.cache, {
 		generateRaw: (prompts) => this.runGenerateRaw({ ordered_prompts: prompts }),
@@ -490,6 +491,31 @@ class CompatHostRuntime implements CompatGlobal {
 			filtered = [];
 		}
 		return [...filtered].sort((a, b) => a.order - b.order).map(toTavernRegex);
+	};
+
+	stopGenerationById = (generationId: string): boolean => {
+		if (!generationId) return false;
+		const ctrl = this.activeGenerations.get(generationId);
+		if (!ctrl) return false;
+		this.activeGenerations.delete(generationId);
+		ctrl.abort();
+		return true;
+	};
+
+	stopAllGeneration = (): boolean => {
+		let stopped = false;
+		if (this.activeGenerations.size > 0) {
+			const ctrls = [...this.activeGenerations.values()];
+			this.activeGenerations.clear();
+			for (const ctrl of ctrls) {
+				ctrl.abort();
+			}
+			stopped = true;
+		}
+		if (this.hooks.onStopGeneration?.()) {
+			stopped = true;
+		}
+		return stopped;
 	};
 
 	getCharData = () => {
@@ -1219,25 +1245,39 @@ class CompatHostRuntime implements CompatGlobal {
 	private async runGenerate(config: GenerateOptions): Promise<string> {
 		const chatId = this.cache.chatId;
 		if (!chatId) throw new Error('no active chat');
-		const genId = `gen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+		const genId =
+			config.generation_id || `gen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+		const ctrl = new AbortController();
+		this.activeGenerations.set(genId, ctrl);
 		await this.bus.emit(iframe_events.GENERATION_STARTED, genId);
 		try {
-			const res = await api.generateCompatText(chatId, {
-				mode: 'generate',
-				user_input: config.user_input ?? ''
-			});
+			const res = await api.generateCompatText(
+				chatId,
+				{
+					mode: 'generate',
+					user_input: config.user_input ?? ''
+				},
+				ctrl.signal
+			);
 			await this.bus.emit(iframe_events.GENERATION_ENDED, res.text, genId);
 			return res.text;
 		} catch (err) {
 			await this.bus.emit(iframe_events.GENERATION_ENDED, '', genId);
 			throw err;
+		} finally {
+			if (this.activeGenerations.get(genId) === ctrl) {
+				this.activeGenerations.delete(genId);
+			}
 		}
 	}
 
 	private async runGenerateRaw(config: GenerateOptions): Promise<string> {
 		const chatId = this.cache.chatId;
 		if (!chatId) throw new Error('no active chat');
-		const genId = `genraw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+		const genId =
+			config.generation_id || `genraw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+		const ctrl = new AbortController();
+		this.activeGenerations.set(genId, ctrl);
 		await this.bus.emit(iframe_events.GENERATION_STARTED, genId);
 
 		const prompts: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
@@ -1271,16 +1311,24 @@ class CompatHostRuntime implements CompatGlobal {
 		}
 
 		try {
-			const res = await api.generateCompatText(chatId, {
-				mode: 'raw',
-				user_input: prompts.length === 0 ? (config.user_input ?? '') : '',
-				prompts
-			});
+			const res = await api.generateCompatText(
+				chatId,
+				{
+					mode: 'raw',
+					user_input: prompts.length === 0 ? (config.user_input ?? '') : '',
+					prompts
+				},
+				ctrl.signal
+			);
 			await this.bus.emit(iframe_events.GENERATION_ENDED, res.text, genId);
 			return res.text;
 		} catch (err) {
 			await this.bus.emit(iframe_events.GENERATION_ENDED, '', genId);
 			throw err;
+		} finally {
+			if (this.activeGenerations.get(genId) === ctrl) {
+				this.activeGenerations.delete(genId);
+			}
 		}
 	}
 
@@ -1568,6 +1616,8 @@ class CompatHostRuntime implements CompatGlobal {
 			iframe_events,
 			generate,
 			generateRaw,
+			stopGenerationById: this.stopGenerationById,
+			stopAllGeneration: this.stopAllGeneration,
 			callGenerate,
 			CallGenerate: callGenerate,
 			triggerSlash,
