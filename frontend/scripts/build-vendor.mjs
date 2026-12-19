@@ -66,9 +66,9 @@ if (typeof window !== 'undefined') window.YAML = YAML;
 );
 
 await bundleIIFE(
-	`import { z } from ${JSON.stringify(path.join(nodeModules, 'zod', 'index.js'))};
-export default z;
-if (typeof window !== 'undefined') { window.z = z; window.zod = z; }
+	`import * as zod from ${JSON.stringify(path.join(nodeModules, 'zod', 'index.js'))};
+export default zod;
+if (typeof window !== 'undefined') { window.z = zod; window.zod = zod; }
 `,
 	'z',
 	'zod.min.js'
