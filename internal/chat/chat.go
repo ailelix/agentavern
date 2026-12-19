@@ -845,6 +845,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			StateView:    agent.FormatStatePrompt(ws),
 			Render:       renderer.Render,
 			Renderer:     renderer,
+			Skills:       turnCtx.skills,
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
 		})
@@ -1050,6 +1051,7 @@ type turnContext struct {
 	preset             []model.PresetEntry
 	lore               []model.LoreEntry
 	lorebooks          map[uint64]string
+	skills             []model.Skill
 	regexes            []model.RegexScript
 	target             *llm.Target
 	bgTarget           *llm.Target
@@ -1120,6 +1122,11 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		return nil, fmt.Errorf("load chat lore entries: %w", err)
 	}
 
+	skills, err := s.store.ChatSkills(ctx, chat.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load chat skills: %w", err)
+	}
+
 	globalRx, err := s.store.ListRegexScripts(ctx, "global", 0)
 	if err != nil {
 		return nil, fmt.Errorf("load global regex: %w", err)
@@ -1184,6 +1191,7 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		preset:             mainProf.Preset,
 		lore:               lore,
 		lorebooks:          lorebooks,
+		skills:             skills,
 		regexes:            allRegex,
 		target:             mainProf.Target,
 		bgTarget:           bgProf.Target,
@@ -1367,6 +1375,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Renderer:         renderer,
 			ChatVars:         chatVars,
 			ScriptInjects:    tc.scriptInjects,
+			Skills:           tc.skills,
 			OnCommitted: func(c agent.TurnCommit) {
 				s.persistStickyInjects(ctx, tc.chat.ID, c.StickyInjects)
 				s.persistDirtyVars(ctx, tc.chat.ID, c.AssistantMsg, renderer.DirtyVars())

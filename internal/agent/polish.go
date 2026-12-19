@@ -55,6 +55,7 @@ type PolishInput struct {
 	StateView    string
 	Render       func(tpl string) (string, error)
 	Renderer     *ejs.Renderer
+	Skills       []model.Skill
 }
 
 type polishEdit struct {
@@ -100,8 +101,11 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		inst = fixInstPrefix + "\n\n修改意见：" + rawInst
 	} else {
 		inst = defaultPolishInst
+		if line := skillCheckLine(in.Skills); line != "" {
+			inst = inst + "\n" + line
+		}
 		if rawInst != "" {
-			inst = defaultPolishInst + "\n\n额外要求：" + rawInst
+			inst = inst + "\n\n额外要求：" + rawInst
 		}
 	}
 
@@ -132,6 +136,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		Model:       in.Model,
 		Render:      in.Render,
 		Renderer:    in.Renderer,
+		Skills:      in.Skills,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})

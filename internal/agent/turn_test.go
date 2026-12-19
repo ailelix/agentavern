@@ -688,3 +688,108 @@ func TestTurnStripsInlineThinkingTags(t *testing.T) {
 		t.Fatalf("AgentRun reasoning = %q, want %q", steps.Reasoning, "先在内部想一下。")
 	}
 }
+
+func TestReviewInstructionWithSkills(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "Hi.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u)
+	branch, _ := st.Branch(ctx, u.ID)
+
+	var reqs []llm.Request
+	fakeRun := func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		reqs = append(reqs, req)
+		idx := len(reqs)
+		out := make(chan llm.Event, 4)
+		go func() {
+			defer close(out)
+			if idx == 1 {
+				out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Draft."}
+				out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false, Text: "Draft."}
+			}
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	RunTurn(ctx, TurnInput{
+		Store:         st,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:         fakeRun,
+		Chat:          chat,
+		Character:     ch,
+		Lore:          lore,
+		Branch:        branch,
+		Target:        conn,
+		ParentMsgID:   u.ID,
+		ReviewEnabled: true,
+		Skills:        []model.Skill{{Name: "humanizer-zh", Content: "X"}},
+	}, func(Event) {})
+
+	if len(reqs) < 2 {
+		t.Fatalf("expected at least 2 LLM requests (main + review), got %d", len(reqs))
+	}
+	var mainText strings.Builder
+	for _, m := range reqs[0].Messages {
+		for _, p := range m.Parts {
+			mainText.WriteString(p.Text)
+		}
+	}
+	if !strings.Contains(mainText.String(), "【技能：humanizer-zh】") {
+		t.Fatalf("main loop request missing skill block:\n%s", mainText.String())
+	}
+	lastRevMsg := reqs[1].Messages[len(reqs[1].Messages)-1]
+	lastRevText := lastRevMsg.Parts[len(lastRevMsg.Parts)-1].Text
+	wantSuffix := "（humanizer-zh）逐句检查文风，不符合的地方用 edit_draft 修改"
+	if !strings.HasSuffix(lastRevText, wantSuffix) {
+		t.Fatalf("review instruction = %q, want suffix %q", lastRevText, wantSuffix)
+	}
+}
+
+func TestReviewInstructionWithoutSkills(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "Hi.", Status: "committed"}
+	_ = st.AppendMessage(ctx, u)
+	branch, _ := st.Branch(ctx, u.ID)
+
+	var reqs []llm.Request
+	fakeRun := func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		reqs = append(reqs, req)
+		idx := len(reqs)
+		out := make(chan llm.Event, 4)
+		go func() {
+			defer close(out)
+			if idx == 1 {
+				out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Draft."}
+				out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false, Text: "Draft."}
+			}
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	RunTurn(ctx, TurnInput{
+		Store:         st,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:         fakeRun,
+		Chat:          chat,
+		Character:     ch,
+		Lore:          lore,
+		Branch:        branch,
+		Target:        conn,
+		ParentMsgID:   u.ID,
+		ReviewEnabled: true,
+	}, func(Event) {})
+
+	if len(reqs) < 2 {
+		t.Fatalf("expected at least 2 LLM requests, got %d", len(reqs))
+	}
+	lastRevMsg := reqs[1].Messages[len(reqs[1].Messages)-1]
+	lastRevText := lastRevMsg.Parts[len(lastRevMsg.Parts)-1].Text
+	if lastRevText != reviewInstruction {
+		t.Fatalf("review instruction = %q, want %q", lastRevText, reviewInstruction)
+	}
+}

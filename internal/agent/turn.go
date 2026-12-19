@@ -93,6 +93,7 @@ type TurnInput struct {
 	Renderer         *ejs.Renderer
 	ChatVars         map[string]any
 	ScriptInjects    []prompt.ScriptInject
+	Skills           []model.Skill
 	OnCommitted      func(TurnCommit)
 }
 
@@ -234,6 +235,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Renderer:      in.Renderer,
 		PT:            ptRT,
 		ScriptInjects: in.ScriptInjects,
+		Skills:        in.Skills,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
@@ -280,6 +282,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					Renderer:      in.Renderer,
 					PT:            ptRT,
 					ScriptInjects: in.ScriptInjects,
+					Skills:        in.Skills,
 				})
 				if err != nil {
 					emit(Event{Kind: "error", Err: fmt.Errorf("rebuild truncated prompt: %w", err)})
@@ -415,7 +418,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		}
 		reviewMsgs = append(reviewMsgs, llm.Message{
 			Role:  "user",
-			Parts: []llm.Part{{Text: reviewInstruction}},
+			Parts: []llm.Part{{Text: reviewInstructionFor(in.Skills)}},
 		})
 
 		revCh, err := runFn(streamCtx, in.Target, llm.Request{Messages: reviewMsgs}, tb.ReviewTools(), reviewMaxSteps, "auto")
