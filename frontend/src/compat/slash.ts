@@ -1,9 +1,42 @@
+import { deepClone, deleteByPath, getByPath, parsePathSegments, setByPath } from './cache.ts';
+
+export interface XbGenSlashOptions {
+	mode: 'generate' | 'raw';
+	prompt: string;
+	id?: string;
+	as?: string;
+	nonstream?: boolean;
+	lock?: boolean;
+	position?: 'bottom' | 'history' | string;
+	top?: string;
+	bottom?: string;
+	addon?: string[];
+	model?: string;
+	temperature?: number;
+	max_tokens?: number;
+	stop?: string[];
+	system?: string;
+	length?: number;
+	quiet?: boolean;
+}
+
+export interface EjsEvalSlashOptions {
+	ctx?: Record<string, unknown>;
+	block?: boolean;
+}
+
 export interface SlashExecContext {
 	getVar: (scope: 'chat' | 'global', name: string) => unknown;
 	setVar: (scope: 'chat' | 'global', name: string, value: unknown) => void;
 	getMessageVar: (path: string) => unknown;
 	setMessageVar: (path: string, value: unknown) => void;
 	deleteMessageVar: (path: string) => void;
+	getChatVarPath?: (path: string) => unknown;
+	setChatVarPath?: (path: string, val: unknown) => void;
+	deleteChatVarPath?: (path: string) => void;
+	startXbGen?: (opts: XbGenSlashOptions) => { sessionId: string; done: Promise<string> };
+	evalEjs?: (code: string, opts: EjsEvalSlashOptions) => Promise<string>;
+	refreshEjs?: () => Promise<void>;
 	echo: (text: string) => void;
 	send: (text: string) => Promise<void>;
 	sendAs: (name: string, text: string) => Promise<void>;
@@ -30,6 +63,25 @@ interface ParsedStage {
 	hasPipeMacro: boolean;
 }
 
+const XB_GEN_NAMED_KEYS = [
+	'id',
+	'as',
+	'nonstream',
+	'lock',
+	'position',
+	'top',
+	'bottom',
+	'addon',
+	'model',
+	'temperature',
+	'max_tokens',
+	'stop',
+	'system',
+	'prompt',
+	'length',
+	'quiet'
+];
+
 const KNOWN_NAMED_KEYS: Record<string, Set<string>> = {
 	setvar: new Set(['key', 'scope', 'as', 'index']),
 	getvar: new Set(['key', 'scope', 'index']),
@@ -46,8 +98,10 @@ const KNOWN_NAMED_KEYS: Record<string, Set<string>> = {
 	sendas: new Set(['name']),
 	gen: new Set(['prompt', 'as', 'lock', 'length', 'quiet']),
 	genraw: new Set(['prompt', 'as', 'lock', 'length', 'quiet', 'system']),
-	xbgen: new Set(['prompt', 'as', 'lock', 'length', 'quiet']),
-	xbgenraw: new Set(['prompt', 'as', 'lock', 'length', 'quiet', 'system'])
+	xbgen: new Set(XB_GEN_NAMED_KEYS),
+	xbgenraw: new Set(XB_GEN_NAMED_KEYS),
+	ejs: new Set(['ctx', 'block']),
+	'ejs-refresh': new Set()
 };
 
 /** Split an STscript command string into pipeline stages on unquoted `|`. */
@@ -179,6 +233,171 @@ export function parseStage(stage: string): ParsedStage | null {
 	return { command, tokens, hasPipeMacro };
 }
 
+function readChatVarPath(ctx: SlashExecContext, path: string): unknown {
+	if (ctx.getChatVarPath) {
+		return ctx.getChatVarPath(path);
+	}
+	const segs = parsePathSegments(path);
+	if (segs.length === 0) return undefined;
+	const root = ctx.getVar('chat', segs[0]);
+	if (segs.length === 1) return root;
+	return getByPath({ [segs[0]]: root }, path);
+}
+
+function writeChatVarPath(ctx: SlashExecContext, path: string, val: unknown): void {
+	if (ctx.setChatVarPath) {
+		ctx.setChatVarPath(path, val);
+		return;
+	}
+	const segs = parsePathSegments(path);
+	if (segs.length === 0) return;
+	const rootKey = segs[0];
+	if (segs.length === 1) {
+		ctx.setVar('chat', rootKey, val);
+		return;
+	}
+	const curRoot = ctx.getVar('chat', rootKey);
+	const nextIsIndex = /^\d+$/.test(segs[1]);
+	const wrapper: Record<string, unknown> = {
+		[rootKey]:
+			curRoot !== null && typeof curRoot === 'object' ? deepClone(curRoot) : nextIsIndex ? [] : {}
+	};
+	setByPath(wrapper, path, val);
+	ctx.setVar('chat', rootKey, wrapper[rootKey]);
+}
+
+function removeChatVarPath(ctx: SlashExecContext, path: string): void {
+	if (ctx.deleteChatVarPath) {
+		ctx.deleteChatVarPath(path);
+		return;
+	}
+	const segs = parsePathSegments(path);
+	if (segs.length === 0) return;
+	const rootKey = segs[0];
+	if (segs.length === 1) {
+		ctx.setVar('chat', rootKey, undefined);
+		return;
+	}
+	const curRoot = ctx.getVar('chat', rootKey);
+	if (curRoot === null || typeof curRoot !== 'object') return;
+	const wrapper: Record<string, unknown> = { [rootKey]: deepClone(curRoot) };
+	if (deleteByPath(wrapper, path)) {
+		ctx.setVar('chat', rootKey, wrapper[rootKey]);
+	}
+}
+
+function formatYamlScalar(val: unknown): string {
+	if (val === null) return 'null';
+	if (typeof val === 'boolean') return val ? 'true' : 'false';
+	if (typeof val === 'number') return Number.isFinite(val) ? String(val) : JSON.stringify(String(val));
+	if (typeof val === 'string') {
+		if (val === '') return '""';
+		if (
+			/^\s|\s$/.test(val) ||
+			/^[-?:,[\]{}#&*!|>'"%@`]/.test(val) ||
+			/:(?:\s|$)|\s#/.test(val) ||
+			/^(?:true|false|null|~|yes|no|on|off|-?\d+(?:\.\d+)?)$/i.test(val)
+		) {
+			return JSON.stringify(val);
+		}
+		return val;
+	}
+	return JSON.stringify(val);
+}
+
+function toYamlLines(val: unknown, indent: number, withIndex: boolean): string[] {
+	const pad = ' '.repeat(indent);
+	if (val === undefined) return [];
+	if (val === null || typeof val === 'boolean' || typeof val === 'number') {
+		return [`${pad}${formatYamlScalar(val)}`];
+	}
+	if (typeof val === 'string') {
+		if (val.includes('\n')) {
+			return [`${pad}|-`, ...val.split('\n').map((line) => `${pad}  ${line}`)];
+		}
+		return [`${pad}${formatYamlScalar(val)}`];
+	}
+	if (Array.isArray(val)) {
+		if (val.length === 0) return [`${pad}[]`];
+		const out: string[] = [];
+		for (let i = 0; i < val.length; i++) {
+			const item = val[i];
+			const comment = withIndex ? ` # [${i}]` : '';
+			if (
+				item === null ||
+				item === undefined ||
+				typeof item === 'boolean' ||
+				typeof item === 'number'
+			) {
+				out.push(`${pad}- ${formatYamlScalar(item === undefined ? null : item)}${comment}`);
+			} else if (typeof item === 'string') {
+				if (item.includes('\n')) {
+					out.push(`${pad}- |-${comment}`);
+					for (const line of item.split('\n')) {
+						out.push(`${pad}  ${line}`);
+					}
+				} else {
+					out.push(`${pad}- ${formatYamlScalar(item)}${comment}`);
+				}
+			} else if (Array.isArray(item) && item.length === 0) {
+				out.push(`${pad}- []${comment}`);
+			} else if (typeof item === 'object' && Object.keys(item as object).length === 0) {
+				out.push(`${pad}- {}${comment}`);
+			} else {
+				const nested = toYamlLines(item, indent + 2, withIndex);
+				if (nested.length > 0 && !Array.isArray(item)) {
+					const firstLine = nested[0].slice(indent + 2);
+					const firstIsBlock =
+						firstLine.endsWith('|-') || firstLine.endsWith(':') || firstLine.includes('\n');
+					if (!firstIsBlock) {
+						out.push(`${pad}- ${firstLine}${comment}`);
+						out.push(...nested.slice(1));
+						continue;
+					}
+				}
+				out.push(`${pad}-${comment}`);
+				out.push(...nested);
+			}
+		}
+		return out;
+	}
+	if (typeof val === 'object') {
+		const entries = Object.entries(val as Record<string, unknown>);
+		if (entries.length === 0) return [`${pad}{}`];
+		const out: string[] = [];
+		for (const [k, v] of entries) {
+			if (v === undefined) continue;
+			const keyStr = /^[A-Za-z0-9_\-\u4e00-\u9fff]+$/.test(k) ? k : JSON.stringify(k);
+			if (v === null || typeof v === 'boolean' || typeof v === 'number') {
+				out.push(`${pad}${keyStr}: ${formatYamlScalar(v)}`);
+			} else if (typeof v === 'string') {
+				if (v.includes('\n')) {
+					out.push(`${pad}${keyStr}: |-`);
+					for (const line of v.split('\n')) {
+						out.push(`${pad}  ${line}`);
+					}
+				} else {
+					out.push(`${pad}${keyStr}: ${formatYamlScalar(v)}`);
+				}
+			} else if (Array.isArray(v) && v.length === 0) {
+				out.push(`${pad}${keyStr}: []`);
+			} else if (typeof v === 'object' && Object.keys(v as object).length === 0) {
+				out.push(`${pad}${keyStr}: {}`);
+			} else {
+				out.push(`${pad}${keyStr}:`);
+				out.push(...toYamlLines(v, indent + 2, withIndex));
+			}
+		}
+		return out.length > 0 ? out : [`${pad}{}`];
+	}
+	return [`${pad}${formatYamlScalar(String(val))}`];
+}
+
+/** Lightweight zero-dependency YAML serializer for Xiaobaix variable macros. */
+export function serializeToYaml(val: unknown, withIndex = false): string {
+	return toYamlLines(val, 0, withIndex).join('\n');
+}
+
 function expandMacros(text: string, pipe: string, ctx: SlashExecContext): string {
 	let out = text.replace(/\{\{pipe\}\}/gi, pipe);
 	out = ctx.substitudeMacros(out);
@@ -188,8 +407,14 @@ function expandMacros(text: string, pipe: string, ctx: SlashExecContext): string
 	out = out.replace(/\{\{getglobalvar::([^}]+)\}\}/gi, (_m, name: string) =>
 		stringifyVar(ctx.getVar('global', name.trim()))
 	);
+	out = out.replace(/\{\{xbgetvar_yaml_idx::([^}]+)\}\}/gi, (_m, path: string) =>
+		serializeToYaml(readChatVarPath(ctx, path.trim()), true)
+	);
+	out = out.replace(/\{\{xbgetvar_yaml::([^}]+)\}\}/gi, (_m, path: string) =>
+		serializeToYaml(readChatVarPath(ctx, path.trim()), false)
+	);
 	out = out.replace(/\{\{xbgetvar::([^}]+)\}\}/gi, (_m, path: string) =>
-		stringifyVar(ctx.getMessageVar(path.trim()))
+		stringifyVar(readChatVarPath(ctx, path.trim()))
 	);
 	return out;
 }
@@ -239,17 +464,89 @@ function addValues(current: unknown, deltaRaw: string): unknown {
 function extractArgs(stage: ParsedStage, pipe: string, ctx: SlashExecContext) {
 	const allowedNamed = KNOWN_NAMED_KEYS[stage.command] ?? new Set<string>();
 	const named: Record<string, string> = {};
+	const rawNamed: Record<string, string> = {};
 	const positional: string[] = [];
 
 	for (const tok of stage.tokens) {
 		if (tok.key && allowedNamed.has(tok.key) && tok.val !== undefined) {
 			named[tok.key] = expandMacros(tok.val, pipe, ctx);
+			rawNamed[tok.key] = expandMacros(tok.raw.slice(tok.key.length + 1), pipe, ctx);
 		} else {
 			positional.push(expandMacros(tok.value, pipe, ctx));
 		}
 	}
 
-	return { named, positional };
+	return { named, rawNamed, positional };
+}
+
+function parseBoolFlag(raw: string | undefined): boolean {
+	if (raw === undefined) return false;
+	const v = raw.trim().toLowerCase();
+	return v === 'true' || v === '1' || v === 'yes' || v === 'on';
+}
+
+function parseOptionalNumber(raw: string | undefined): number | undefined {
+	if (raw === undefined || raw.trim() === '') return undefined;
+	const n = Number(raw);
+	return Number.isFinite(n) ? n : undefined;
+}
+
+function parseCsvList(raw: string | undefined): string[] | undefined {
+	if (raw === undefined) return undefined;
+	const items = raw
+		.split(',')
+		.map((s) => s.trim())
+		.filter((s) => s.length > 0);
+	return items.length > 0 ? items : undefined;
+}
+
+function parseStopList(raw: string | undefined, rawFallback?: string): string[] | undefined {
+	if (raw === undefined) return undefined;
+	const tryParseArray = (candidate: string): string[] | undefined => {
+		const trimmed = candidate.trim();
+		if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+			try {
+				const parsed: unknown = JSON.parse(trimmed);
+				if (Array.isArray(parsed)) {
+					return parsed.map((v) => String(v));
+				}
+			} catch {
+				return undefined;
+			}
+		}
+		return undefined;
+	};
+	return tryParseArray(raw) ?? (rawFallback ? tryParseArray(rawFallback) : undefined) ?? parseCsvList(raw);
+}
+
+function buildXbGenOptions(
+	mode: 'generate' | 'raw',
+	named: Record<string, string>,
+	rawNamed: Record<string, string>,
+	prompt: string
+): XbGenSlashOptions {
+	const opts: XbGenSlashOptions = { mode, prompt };
+	if (named.id !== undefined) opts.id = named.id;
+	if (named.as !== undefined) opts.as = named.as;
+	if (named.nonstream !== undefined) opts.nonstream = parseBoolFlag(named.nonstream);
+	if (named.lock !== undefined) opts.lock = parseBoolFlag(named.lock);
+	if (named.position !== undefined) opts.position = named.position;
+	if (named.top !== undefined) opts.top = named.top;
+	if (named.bottom !== undefined) opts.bottom = named.bottom;
+	const addon = parseCsvList(named.addon);
+	if (addon) opts.addon = addon;
+	if (named.model !== undefined) opts.model = named.model;
+	const temperature = parseOptionalNumber(named.temperature);
+	if (temperature !== undefined) opts.temperature = temperature;
+	const maxTokens = parseOptionalNumber(named.max_tokens);
+	if (maxTokens !== undefined) opts.max_tokens = maxTokens;
+	const stop = parseStopList(named.stop, rawNamed.stop);
+	if (stop) opts.stop = stop;
+	if (named.system !== undefined) opts.system = named.system;
+	const length = parseOptionalNumber(named.length);
+	if (length !== undefined) opts.length = length;
+	if (named.quiet !== undefined) opts.quiet = parseBoolFlag(named.quiet);
+	return opts;
 }
 
 function castSetVarValue(raw: string, asType: string | undefined): unknown {
@@ -278,7 +575,7 @@ export async function executeSlashCommand(
 		const stage = parseStage(stageRaw);
 		if (!stage) continue;
 
-		const { named, positional } = extractArgs(stage, pipe, ctx);
+		const { named, rawNamed, positional } = extractArgs(stage, pipe, ctx);
 		const fallbackPos = (idx: number): string | undefined => {
 			if (idx < positional.length) return positional[idx];
 			if (!stage.hasPipeMacro && idx === positional.length && pipe !== '') return pipe;
@@ -363,16 +660,64 @@ export async function executeSlashCommand(
 				await ctx.newChat();
 				break;
 			}
-			case 'gen':
-			case 'xbgen': {
+			case 'gen': {
 				const prompt = named.prompt ?? joinedOrPipe();
 				pipe = await ctx.gen(prompt);
 				break;
 			}
-			case 'genraw':
-			case 'xbgenraw': {
+			case 'genraw': {
 				const prompt = named.prompt ?? joinedOrPipe();
 				pipe = await ctx.genraw(prompt);
+				break;
+			}
+			case 'xbgen':
+			case 'xbgenraw': {
+				const mode: 'generate' | 'raw' = stage.command === 'xbgenraw' ? 'raw' : 'generate';
+				const prompt = named.prompt ?? joinedOrPipe();
+				if (ctx.startXbGen) {
+					const opts = buildXbGenOptions(mode, named, rawNamed, prompt);
+					const { sessionId, done } = ctx.startXbGen(opts);
+					pipe = opts.nonstream ? await done : sessionId;
+				} else {
+					pipe = mode === 'raw' ? await ctx.genraw(prompt) : await ctx.gen(prompt);
+				}
+				break;
+			}
+			case 'ejs': {
+				if (!ctx.evalEjs) {
+					throw new Error('EJS evaluator is not available in this context');
+				}
+				const code = joinedOrPipe();
+				const opts: EjsEvalSlashOptions = {};
+				if (named.ctx !== undefined && named.ctx.trim() !== '') {
+					let parsed: unknown;
+					try {
+						parsed = JSON.parse(named.ctx);
+					} catch (err) {
+						const fallback = rawNamed.ctx;
+						if (fallback && fallback !== named.ctx) {
+							parsed = JSON.parse(fallback);
+						} else {
+							throw err;
+						}
+					}
+					if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+						throw new Error('/ejs ctx must be a JSON object');
+					}
+					opts.ctx = parsed as Record<string, unknown>;
+				}
+				if (named.block !== undefined) {
+					opts.block = parseBoolFlag(named.block);
+				}
+				pipe = await ctx.evalEjs(code, opts);
+				break;
+			}
+			case 'ejs-refresh': {
+				if (!ctx.refreshEjs) {
+					throw new Error('EJS refresh is not available in this context');
+				}
+				await ctx.refreshEjs();
+				pipe = '';
 				break;
 			}
 			case 'xbsetvar': {
@@ -390,13 +735,13 @@ export async function executeSlashCommand(
 							? pipe
 							: '';
 				const parsed = parseXbValue(rawVal);
-				ctx.setMessageVar(path, parsed);
+				writeChatVarPath(ctx, path, parsed);
 				pipe = stringifyVar(parsed);
 				break;
 			}
 			case 'xbgetvar': {
 				const path = named.key ?? fallbackPos(0) ?? '';
-				pipe = path ? stringifyVar(ctx.getMessageVar(path)) : '';
+				pipe = path ? stringifyVar(readChatVarPath(ctx, path)) : '';
 				break;
 			}
 			case 'xbaddvar': {
@@ -409,15 +754,15 @@ export async function executeSlashCommand(
 					: positional.length > 1
 						? positional.slice(1).join(' ')
 						: pipe;
-				const next = addValues(ctx.getMessageVar(path), delta);
-				ctx.setMessageVar(path, next);
+				const next = addValues(readChatVarPath(ctx, path), delta);
+				writeChatVarPath(ctx, path, next);
 				pipe = stringifyVar(next);
 				break;
 			}
 			case 'xbdelvar': {
 				const path = named.key ?? positional[0] ?? '';
 				if (!path) break;
-				ctx.deleteMessageVar(path);
+				removeChatVarPath(ctx, path);
 				pipe = '';
 				break;
 			}
@@ -425,15 +770,21 @@ export async function executeSlashCommand(
 				const path = named.key ?? positional[0] ?? '';
 				if (!path) break;
 				const rawVal = named.key
-					? positional.join(' ')
+					? positional.length > 0
+						? positional.join(' ')
+						: !stage.hasPipeMacro
+							? pipe
+							: ''
 					: positional.length > 1
 						? positional.slice(1).join(' ')
-						: pipe;
-				const current = ctx.getMessageVar(path);
+						: !stage.hasPipeMacro
+							? pipe
+							: '';
+				const current = readChatVarPath(ctx, path);
 				const next = Array.isArray(current) ? [...current] : current == null ? [] : [current];
 				next.push(parseXbValue(rawVal));
-				ctx.setMessageVar(path, next);
-				pipe = stringifyVar(next);
+				writeChatVarPath(ctx, path, next);
+				pipe = String(next.length);
 				break;
 			}
 			default: {
