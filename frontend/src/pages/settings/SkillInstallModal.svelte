@@ -191,10 +191,11 @@
 			<div class="candidate-list">
 				{#each candidates as cand (cand.path)}
 					{@const checked = selectedPaths.includes(cand.path)}
-					<label class="candidate-row">
+					<label class="candidate-row" class:broken={!!cand.error}>
 						<input
 							type="checkbox"
-							{checked}
+							checked={checked && !cand.error}
+							disabled={!!cand.error}
 							onchange={(e) => togglePath(cand.path, (e.currentTarget as HTMLInputElement).checked)}
 						/>
 						<div class="candidate-info">
@@ -203,6 +204,9 @@
 								<div class="candidate-desc muted">{cand.description}</div>
 							{/if}
 							<div class="candidate-path muted">{cand.path}</div>
+							{#if cand.error}
+								<div class="candidate-error">{cand.error}</div>
+							{/if}
 						</div>
 					</label>
 				{/each}
@@ -353,6 +357,16 @@
 
 	.candidate-path {
 		font-family: var(--font-mono);
+	}
+
+	.candidate-row.broken {
+		cursor: default;
+		opacity: 0.6;
+	}
+
+	.candidate-error {
+		font-size: 12px;
+		color: var(--danger);
 	}
 
 	.error-text {

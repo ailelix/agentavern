@@ -141,6 +141,49 @@ func TestFromZipNested(t *testing.T) {
 	}
 }
 
+func TestFromZipMixedDepths(t *testing.T) {
+	data := buildTestZip(t, map[string]string{
+		"skills-main/template/SKILL.md":         "---\nname: template\n---\nbody-t",
+		"skills-main/skills/pdf/SKILL.md":       "---\nname: pdf\n---\nbody-p",
+		"skills-main/skills/pdf/forms/SKILL.md": "---\nname: nested\n---\nbody-n",
+		"skills-main/skills/docx/SKILL.md":      "---\nname: docx\n---\nbody-d",
+	})
+	docs, err := FromZip(data, "")
+	if err != nil {
+		t.Fatalf("FromZip: %v", err)
+	}
+	var paths []string
+	for _, d := range docs {
+		paths = append(paths, d.Path)
+	}
+	want := []string{"skills/docx/SKILL.md", "skills/pdf/SKILL.md", "template/SKILL.md"}
+	if strings.Join(paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("paths = %v, want %v", paths, want)
+	}
+}
+
+func TestFromZipKeepsBrokenCandidate(t *testing.T) {
+	data := buildTestZip(t, map[string]string{
+		"r-main/ok/SKILL.md":  "---\nname: ok\n---\nbody",
+		"r-main/big/SKILL.md": "---\nname: big\n---\n" + strings.Repeat("x", MaxContentBytes+1),
+	})
+	docs, err := FromZip(data, "")
+	if err != nil {
+		t.Fatalf("FromZip: %v", err)
+	}
+	if len(docs) != 2 || docs[0].Path != "big/SKILL.md" || docs[0].Err != "技能正文超过 64KB（实际 65 KB）" || docs[1].Err != "" {
+		t.Fatalf("unexpected docs: %+v", docs)
+	}
+
+	onlyBroken := buildTestZip(t, map[string]string{
+		"r-main/a/SKILL.md": "---\nname: a\n---\n",
+		"r-main/b/SKILL.md": "---\nname: b\n---\n",
+	})
+	if _, err := FromZip(onlyBroken, ""); err == nil {
+		t.Fatal("expected an error when every candidate is broken")
+	}
+}
+
 func TestFromZipMultipleCandidates(t *testing.T) {
 	data := buildTestZip(t, map[string]string{
 		"r-main/b/skill.md": "---\nname: b\n---\nbody-b",

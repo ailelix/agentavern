@@ -715,6 +715,8 @@ export interface SkillCandidate {
 	name: string;
 	description: string;
 	bytes: number;
+	/** Set when this skill in the archive cannot be installed (e.g. too large); it is not selectable. */
+	error?: string;
 }
 
 export type SkillInstallResult =

@@ -40,6 +40,9 @@ type Doc struct {
 	Name        string
 	Description string
 	Content     string
+	// Err is set (and Content empty) for a candidate that failed to parse when an archive holds
+	// several skills, so the others stay installable. A lone skill's error is returned instead.
+	Err string
 }
 
 type frontmatter struct {
@@ -121,7 +124,7 @@ func firstHeading(body string) string {
 	return ""
 }
 
-// FromZip locates the shallowest SKILL.md entries (case-insensitive) inside data.
+// FromZip locates SKILL.md entries (case-insensitive) inside data, skipping ones nested in another skill's directory.
 // When all entries share a single top-level directory, it is treated as the archive root and stripped.
 // If subdir is non-empty, only entries under subdir/ (relative to the archive root) are considered.
 func FromZip(data []byte, subdir string) ([]Doc, error) {
@@ -165,8 +168,11 @@ func FromZip(data []byte, subdir string) ([]Doc, error) {
 		subPrefix = normSubdir + "/"
 	}
 
-	var candidates []zipEntry
-	minDepth := -1
+	// Every SKILL.md is a candidate unless it sits inside another skill's directory
+	// (e.g. a skill's own tests/ fixtures). Depth alone is not enough: repos such as
+	// anthropics/skills keep template/SKILL.md beside skills/*/SKILL.md.
+	var found []zipEntry
+	skillDirs := make(map[string]bool)
 	for _, e := range entries {
 		if subPrefix != "" && !strings.HasPrefix(e.rel, subPrefix) {
 			continue
@@ -174,11 +180,12 @@ func FromZip(data []byte, subdir string) ([]Doc, error) {
 		if !strings.EqualFold(path.Base(e.rel), "SKILL.md") {
 			continue
 		}
-		depth := strings.Count(e.rel, "/")
-		if minDepth == -1 || depth < minDepth {
-			minDepth = depth
-			candidates = []zipEntry{e}
-		} else if depth == minDepth {
+		found = append(found, e)
+		skillDirs[path.Dir(e.rel)] = true
+	}
+	var candidates []zipEntry
+	for _, e := range found {
+		if !insideOtherSkill(path.Dir(e.rel), skillDirs) {
 			candidates = append(candidates, e)
 		}
 	}
@@ -192,20 +199,30 @@ func FromZip(data []byte, subdir string) ([]Doc, error) {
 
 	docs := make([]Doc, 0, len(candidates))
 	for _, c := range candidates {
-		raw, err := readZipFile(c.file)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", c.rel, err)
-		}
 		fallback := ""
 		if dir := path.Dir(c.rel); dir != "." {
 			fallback = path.Base(dir)
 		}
-		doc, err := ParseMarkdown(raw, fallback)
+		raw, err := readZipFile(c.file)
+		var doc Doc
+		if err == nil {
+			doc, err = ParseMarkdown(raw, fallback)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", c.rel, err)
+			if len(candidates) == 1 {
+				return nil, fmt.Errorf("%s: %w", c.rel, err)
+			}
+			name := fallback
+			if name == "" {
+				name = c.rel
+			}
+			doc = Doc{Name: name, Err: err.Error()}
 		}
 		doc.Path = c.rel
 		docs = append(docs, doc)
+	}
+	if !slices.ContainsFunc(docs, func(d Doc) bool { return d.Err == "" }) {
+		return nil, fmt.Errorf("%s: %s", docs[0].Path, docs[0].Err)
 	}
 	return docs, nil
 }
@@ -240,4 +257,15 @@ func readZipFile(f *zip.File) ([]byte, error) {
 	defer func() { _ = rc.Close() }()
 	const maxEntryRead = MaxContentBytes + (1 << 20)
 	return io.ReadAll(io.LimitReader(rc, maxEntryRead))
+}
+
+// insideOtherSkill reports whether dir has a proper ancestor directory that holds a SKILL.md.
+func insideOtherSkill(dir string, skillDirs map[string]bool) bool {
+	for dir != "." && dir != "/" && dir != "" {
+		dir = path.Dir(dir)
+		if skillDirs[dir] {
+			return true
+		}
+	}
+	return false
 }

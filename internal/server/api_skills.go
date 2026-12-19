@@ -33,6 +33,7 @@ type skillCandidateDTO struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Bytes       int    `json:"bytes"`
+	Error       string `json:"error,omitempty"`
 }
 
 func toSkillDTO(sk model.Skill, includeContent bool) skillDTO {
@@ -211,6 +212,7 @@ func (s *Server) installSkills(c *gin.Context) {
 				Name:        d.Name,
 				Description: d.Description,
 				Bytes:       len(d.Content),
+				Error:       d.Err,
 			}
 		}
 		c.JSON(http.StatusOK, gin.H{"candidates": candidates})
@@ -232,6 +234,10 @@ func (s *Server) installSkills(c *gin.Context) {
 			d, ok := byPath[p]
 			if !ok {
 				writeErr(c, http.StatusBadRequest, CodeBadRequest, "所选技能不存在："+p)
+				return
+			}
+			if d.Err != "" {
+				writeErr(c, http.StatusBadRequest, CodeBadRequest, p+"："+d.Err)
 				return
 			}
 			seen[p] = true
@@ -343,7 +349,7 @@ func (s *Server) refreshSkill(c *gin.Context) {
 	}
 	var matched *skill.Doc
 	for i := range docs {
-		if docs[i].Name == sk.Name {
+		if docs[i].Err == "" && docs[i].Name == sk.Name {
 			matched = &docs[i]
 			break
 		}
