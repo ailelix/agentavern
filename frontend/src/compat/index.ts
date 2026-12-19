@@ -1355,7 +1355,10 @@ class CompatHostRuntime implements CompatGlobal {
 		const chatId = this.cache.chatId;
 		if (!chatId) throw new Error('no active chat');
 		const sessionId = `xb-${Date.now()}`;
-		const prompts = [...(opts.orderedPrompts ?? []), ...(opts.injections ?? [])];
+		const prompts = [...(opts.orderedPrompts ?? []), ...(opts.injections ?? [])].filter(
+			(p): p is { role: 'system' | 'user' | 'assistant'; content: string } =>
+				typeof p === 'object' && p !== null && 'role' in p && 'content' in p
+		);
 		const res = await api.generateCompatText(chatId, {
 			mode: prompts.length > 0 ? 'raw' : 'generate',
 			user_input: opts.userInput ?? '',
