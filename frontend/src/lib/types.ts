@@ -697,3 +697,26 @@ export interface JobInfo {
 	state: 'queued' | 'running';
 	since: string;
 }
+
+export interface Skill {
+	id: number;
+	name: string;
+	description: string;
+	source_url: string;
+	bytes: number;
+	tokens: number;
+	created_at: string;
+	updated_at: string;
+	content?: string;
+}
+
+export interface SkillCandidate {
+	path: string;
+	name: string;
+	description: string;
+	bytes: number;
+}
+
+export type SkillInstallResult =
+	| { skills: Skill[] }
+	| { candidates: SkillCandidate[] };

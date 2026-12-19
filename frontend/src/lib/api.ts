@@ -39,6 +39,8 @@ import type {
 	RegexScript,
 	ScopePatch,
 	Settings,
+	Skill,
+	SkillInstallResult,
 	UserProfileResponse,
 	UserProfileScopeCard,
 	WallpaperItem
@@ -728,5 +730,49 @@ export const api = {
 		apiFetch<void>('/api/user-profile/scope', {
 			method: 'PUT',
 			body: JSON.stringify(patch)
+		}),
+
+	listSkills: () => apiFetch<Skill[]>('/api/skills'),
+	getSkill: (id: number) => apiFetch<Skill>(`/api/skills/${id}`),
+	installSkillFile: (file: File, opts?: { paths?: string[]; replace?: boolean }) => {
+		const fd = new FormData();
+		fd.append('file', file);
+		for (const p of opts?.paths ?? []) {
+			fd.append('paths', p);
+		}
+		const qs = opts?.replace ? '?replace=true' : '';
+		return apiFetch<SkillInstallResult>(`/api/skills${qs}`, { method: 'POST', body: fd });
+	},
+	installSkillUrl: (url: string, opts?: { paths?: string[]; replace?: boolean }) => {
+		const qs = opts?.replace ? '?replace=true' : '';
+		return apiFetch<SkillInstallResult>(`/api/skills${qs}`, {
+			method: 'POST',
+			body: JSON.stringify({ url, paths: opts?.paths })
+		});
+	},
+	installSkillText: (
+		body: { name: string; description: string; content: string },
+		opts?: { replace?: boolean }
+	) => {
+		const qs = opts?.replace ? '?replace=true' : '';
+		return apiFetch<SkillInstallResult>(`/api/skills${qs}`, {
+			method: 'POST',
+			body: JSON.stringify(body)
+		});
+	},
+	updateSkill: (id: number, body: { name: string; description: string; content: string }) =>
+		apiFetch<Skill>(`/api/skills/${id}`, {
+			method: 'PUT',
+			body: JSON.stringify(body)
+		}),
+	deleteSkill: (id: number) =>
+		apiFetch<{ ok: boolean }>(`/api/skills/${id}`, { method: 'DELETE' }),
+	refreshSkill: (id: number) =>
+		apiFetch<Skill>(`/api/skills/${id}/refresh`, { method: 'POST' }),
+	getChatSkills: (chatId: number) => apiFetch<Skill[]>(`/api/chats/${chatId}/skills`),
+	setChatSkills: (chatId: number, ids: number[]) =>
+		apiFetch<Skill[]>(`/api/chats/${chatId}/skills`, {
+			method: 'PUT',
+			body: JSON.stringify({ ids })
 		})
 };

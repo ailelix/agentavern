@@ -6,6 +6,7 @@
 	import Icon from '../components/Icon.svelte';
 	import RegexList from '../components/RegexList.svelte';
 	import Toggle from '../components/Toggle.svelte';
+	import SkillsSection from './settings/SkillsSection.svelte';
 	import UserProfileModal from './settings/UserProfileModal.svelte';
 	import UserProfileScope from './settings/UserProfileScope.svelte';
 	import { formatDateTime, formatNumber, t } from '../i18n/index.ts';
@@ -83,6 +84,7 @@
 		{ id: 'sec-appearance', labelKey: 'settings.secAppearance' },
 		{ id: 'sec-personas', labelKey: 'settings.secPersonas' },
 		{ id: 'sec-agent', labelKey: 'settings.secAgentMemory' },
+		{ id: 'sec-skills', labelKey: 'settings.secSkills' },
 		{ id: 'sec-regex', labelKey: 'settings.secGlobalRegex' },
 		{ id: 'sec-catalog', labelKey: 'settings.secCatalog' },
 		{ id: 'sec-auth', labelKey: 'settings.secAuth' }
@@ -748,6 +750,8 @@
 					</div>
 				</div>
 			</section>
+
+			<SkillsSection />
 
 			<section id="sec-regex" class="group">
 				<h2>{t('settings.secGlobalRegex')}</h2>
