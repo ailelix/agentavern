@@ -1,10 +1,13 @@
 package importer
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"hash/crc32"
 	"image"
 	"image/png"
@@ -21,6 +24,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/ailelix/AgenTavern/internal/assets"
+	"github.com/ailelix/AgenTavern/internal/importer/st"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
@@ -682,5 +686,213 @@ func TestImportPTReportHonesty(t *testing.T) {
 	ptInitFeat, ok := findFeature(resPT.Report, "[InitialVariables] / @@initial_variables")
 	if !ok || ptInitFeat.Handling != "已转换" {
 		t.Fatalf("non-MVU [InitialVariables] handling = %+v (ok=%v), want 已转换", ptInitFeat, ok)
+	}
+}
+
+func buildCHARX(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %q: %v", name, err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatalf("zip write %q: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func fieldStatusMap(fields []model.FieldImportStatus) map[string]string {
+	m := make(map[string]string, len(fields))
+	for _, f := range fields {
+		m[f.Field] = f.Status
+	}
+	return m
+}
+
+func TestImportCHARXMetadataDecoratorsAndFields(t *testing.T) {
+	ctx := context.Background()
+	im, stStore, assetStore, _ := setupTestImporter(t)
+
+	iconMain := []byte("MAIN-ICON-PNG")
+	bgImg := []byte("BG-IMAGE-PNG")
+	rawContent := "@@activate\n@@depth 2\n@@@depth 4\nBody text"
+	cardJSON, err := json.Marshal(map[string]any{
+		"spec":         "chara_card_v3",
+		"spec_version": "3.0",
+		"data": map[string]any{
+			"name":                 "CHARXCard",
+			"first_mes":            "Welcome",
+			"nickname":             "CX",
+			"creator":              "Maker",
+			"character_version":    "2.1",
+			"group_only_greetings": []string{"Group hi"},
+			"source":               []string{"https://example.com/c"},
+			"creation_date":        int64(1735689600000),
+			"modification_date":    int64(1735776000),
+			"assets": []map[string]any{
+				{"type": "icon", "uri": "embeded://assets/icon.png", "name": "main", "ext": "png"},
+				{"type": "background", "uri": "embeded://assets/bg.png", "name": "bg", "ext": "png"},
+			},
+			"character_book": map[string]any{
+				"name": "CXBook",
+				"entries": []map[string]any{
+					{"id": 1, "comment": "Dec", "content": rawContent, "enabled": true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal card: %v", err)
+	}
+	charx := buildCHARX(t, map[string][]byte{
+		"card.json":       cardJSON,
+		"assets/icon.png": iconMain,
+		"assets/bg.png":   bgImg,
+	})
+
+	res, err := im.ImportFile(ctx, "hero.charx", charx)
+	if err != nil {
+		t.Fatalf("ImportFile charx: %v", err)
+	}
+	if res.Kind != KindCard {
+		t.Fatalf("Kind = %q, want card", res.Kind)
+	}
+
+	ch, err := stStore.GetCharacter(ctx, res.ID)
+	if err != nil {
+		t.Fatalf("GetCharacter: %v", err)
+	}
+	if ch.SourceFormat != "charx_v3" || ch.SpecVersion != "3.0" ||
+		ch.Nickname != "CX" || ch.Creator != "Maker" || ch.CharacterVersion != "2.1" ||
+		!slices.Equal(ch.GroupOnlyGreetings, []string{"Group hi"}) ||
+		!slices.Equal(ch.SourceURLs, []string{"https://example.com/c"}) ||
+		ch.CreationDate == nil || *ch.CreationDate != 1735689600 ||
+		ch.ModificationDate == nil || *ch.ModificationDate != 1735776000 {
+		t.Fatalf("unexpected V3 metadata on Character: %+v", ch)
+	}
+	rc, err := assetStore.Open(ch.AvatarPath)
+	if err != nil {
+		t.Fatalf("open avatar %q: %v", ch.AvatarPath, err)
+	}
+	gotAvatar, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(gotAvatar, iconMain) {
+		t.Fatalf("avatar bytes mismatch")
+	}
+	var manifest []persistedCardAsset
+	if err := json.Unmarshal([]byte(ch.AssetsJSON), &manifest); err != nil {
+		t.Fatalf("unmarshal AssetsJSON: %v", err)
+	}
+	if len(manifest) != 2 || manifest[0].LocalPath != ch.AvatarPath || !strings.HasPrefix(manifest[1].LocalPath, "card_assets/") {
+		t.Fatalf("unexpected AssetsJSON manifest: %+v", manifest)
+	}
+
+	// Verify CCV3 decorators preserved without stripping Content.
+	entries, err := stStore.ListLoreEntries(ctx, *ch.LorebookID)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ListLoreEntries: %+v err=%v", entries, err)
+	}
+	if entries[0].Content != rawContent {
+		t.Fatalf("LoreEntry.Content was stripped: got %q want %q", entries[0].Content, rawContent)
+	}
+	if entries[0].STConfig == nil || entries[0].STConfig.Extra["ccv3_decorators"] == nil {
+		t.Fatalf("expected ccv3_decorators in STConfig.Extra, got %+v", entries[0].STConfig)
+	}
+
+	// Verify Report.Fields grading for card.
+	fs := fieldStatusMap(res.Report.Fields)
+	if fs["nickname"] != "imported" || fs["assets"] != "imported" || fs["lorebook.ccv3_decorators"] != "unsupported" {
+		t.Fatalf("unexpected card Report.Fields: %+v", fs)
+	}
+
+	// Zip Slip archive must be rejected via ImportFile.
+	slipZIP := buildCHARX(t, map[string][]byte{"card.json": cardJSON, "../escape.txt": []byte("nope")})
+	if _, err := im.ImportFile(ctx, "slip.charx", slipZIP); !errors.Is(err, ErrUnknownFormat) && !errors.Is(err, st.ErrUnsafeCHARX) {
+		t.Fatalf("expected Zip Slip rejection, got %v", err)
+	}
+}
+
+func TestImportReportFieldsPresetLorebookRegex(t *testing.T) {
+	ctx := context.Background()
+	im, stStore, _, _ := setupTestImporter(t)
+
+	// Preset extended fields + sampling/utility reporting.
+	presetJSON := []byte(`{
+		"name": "FieldsPreset",
+		"temperature": 0.7,
+		"top_p": 0.9,
+		"new_chat_prompt": "[Start]",
+		"prompts": [
+			{
+				"identifier": "p-ext",
+				"name": "Ext",
+				"role": "system",
+				"content": "hello",
+				"injection_position": 1,
+				"injection_depth": 3,
+				"injection_order": 50,
+				"injection_trigger": ["normal"],
+				"forbid_overrides": true
+			},
+			{"identifier": "chatHistory", "name": "Chat History", "marker": true}
+		],
+		"prompt_order": [{"character_id": 100001, "order": [{"identifier": "p-ext", "enabled": true}, {"identifier": "chatHistory", "enabled": true}]}]
+	}`)
+	resP, err := im.ImportFile(ctx, "p.json", presetJSON)
+	if err != nil {
+		t.Fatalf("ImportFile preset: %v", err)
+	}
+	pEntries, err := stStore.ListPresetEntries(ctx, resP.ID)
+	if err != nil || len(pEntries) != 2 {
+		t.Fatalf("ListPresetEntries: %+v err=%v", pEntries, err)
+	}
+	if pEntries[0].InjectionDepth == nil || *pEntries[0].InjectionDepth != 3 ||
+		pEntries[0].InjectionOrder == nil || *pEntries[0].InjectionOrder != 50 ||
+		!slices.Equal(pEntries[0].InjectionTriggers, []string{"normal"}) ||
+		!pEntries[0].ForbidOverrides {
+		t.Fatalf("unexpected persisted preset entry fields: %+v", pEntries[0])
+	}
+	pFields := fieldStatusMap(resP.Report.Fields)
+	if pFields["prompts"] != "imported" ||
+		pFields["raw_json"] != "imported" ||
+		pFields["temperature"] != "transformed" ||
+		pFields["top_p"] != "transformed" ||
+		pFields["new_chat_prompt"] != "unsupported" ||
+		pFields["prompts.injection_depth"] != "runtime-partial" ||
+		pFields["prompts.injection_trigger"] != "runtime-partial" ||
+		pFields["prompts.forbid_overrides"] != "imported" {
+		t.Fatalf("unexpected preset Report.Fields: %+v", pFields)
+	}
+
+	// Lorebook fields.
+	lbJSON := []byte(`{"spec":"lorebook_v3","data":{"name":"LBFields","entries":[{"id":1,"comment":"D","content":"@@depth 1\nHi","enabled":true}]}}`)
+	resLB, err := im.ImportFile(ctx, "lb.json", lbJSON)
+	if err != nil {
+		t.Fatalf("ImportFile lorebook: %v", err)
+	}
+	lbFields := fieldStatusMap(resLB.Report.Fields)
+	if lbFields["name"] != "imported" || lbFields["entries.ccv3_decorators"] != "unsupported" || lbFields["entries.st_config"] != "unsupported" {
+		t.Fatalf("unexpected lorebook Report.Fields: %+v", lbFields)
+	}
+
+	// Regex fields (preserves ADR-0003 minDepth drop).
+	rxJSON := []byte(`[
+		{"scriptName":"EditRule","findRegex":"/a/","replaceString":"b","placement":[2],"markdownOnly":true,"runOnEdit":true},
+		{"scriptName":"DropRule","findRegex":"/x/","replaceString":"","placement":[2],"promptOnly":true,"minDepth":3}
+	]`)
+	resRX, err := im.ImportFile(ctx, "rx.json", rxJSON)
+	if err != nil {
+		t.Fatalf("ImportFile regex: %v", err)
+	}
+	rxFields := fieldStatusMap(resRX.Report.Fields)
+	if rxFields["scripts"] != "runtime-partial" || rxFields["minDepth"] != "unsupported" || rxFields["runOnEdit"] != "runtime-partial" {
+		t.Fatalf("unexpected regex Report.Fields: %+v", rxFields)
 	}
 }

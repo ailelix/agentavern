@@ -1,15 +1,20 @@
 package st
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/png"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -350,5 +355,349 @@ func TestParseRegexScriptsMinDepthPolicy(t *testing.T) {
 	}
 	if len(res.Warnings) != 3 {
 		t.Fatalf("expected 3 warnings for dropped prompt-affecting minDepth scripts, got %v", res.Warnings)
+	}
+}
+
+func buildTestZIP(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %q: %v", name, err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatalf("zip write %q: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestParseCHARXAndSafety(t *testing.T) {
+	iconBytes := []byte("PNG-ICON-BYTES")
+	bgBytes := []byte("WEBP-BG-BYTES")
+	cardJSON := []byte(`{
+		"spec": "chara_card_v3",
+		"spec_version": "3.0",
+		"data": {
+			"name": "CharxHero",
+			"first_mes": "Hello CHARX",
+			"assets": [
+				{"type":"icon","uri":"embeded://assets/icon.png","name":"main","ext":"png"},
+				{"type":"background","uri":"embedded://assets/bg.webp","name":"tavern","ext":""},
+				{"type":"emotion","uri":"https://example.com/smile.png","name":"smile","ext":"png"},
+				{"type":"icon","uri":"embeded://assets/missing.png","name":"alt","ext":"png"}
+			]
+		}
+	}`)
+	validZIP := buildTestZIP(t, map[string][]byte{
+		"card.json":       cardJSON,
+		"assets/icon.png": iconBytes,
+		"assets/bg.webp":  bgBytes,
+	})
+
+	if !IsCHARX(validZIP) {
+		t.Fatalf("expected IsCHARX=true for valid charx")
+	}
+	if IsCHARX([]byte(`{"spec":"chara_card_v3"}`)) {
+		t.Fatalf("expected IsCHARX=false for plain JSON")
+	}
+	noCardZIP := buildTestZIP(t, map[string][]byte{"assets/icon.png": iconBytes})
+	if IsCHARX(noCardZIP) {
+		t.Fatalf("expected IsCHARX=false when root card.json is missing")
+	}
+
+	card, err := ParseCHARX(validZIP)
+	if err != nil {
+		t.Fatalf("ParseCHARX: %v", err)
+	}
+	if card.SourceFormat != "charx_v3" || card.SpecVersion != "3.0" || card.Name != "CharxHero" {
+		t.Fatalf("unexpected charx card meta: format=%q spec=%q name=%q", card.SourceFormat, card.SpecVersion, card.Name)
+	}
+	if len(card.Assets) != 4 {
+		t.Fatalf("len(Assets) = %d, want 4", len(card.Assets))
+	}
+	if !bytes.Equal(card.Assets[0].Data, iconBytes) || card.Assets[0].Ext != "png" {
+		t.Fatalf("unexpected icon asset: ext=%q len=%d", card.Assets[0].Ext, len(card.Assets[0].Data))
+	}
+	if !bytes.Equal(card.Assets[1].Data, bgBytes) || card.Assets[1].Ext != "webp" {
+		t.Fatalf("unexpected bg asset: ext=%q len=%d", card.Assets[1].Ext, len(card.Assets[1].Data))
+	}
+	if len(card.Assets[2].Data) != 0 || len(card.Assets[3].Data) != 0 {
+		t.Fatalf("expected remote and missing assets to have empty Data")
+	}
+	if len(card.Warnings) != 1 || !strings.Contains(card.Warnings[0], "missing.png") {
+		t.Fatalf("expected missing asset warning, got %v", card.Warnings)
+	}
+
+	// Table-driven safety rejections.
+	tooMany := make(map[string][]byte, MaxCHARXEntries+2)
+	tooMany["card.json"] = cardJSON
+	for i := 0; i < MaxCHARXEntries+1; i++ {
+		tooMany[fmt.Sprintf("f/%d.txt", i)] = []byte("x")
+	}
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"zip_slip_dotdot", buildTestZIP(t, map[string][]byte{"card.json": cardJSON, "../evil.txt": []byte("x")})},
+		{"zip_slip_nested", buildTestZIP(t, map[string][]byte{"card.json": cardJSON, "a/../../evil.txt": []byte("x")})},
+		{"zip_slip_abs", buildTestZIP(t, map[string][]byte{"card.json": cardJSON, "/etc/passwd": []byte("x")})},
+		{"zip_slip_backslash", buildTestZIP(t, map[string][]byte{"card.json": cardJSON, `..\evil.txt`: []byte("x")})},
+		{"zip_slip_uri", buildTestZIP(t, map[string][]byte{"card.json": []byte(`{"spec":"chara_card_v3","data":{"name":"Bad","first_mes":"x","assets":[{"type":"icon","uri":"embeded://../secret.txt","name":"main","ext":"txt"}]}}`)})},
+		{"too_many_entries", buildTestZIP(t, tooMany)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseCHARX(tc.data); !errors.Is(err, ErrUnsafeCHARX) {
+				t.Fatalf("ParseCHARX(%s) err = %v, want ErrUnsafeCHARX", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestParseCardV3MetadataAndTimestamps(t *testing.T) {
+	cases := []struct {
+		name         string
+		raw          string
+		wantSpec     string
+		wantNick     string
+		wantCreator  string
+		wantVer      string
+		wantGroup    []string
+		wantSources  []string
+		wantCreated  *int64
+		wantModified *int64
+	}{
+		{
+			name: "v3_ms_and_full_meta",
+			raw: `{
+				"spec":"chara_card_v3",
+				"data":{
+					"name":"Nova",
+					"first_mes":"Hi",
+					"nickname":"Nov",
+					"creator":"Alice",
+					"character_version":"1.2.3",
+					"group_only_greetings":["Group hi"],
+					"source":["https://example.com/card"],
+					"creation_date":1735689600000,
+					"modification_date":"1735776000000"
+				}
+			}`,
+			wantSpec:     "3.0",
+			wantNick:     "Nov",
+			wantCreator:  "Alice",
+			wantVer:      "1.2.3",
+			wantGroup:    []string{"Group hi"},
+			wantSources:  []string{"https://example.com/card"},
+			wantCreated:  ptrInt64(1735689600),
+			wantModified: ptrInt64(1735776000),
+		},
+		{
+			name: "v2_seconds_and_default_spec",
+			raw: `{
+				"spec":"chara_card_v2",
+				"data":{
+					"name":"Echo",
+					"first_mes":"Hello",
+					"creator":"Bob",
+					"character_version":"2",
+					"creation_date":1700000000,
+					"modification_date":null
+				}
+			}`,
+			wantSpec:     "2.0",
+			wantCreator:  "Bob",
+			wantVer:      "2",
+			wantCreated:  ptrInt64(1700000000),
+			wantModified: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := ParseCard("card.json", []byte(tc.raw))
+			if err != nil {
+				t.Fatalf("ParseCard: %v", err)
+			}
+			if c.SpecVersion != tc.wantSpec || c.Nickname != tc.wantNick || c.Creator != tc.wantCreator || c.CharacterVersion != tc.wantVer {
+				t.Fatalf("meta mismatch: got spec=%q nick=%q creator=%q ver=%q", c.SpecVersion, c.Nickname, c.Creator, c.CharacterVersion)
+			}
+			if !slices.Equal(c.GroupOnlyGreetings, tc.wantGroup) || !slices.Equal(c.SourceURLs, tc.wantSources) {
+				t.Fatalf("slice meta mismatch: group=%v source=%v", c.GroupOnlyGreetings, c.SourceURLs)
+			}
+			if (c.CreationDate == nil) != (tc.wantCreated == nil) || (c.CreationDate != nil && *c.CreationDate != *tc.wantCreated) {
+				t.Fatalf("CreationDate = %v, want %v", c.CreationDate, tc.wantCreated)
+			}
+			if (c.ModificationDate == nil) != (tc.wantModified == nil) || (c.ModificationDate != nil && *c.ModificationDate != *tc.wantModified) {
+				t.Fatalf("ModificationDate = %v, want %v", c.ModificationDate, tc.wantModified)
+			}
+		})
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }
+
+func TestParseBookCCV3DecoratorsPreserved(t *testing.T) {
+	content := strings.Join([]string{
+		"@@activate",
+		"@@dont_activate",
+		"@@depth 2",
+		"@@@depth 4",
+		"@@role system",
+		"@@scan_depth 5",
+		"@@position after_char",
+		"@@additional_keys foo,bar",
+		"@@exclude_keys baz",
+		"@@activate_only_after 3",
+		"@@activate_only_every 2",
+		"@@keep_activate_after_match",
+		"@@ignore_on_max_context",
+		"@@instruct_depth 1",
+		"@@reverse_depth 2",
+		"@@is_greeting 0",
+		"@@dont_activate_after_match",
+		"Body stays intact.",
+	}, "\n")
+	wantDecs := []string{
+		"@@depth 2",
+		"@@@depth 4",
+		"@@role system",
+		"@@scan_depth 5",
+		"@@position after_char",
+		"@@additional_keys foo,bar",
+		"@@exclude_keys baz",
+		"@@activate_only_after 3",
+		"@@activate_only_every 2",
+		"@@keep_activate_after_match",
+		"@@ignore_on_max_context",
+		"@@instruct_depth 1",
+		"@@reverse_depth 2",
+		"@@is_greeting 0",
+		"@@dont_activate_after_match",
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"spec": "lorebook_v3",
+		"data": map[string]any{
+			"name": "DecBook",
+			"entries": []map[string]any{
+				{"id": 1, "comment": "Dec", "content": content, "enabled": true},
+				{"id": 2, "comment": "PTOnly", "content": "@@activate\n@@if true\nHello", "enabled": true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	book, err := ParseBook(raw)
+	if err != nil {
+		t.Fatalf("ParseBook: %v", err)
+	}
+	if book.Entries[0].Content != content {
+		t.Fatalf("Content must not be stripped!\ngot:  %q\nwant: %q", book.Entries[0].Content, content)
+	}
+	if book.Entries[0].STConfig == nil || book.Entries[0].STConfig.Extra == nil {
+		t.Fatalf("expected STConfig.Extra.ccv3_decorators")
+	}
+	gotDecs, ok := book.Entries[0].STConfig.Extra["ccv3_decorators"].([]string)
+	if !ok || !slices.Equal(gotDecs, wantDecs) {
+		t.Fatalf("ccv3_decorators = %#v\nwant %#v", book.Entries[0].STConfig.Extra["ccv3_decorators"], wantDecs)
+	}
+	if book.Entries[1].STConfig != nil && book.Entries[1].STConfig.Extra != nil {
+		if _, leaked := book.Entries[1].STConfig.Extra["ccv3_decorators"]; leaked {
+			t.Fatalf("PT-only decorators must not be classified as ccv3_decorators: %#v", book.Entries[1].STConfig.Extra)
+		}
+	}
+}
+
+func TestParsePresetExtendedFields(t *testing.T) {
+	raw := []byte(`{
+		"name": "ExtPreset",
+		"temperature": 0.8,
+		"prompts": [
+			{
+				"identifier": "p1",
+				"name": "DepthPrompt",
+				"role": "system",
+				"content": "hello",
+				"injection_position": 1,
+				"injection_depth": 4,
+				"injection_order": 100,
+				"injection_trigger": ["normal", "continue"],
+				"forbid_overrides": true
+			},
+			{"identifier": "chatHistory", "name": "Chat History", "marker": true}
+		],
+		"prompt_order": [
+			{"character_id": 100001, "order": [{"identifier": "p1", "enabled": true}, {"identifier": "chatHistory", "enabled": true}]}
+		]
+	}`)
+	p, err := ParsePreset(raw)
+	if err != nil {
+		t.Fatalf("ParsePreset: %v", err)
+	}
+	e := p.Entries[0]
+	if e.InjectionDepth == nil || *e.InjectionDepth != 4 ||
+		e.InjectionOrder == nil || *e.InjectionOrder != 100 ||
+		!slices.Equal(e.InjectionTriggers, []string{"normal", "continue"}) ||
+		!e.ForbidOverrides {
+		t.Fatalf("unexpected preset extended fields: %+v", e)
+	}
+}
+
+func TestParseChatImport(t *testing.T) {
+	jsonl := strings.Join([]string{
+		`{"user_name":"You","character_name":"Bot","create_date":"2026-01-01","chat_metadata":{"note":"x"}}`,
+		`{"name":"You","is_user":true,"is_system":false,"mes":"Hi!","send_date":"2026-01-01 12:00","extra":{"k":"v"}}`,
+		`{"name":"Bot","is_user":false,"is_system":false,"mes":"Hello there","swipes":["Hello there","Hey!"],"swipe_id":1,"variables":[{"hp":100},{"hp":90}],"extra":{"mvu":{}}}`,
+		`{"name":"System","is_user":false,"is_system":true,"mes":"Narration","send_date":1735689600}`,
+	}, "\n")
+
+	msgs, err := ParseChatImport([]byte(jsonl))
+	if err != nil {
+		t.Fatalf("ParseChatImport JSONL: %v", err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("len(msgs) = %d, want 3", len(msgs))
+	}
+	if msgs[0].Role != "user" || !msgs[0].IsUser || msgs[0].Mes != "Hi!" || msgs[0].SendDate != "2026-01-01 12:00" {
+		t.Fatalf("unexpected msg[0]: %+v", msgs[0])
+	}
+	if msgs[1].Role != "assistant" || msgs[1].SwipeID != 1 || !slices.Equal(msgs[1].Swipes, []string{"Hello there", "Hey!"}) || len(msgs[1].Variables) == 0 || len(msgs[1].Extra) == 0 {
+		t.Fatalf("unexpected msg[1]: %+v", msgs[1])
+	}
+	if msgs[2].Role != "system" || !msgs[2].IsSystem || msgs[2].SendDate != "1735689600" {
+		t.Fatalf("unexpected msg[2]: %+v", msgs[2])
+	}
+
+	// JSON array format.
+	jsonArr := `[{"name":"You","is_user":true,"mes":"Array hi"},{"name":"Bot","is_user":false,"mes":"Array yo"}]`
+	arrMsgs, err := ParseChatImport([]byte(jsonArr))
+	if err != nil {
+		t.Fatalf("ParseChatImport JSON array: %v", err)
+	}
+	if len(arrMsgs) != 2 || arrMsgs[0].Role != "user" || arrMsgs[1].Role != "assistant" {
+		t.Fatalf("unexpected array msgs: %+v", arrMsgs)
+	}
+
+	// Invalid / empty inputs.
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"empty", "   \n  "},
+		{"bad_jsonl_line", `{"mes":"ok"}` + "\nnot-json"},
+		{"bad_json_array", `[{"mes":"unclosed"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseChatImport([]byte(tc.data)); !errors.Is(err, ErrInvalidChatImport) {
+				t.Fatalf("ParseChatImport(%s) err = %v, want ErrInvalidChatImport", tc.name, err)
+			}
+		})
 	}
 }

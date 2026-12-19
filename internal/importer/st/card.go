@@ -11,9 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
+
+const msTimestampThreshold int64 = 1_000_000_000_000 // > 1e12 treated as milliseconds
 
 var pngSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
@@ -35,15 +39,29 @@ type Card struct {
 	Tags                    []string
 	CharacterBook           *Book
 	Extensions              map[string]json.RawMessage
-	SourceFormat            string // png_v2 | png_v3 | json_v1 | json_v2 | json_v3
+	SourceFormat            string // png_v2 | png_v3 | json_v1 | json_v2 | json_v3 | charx_v2 | charx_v3
+	SpecVersion             string
+	Nickname                string
+	Creator                 string
+	CharacterVersion        string
+	GroupOnlyGreetings      []string
+	SourceURLs              []string
+	Assets                  []CardAsset
+	CreationDate            *int64
+	ModificationDate        *int64
+	Warnings                []string
 	Raw                     []byte // raw card JSON
 	Avatar                  []byte // original PNG bytes when imported from PNG
 }
 
-// ParseCard parses a SillyTavern character card from PNG or JSON bytes.
+// ParseCard parses a SillyTavern character card from CHARX (ZIP), PNG, or JSON bytes.
 func ParseCard(filename string, data []byte) (*Card, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("%w: empty input", ErrInvalidCard)
+	}
+
+	if bytes.HasPrefix(data, zipMagic) || strings.EqualFold(filepath.Ext(filename), ".charx") {
+		return ParseCHARX(data)
 	}
 
 	isPNG := bytes.HasPrefix(data, pngSignature) || strings.EqualFold(filepath.Ext(filename), ".png")
@@ -194,8 +212,9 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 }
 
 type rawCardEnvelope struct {
-	Spec string          `json:"spec"`
-	Data json.RawMessage `json:"data"`
+	Spec        string          `json:"spec"`
+	SpecVersion string          `json:"spec_version"`
+	Data        json.RawMessage `json:"data"`
 }
 
 type rawCardFields struct {
@@ -210,6 +229,14 @@ type rawCardFields struct {
 	PostHistoryInstructions string                     `json:"post_history_instructions"`
 	CreatorNotes            string                     `json:"creator_notes"`
 	Tags                    []string                   `json:"tags"`
+	Nickname                string                     `json:"nickname"`
+	Creator                 string                     `json:"creator"`
+	CharacterVersion        string                     `json:"character_version"`
+	GroupOnlyGreetings      []string                   `json:"group_only_greetings"`
+	SourceURLs              []string                   `json:"source"`
+	Assets                  []CardAsset                `json:"assets"`
+	CreationDate            json.RawMessage            `json:"creation_date"`
+	ModificationDate        json.RawMessage            `json:"modification_date"`
 	CharacterBook           json.RawMessage            `json:"character_book"`
 	Extensions              map[string]json.RawMessage `json:"extensions"`
 }
@@ -263,6 +290,27 @@ func parseCardJSON(raw []byte) (*Card, string, error) {
 		}
 	}
 
+	specVersion := strings.TrimSpace(env.SpecVersion)
+	if specVersion == "" {
+		switch specVer {
+		case "v3":
+			specVersion = "3.0"
+		case "v2":
+			specVersion = "2.0"
+		case "v1":
+			specVersion = "1.0"
+		}
+	}
+
+	var creationDate *int64
+	if ts, ok := normalizeUnixSeconds(f.CreationDate); ok {
+		creationDate = &ts
+	}
+	var modificationDate *int64
+	if ts, ok := normalizeUnixSeconds(f.ModificationDate); ok {
+		modificationDate = &ts
+	}
+
 	return &Card{
 		Name:                    f.Name,
 		Description:             f.Description,
@@ -277,6 +325,50 @@ func parseCardJSON(raw []byte) (*Card, string, error) {
 		Tags:                    f.Tags,
 		CharacterBook:           book,
 		Extensions:              f.Extensions,
+		SpecVersion:             specVersion,
+		Nickname:                f.Nickname,
+		Creator:                 f.Creator,
+		CharacterVersion:        f.CharacterVersion,
+		GroupOnlyGreetings:      f.GroupOnlyGreetings,
+		SourceURLs:              f.SourceURLs,
+		Assets:                  f.Assets,
+		CreationDate:            creationDate,
+		ModificationDate:        modificationDate,
 		Raw:                     bytes.Clone(raw),
 	}, specVer, nil
+}
+
+func normalizeUnixSeconds(raw json.RawMessage) (int64, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return 0, false
+	}
+	normalize := func(v int64) int64 {
+		if v > msTimestampThreshold {
+			return v / 1000
+		}
+		return v
+	}
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err == nil {
+		return normalize(v), true
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		return normalize(int64(f)), true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, false
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return normalize(n), true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return normalize(int64(f)), true
+		}
+	}
+	return 0, false
 }

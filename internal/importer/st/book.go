@@ -168,7 +168,7 @@ func buildEmbeddedBook(name string, trimmedEntries []byte) (*Book, error) {
 			}
 		}
 		pos := resolveEmbeddedPosition(extPos, e.Position)
-		stCfg := parseEntrySTConfig(it.raw)
+		stCfg := attachCCV3Decorators(parseEntrySTConfig(it.raw), e.Content)
 		depth := extDepth
 		if depth == nil && stCfg != nil {
 			depth = stCfg.Depth
@@ -391,7 +391,7 @@ func ParseBook(data []byte) (*Book, error) {
 	}
 	for _, it := range items {
 		e := it.entry
-		stCfg := parseEntrySTConfig(it.raw)
+		stCfg := attachCCV3Decorators(parseEntrySTConfig(it.raw), e.Content)
 		depth := e.Depth
 		if depth == nil {
 			depth = e.Extensions.Depth
@@ -711,4 +711,75 @@ func decodeSTDelayUntilRecursion(raw json.RawMessage) (int, bool) {
 		return 0, true
 	}
 	return decodeSTInt(raw)
+}
+
+// ccv3OnlyDecorators lists Character Card V3 decorators that ST-Prompt-Template does NOT recognize.
+// @@activate and @@dont_activate are intentionally excluded here because they share spelling with PT
+// and are parsed at runtime from LoreEntry.Content by prompt.ParsePT.
+var ccv3OnlyDecorators = map[string]struct{}{
+	"depth":                     {},
+	"role":                      {},
+	"scan_depth":                {},
+	"position":                  {},
+	"additional_keys":           {},
+	"exclude_keys":              {},
+	"activate_only_after":       {},
+	"activate_only_every":       {},
+	"keep_activate_after_match": {},
+	"ignore_on_max_context":     {},
+	"instruct_depth":            {},
+	"reverse_depth":             {},
+	"is_greeting":               {},
+	"dont_activate_after_match": {},
+}
+
+// extractCCV3Decorators inspects leading @@ / @@@ lines without mutating content
+// and returns CCV3-specific decorators (including @@@ fallback lines) unrecognized by PT.
+func extractCCV3Decorators(content string) []string {
+	var found []string
+	pos := 0
+	n := len(content)
+	for pos < n {
+		nl := strings.IndexByte(content[pos:], '\n')
+		var line string
+		if nl >= 0 {
+			line = content[pos : pos+nl]
+			pos = pos + nl + 1
+		} else {
+			line = content[pos:]
+			pos = n
+		}
+		trimmed := strings.TrimSuffix(line, "\r")
+		if !strings.HasPrefix(trimmed, "@@") {
+			break
+		}
+		if strings.HasPrefix(trimmed, "@@@") {
+			found = append(found, trimmed)
+			continue
+		}
+		rest := trimmed[2:]
+		name := rest
+		if idx := strings.IndexAny(rest, " \t"); idx >= 0 {
+			name = rest[:idx]
+		}
+		if _, isCCV3Only := ccv3OnlyDecorators[strings.ToLower(name)]; isCCV3Only {
+			found = append(found, trimmed)
+		}
+	}
+	return found
+}
+
+func attachCCV3Decorators(cfg *model.LoreSTConfig, content string) *model.LoreSTConfig {
+	decs := extractCCV3Decorators(content)
+	if len(decs) == 0 {
+		return cfg
+	}
+	if cfg == nil {
+		cfg = &model.LoreSTConfig{}
+	}
+	if cfg.Extra == nil {
+		cfg.Extra = make(map[string]any)
+	}
+	cfg.Extra["ccv3_decorators"] = decs
+	return cfg
 }
