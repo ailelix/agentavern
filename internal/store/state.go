@@ -86,33 +86,139 @@ func (s *Store) CountSnapshotRefs(ctx context.Context, chatID, snapshotID uint64
 	return cnt, err
 }
 
-// GetVariables returns the variable bag JSON for (scope, ownerID), or "{}" when absent.
+// ErrRevisionConflict is returned by PutScopedVariables when expectedRevision does not match the stored revision.
+var ErrRevisionConflict = errors.New("variable revision conflict")
+
+// GetVariables returns the variable bag JSON for (scope, ownerID, ""), or "{}" when absent.
 func (s *Store) GetVariables(ctx context.Context, scope string, ownerID uint64) (json.RawMessage, error) {
-	var bag model.VariableBag
-	err := s.db.WithContext(ctx).
-		Where("scope = ? AND owner_id = ?", scope, ownerID).
-		First(&bag).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return json.RawMessage("{}"), nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if bag.Data == "" {
-		return json.RawMessage("{}"), nil
-	}
-	return json.RawMessage(bag.Data), nil
+	data, _, err := s.GetScopedVariables(ctx, scope, ownerID, "")
+	return data, err
 }
 
-// PutVariables upserts the variable bag JSON for (scope, ownerID).
+// PutVariables upserts the variable bag JSON for (scope, ownerID, "") without optimistic locking.
 func (s *Store) PutVariables(ctx context.Context, scope string, ownerID uint64, data json.RawMessage) error {
-	bag := model.VariableBag{
-		Scope:   scope,
-		OwnerID: ownerID,
-		Data:    model.LongText(data),
+	_, err := s.PutScopedVariables(ctx, scope, ownerID, "", data, nil)
+	return err
+}
+
+// GetScopedVariables returns the variable JSON and current revision for (scope, ownerID, scopeKey).
+// When absent, it returns ("{}", 0, nil).
+func (s *Store) GetScopedVariables(ctx context.Context, scope string, ownerID uint64, scopeKey string) (json.RawMessage, int64, error) {
+	var sv model.ScopedVariable
+	err := s.db.WithContext(ctx).
+		Where("scope = ? AND owner_id = ? AND scope_key = ?", scope, ownerID, scopeKey).
+		First(&sv).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return json.RawMessage("{}"), 0, nil
 	}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "scope"}, {Name: "owner_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"data", "updated_at"}),
-	}).Create(&bag).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	if sv.Data == "" {
+		return json.RawMessage("{}"), sv.Revision, nil
+	}
+	return json.RawMessage(sv.Data), sv.Revision, nil
+}
+
+// PutScopedVariables upserts variable JSON for (scope, ownerID, scopeKey) in a transaction.
+// If expectedRevision is non-nil and does not equal the current revision (0 when absent),
+// it returns ErrRevisionConflict. Otherwise it sets Revision to 1 on create or cur+1 on update.
+func (s *Store) PutScopedVariables(ctx context.Context, scope string, ownerID uint64, scopeKey string, data json.RawMessage, expectedRevision *int64) (int64, error) {
+	var newRev int64
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing model.ScopedVariable
+		err := tx.Where("scope = ? AND owner_id = ? AND scope_key = ?", scope, ownerID, scopeKey).First(&existing).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if expectedRevision != nil && *expectedRevision != 0 {
+				return ErrRevisionConflict
+			}
+			sv := model.ScopedVariable{
+				Scope:    scope,
+				OwnerID:  ownerID,
+				ScopeKey: scopeKey,
+				Data:     model.LongText(data),
+				Revision: 1,
+			}
+			if createErr := tx.Create(&sv).Error; createErr != nil {
+				if errors.Is(createErr, gorm.ErrDuplicatedKey) {
+					if expectedRevision != nil {
+						return ErrRevisionConflict
+					}
+					if err := tx.Where("scope = ? AND owner_id = ? AND scope_key = ?", scope, ownerID, scopeKey).First(&existing).Error; err != nil {
+						return err
+					}
+				} else {
+					return createErr
+				}
+			} else {
+				newRev = 1
+				return nil
+			}
+		}
+		if expectedRevision != nil && existing.Revision != *expectedRevision {
+			return ErrRevisionConflict
+		}
+		nextRev := existing.Revision + 1
+		res := tx.Model(&model.ScopedVariable{}).
+			Where("id = ? AND revision = ?", existing.ID, existing.Revision).
+			Updates(map[string]any{
+				"data":     model.LongText(data),
+				"revision": nextRev,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrRevisionConflict
+		}
+		newRev = nextRev
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return newRev, nil
+}
+
+// GetMessageCompatVars returns the per-message CompatVars JSON object, or "{}" when empty.
+func (s *Store) GetMessageCompatVars(ctx context.Context, msgID uint64) (json.RawMessage, error) {
+	var msg model.Message
+	if err := s.db.WithContext(ctx).Select("id", "compat_vars").First(&msg, msgID).Error; err != nil {
+		return nil, err
+	}
+	if msg.CompatVars == "" {
+		return json.RawMessage("{}"), nil
+	}
+	return json.RawMessage(msg.CompatVars), nil
+}
+
+// PutMessageCompatVars stores the per-message CompatVars JSON object.
+func (s *Store) PutMessageCompatVars(ctx context.Context, msgID uint64, data json.RawMessage) error {
+	var msg model.Message
+	if err := s.db.WithContext(ctx).Select("id").First(&msg, msgID).Error; err != nil {
+		return err
+	}
+	return s.db.WithContext(ctx).
+		Model(&model.Message{}).
+		Where("id = ?", msgID).
+		Update("compat_vars", model.LongText(data)).Error
+}
+
+// GetSnapshotsByIDs batch-loads StateSnapshot rows keyed by ID.
+func (s *Store) GetSnapshotsByIDs(ctx context.Context, ids []uint64) (map[uint64]model.StateSnapshot, error) {
+	out := make(map[uint64]model.StateSnapshot, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var snaps []model.StateSnapshot
+	if err := s.db.WithContext(ctx).Where("id IN ?", ids).Find(&snaps).Error; err != nil {
+		return nil, err
+	}
+	for _, sn := range snaps {
+		out[sn.ID] = sn
+	}
+	return out, nil
 }

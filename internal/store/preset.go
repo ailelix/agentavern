@@ -83,6 +83,9 @@ func (s *Store) DeletePreset(ctx context.Context, id uint64) error {
 		if err := tx.Where("scope = ? AND owner_id = ?", "preset", id).Delete(&model.RegexScript{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("scope = ? AND owner_id = ?", "preset", id).Delete(&model.ScopedVariable{}).Error; err != nil {
+			return err
+		}
 		return tx.Delete(&model.Preset{}, id).Error
 	})
 }

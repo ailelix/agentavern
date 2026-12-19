@@ -45,7 +45,7 @@ type ImportReport struct {
 // PTFeature records a recognized ST-Prompt-Template feature and how AgenTavern handles it.
 type PTFeature struct {
 	Feature  string   `json:"feature"`
-	Handling string   `json:"handling"` // "兼容" | "已转换" | "暂不显示"
+	Handling string   `json:"handling"` // "部分支持" | "已转换" | "仅识别（未转换）" | "未支持" | "暂不显示"
 	Entries  []string `json:"entries,omitempty"`
 }
 
@@ -101,6 +101,35 @@ type Lorebook struct {
 	Report      ImportReport `gorm:"serializer:json;type:text"`
 }
 
+// LoreSTConfig preserves SillyTavern World Info / V2 / V3 entry metadata.
+// Optional scalar fields use pointers so unset values round-trip without false defaults.
+type LoreSTConfig struct {
+	Depth               *int           `json:"depth,omitempty"`
+	Role                *int           `json:"role,omitempty"`
+	Selective           *bool          `json:"selective,omitempty"`
+	SelectiveLogic      *int           `json:"selective_logic,omitempty"` // 0=AND_ANY, 1=NOT_ALL, 2=NOT_ANY, 3=AND_ALL
+	Probability         *int           `json:"probability,omitempty"`
+	UseProbability      *bool          `json:"use_probability,omitempty"`
+	Group               string         `json:"group,omitempty"`
+	GroupOverride       *bool          `json:"group_override,omitempty"`
+	GroupWeight         *int           `json:"group_weight,omitempty"`
+	ScanDepth           *int           `json:"scan_depth,omitempty"`
+	CaseSensitive       *bool          `json:"case_sensitive,omitempty"`
+	MatchWholeWords     *bool          `json:"match_whole_words,omitempty"`
+	UseRegex            *bool          `json:"use_regex,omitempty"`
+	ExcludeRecursion    *bool          `json:"exclude_recursion,omitempty"`
+	PreventRecursion    *bool          `json:"prevent_recursion,omitempty"`
+	DelayUntilRecursion *int           `json:"delay_until_recursion,omitempty"`
+	Sticky              *int           `json:"sticky,omitempty"`
+	Cooldown            *int           `json:"cooldown,omitempty"`
+	Delay               *int           `json:"delay,omitempty"`
+	Triggers            []string       `json:"triggers,omitempty"`
+	OutletName          string         `json:"outlet_name,omitempty"`
+	IgnoreBudget        *bool          `json:"ignore_budget,omitempty"`
+	Vectorized          *bool          `json:"vectorized,omitempty"`
+	Extra               map[string]any `json:"extra,omitempty"`
+}
+
 type LoreEntry struct {
 	ID            uint64 `gorm:"primaryKey"`
 	CreatedAt     time.Time
@@ -117,7 +146,8 @@ type LoreEntry struct {
 	Position      int
 	Order         int
 	HasEJS        bool
-	MVURole       string `gorm:"size:32"` // "" | initvar | rule | output_format
+	MVURole       string        `gorm:"size:32"` // "" | initvar | rule | output_format
+	STConfig      *LoreSTConfig `gorm:"serializer:json;type:text"`
 }
 
 type Preset struct {
@@ -233,6 +263,7 @@ type Message struct {
 	Status          string   `gorm:"size:32"` // draft | committed
 	Scratch         LongText `gorm:"type:text"`
 	ToolEvents      LongText `gorm:"type:text"`
+	CompatVars      LongText `gorm:"type:text"`
 	StateSnapshotID *uint64
 	MemoryVersionID *uint64
 }
@@ -261,6 +292,19 @@ type VariableBag struct {
 	Scope     string   `gorm:"size:32;uniqueIndex:idx_var_scope_owner"` // global | character | chat
 	OwnerID   uint64   `gorm:"uniqueIndex:idx_var_scope_owner"`
 	Data      LongText `gorm:"type:text"`
+}
+
+// ScopedVariable stores namespaced variables across global, character, chat, preset,
+// extension, script, and internal (e.g. wi_effects) scopes with optimistic locking.
+type ScopedVariable struct {
+	ID        uint64 `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Scope     string   `gorm:"size:32;uniqueIndex:idx_scoped_var_key"`
+	OwnerID   uint64   `gorm:"uniqueIndex:idx_scoped_var_key"`
+	ScopeKey  string   `gorm:"size:191;uniqueIndex:idx_scoped_var_key"`
+	Data      LongText `gorm:"type:text"`
+	Revision  int64    `gorm:"default:1"`
 }
 
 type MemoryVersion struct {

@@ -30,8 +30,8 @@ func openTestDB(t *testing.T) *gorm.DB {
 }
 
 func TestMigrateIdempotentAndVersionGuard(t *testing.T) {
-	if CurrentSchemaVersion != 2 {
-		t.Fatalf("expected CurrentSchemaVersion == 2, got %d", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 3 {
+		t.Fatalf("expected CurrentSchemaVersion == 3, got %d", CurrentSchemaVersion)
 	}
 
 	db := openTestDB(t)
@@ -117,8 +117,8 @@ func TestMigrateV1ToV2(t *testing.T) {
 	if err := db.Order("id asc").First(&sv).Error; err != nil {
 		t.Fatalf("query schema_version: %v", err)
 	}
-	if sv.Version != 2 {
-		t.Fatalf("expected schema_version == 2, got %d", sv.Version)
+	if sv.Version != CurrentSchemaVersion {
+		t.Fatalf("expected schema_version == %d, got %d", CurrentSchemaVersion, sv.Version)
 	}
 
 	if db.Migrator().HasColumn(&Provider{}, "type") {
@@ -164,5 +164,189 @@ func TestMigrateV1ToV2(t *testing.T) {
 		if strings.Contains(string(raw), w.apiKey) {
 			t.Fatalf("json.Marshal(providers) leaked API key %q: %s", w.apiKey, raw)
 		}
+	}
+}
+
+func TestMigrateV2ToV3(t *testing.T) {
+	db := openTestDB(t)
+
+	// Simulate a v2 database with variable_bags, lorebooks.raw_json, and lore_entries without st_config.
+	type v2LoreEntry struct {
+		ID            uint64 `gorm:"primaryKey"`
+		CreatedAt     time.Time
+		UpdatedAt     time.Time
+		LorebookID    uint64 `gorm:"index"`
+		SourceUID     int
+		Title         string   `gorm:"size:512"`
+		Content       string   `gorm:"type:text"`
+		Keys          []string `gorm:"serializer:json;type:text"`
+		SecondaryKeys []string `gorm:"serializer:json;type:text"`
+		Constant      bool
+		Enabled       bool
+		Zone          string `gorm:"size:32"`
+		Position      int
+		Order         int
+		HasEJS        bool
+		MVURole       string `gorm:"size:32"`
+	}
+
+	if err := db.AutoMigrate(&SchemaVersion{}, &VariableBag{}, &Lorebook{}); err != nil {
+		t.Fatalf("auto migrate v2 base tables: %v", err)
+	}
+	if err := db.Table("lore_entries").AutoMigrate(&v2LoreEntry{}); err != nil {
+		t.Fatalf("auto migrate v2 lore_entries: %v", err)
+	}
+	if err := db.Create(&SchemaVersion{Version: 2}).Error; err != nil {
+		t.Fatalf("seed schema_version=2: %v", err)
+	}
+
+	// Seed legacy variable_bags.
+	if err := db.Create(&[]VariableBag{
+		{Scope: "global", OwnerID: 0, Data: `{"g":1}`},
+		{Scope: "chat", OwnerID: 42, Data: `{"turn":7}`},
+	}).Error; err != nil {
+		t.Fatalf("seed variable_bags: %v", err)
+	}
+
+	// Seed standalone World Info lorebook, embedded v2 card lorebook, and a corrupt raw_json lorebook.
+	standaloneRaw := `{
+		"name": "Standalone",
+		"entries": {
+			"0": {
+				"uid": 10,
+				"key": ["dragon"],
+				"content": "fire",
+				"depth": 4,
+				"role": 1,
+				"selective": true,
+				"selectiveLogic": 2,
+				"probability": 80,
+				"useProbability": true,
+				"group": "creatures",
+				"groupOverride": true,
+				"groupWeight": 200,
+				"scanDepth": 6,
+				"caseSensitive": true,
+				"matchWholeWords": false,
+				"use_regex": true,
+				"excludeRecursion": true,
+				"preventRecursion": false,
+				"delayUntilRecursion": true,
+				"sticky": 3,
+				"cooldown": 2,
+				"delay": 1,
+				"triggers": ["normal"],
+				"outletName": "out_a",
+				"ignoreBudget": true,
+				"vectorized": false,
+				"extensions": {"custom_flag": "yes"}
+			}
+		}
+	}`
+	cardRaw := `{
+		"spec": "chara_card_v2",
+		"data": {
+			"name": "Card",
+			"character_book": {
+				"entries": [
+					{
+						"id": 5,
+						"keys": ["elf"],
+						"content": "forest",
+						"extensions": {
+							"position": 4,
+							"depth": 2,
+							"role": 2,
+							"selectiveLogic": 3,
+							"probability": 50,
+							"delay_until_recursion": 4,
+							"extra_nested": {"a": 1}
+						}
+					}
+				]
+			}
+		}
+	}`
+	books := []Lorebook{
+		{Name: "Standalone", RawJSON: LongText(standaloneRaw)},
+		{Name: "CardBook", RawJSON: LongText(cardRaw)},
+		{Name: "Corrupt", RawJSON: `{not valid json`},
+	}
+	if err := db.Create(&books).Error; err != nil {
+		t.Fatalf("seed lorebooks: %v", err)
+	}
+	if err := db.Table("lore_entries").Create(&[]v2LoreEntry{
+		{LorebookID: books[0].ID, SourceUID: 10, Title: "Dragon", Content: "fire"},
+		{LorebookID: books[1].ID, SourceUID: 5, Title: "Elf", Content: "forest"},
+		{LorebookID: books[2].ID, SourceUID: 1, Title: "Broken", Content: "ignored"},
+	}).Error; err != nil {
+		t.Fatalf("seed v2 lore_entries: %v", err)
+	}
+
+	// Run migration twice for idempotency.
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate v2->v3 failed: %v", err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("second Migrate failed: %v", err)
+	}
+
+	var sv SchemaVersion
+	if err := db.Order("id asc").First(&sv).Error; err != nil {
+		t.Fatalf("query schema_version: %v", err)
+	}
+	if sv.Version != 3 {
+		t.Fatalf("expected schema_version == 3, got %d", sv.Version)
+	}
+
+	// Verify scoped_variables copied with scope_key="" and revision=1.
+	var svars []ScopedVariable
+	if err := db.Order("scope asc, owner_id asc").Find(&svars).Error; err != nil {
+		t.Fatalf("query scoped_variables: %v", err)
+	}
+	if len(svars) != 2 {
+		t.Fatalf("expected 2 scoped_variables rows, got %d", len(svars))
+	}
+	if svars[0].Scope != "chat" || svars[0].OwnerID != 42 || svars[0].ScopeKey != "" || string(svars[0].Data) != `{"turn":7}` || svars[0].Revision != 1 {
+		t.Fatalf("unexpected chat scoped_variable: %+v", svars[0])
+	}
+	if svars[1].Scope != "global" || svars[1].OwnerID != 0 || svars[1].ScopeKey != "" || string(svars[1].Data) != `{"g":1}` || svars[1].Revision != 1 {
+		t.Fatalf("unexpected global scoped_variable: %+v", svars[1])
+	}
+
+	// Verify STConfig backfilled on standalone and card entries, nil on corrupt entry.
+	var entries []LoreEntry
+	if err := db.Order("id asc").Find(&entries).Error; err != nil {
+		t.Fatalf("query lore_entries: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 lore_entries, got %d", len(entries))
+	}
+	sc0 := entries[0].STConfig
+	if sc0 == nil || sc0.Depth == nil || *sc0.Depth != 4 || sc0.Role == nil || *sc0.Role != 1 ||
+		sc0.SelectiveLogic == nil || *sc0.SelectiveLogic != 2 || sc0.Probability == nil || *sc0.Probability != 80 ||
+		sc0.UseProbability == nil || !*sc0.UseProbability || sc0.Group != "creatures" ||
+		sc0.GroupOverride == nil || !*sc0.GroupOverride || sc0.GroupWeight == nil || *sc0.GroupWeight != 200 ||
+		sc0.ScanDepth == nil || *sc0.ScanDepth != 6 || sc0.CaseSensitive == nil || !*sc0.CaseSensitive ||
+		sc0.MatchWholeWords == nil || *sc0.MatchWholeWords || sc0.UseRegex == nil || !*sc0.UseRegex ||
+		sc0.ExcludeRecursion == nil || !*sc0.ExcludeRecursion || sc0.PreventRecursion == nil || *sc0.PreventRecursion ||
+		sc0.DelayUntilRecursion == nil || *sc0.DelayUntilRecursion != 1 || sc0.Sticky == nil || *sc0.Sticky != 3 ||
+		sc0.Cooldown == nil || *sc0.Cooldown != 2 || sc0.Delay == nil || *sc0.Delay != 1 ||
+		len(sc0.Triggers) != 1 || sc0.Triggers[0] != "normal" || sc0.OutletName != "out_a" ||
+		sc0.IgnoreBudget == nil || !*sc0.IgnoreBudget || sc0.Vectorized == nil || *sc0.Vectorized ||
+		sc0.Extra["custom_flag"] != "yes" {
+		t.Fatalf("unexpected standalone backfilled STConfig: %+v", sc0)
+	}
+	sc1 := entries[1].STConfig
+	if sc1 == nil || sc1.Depth == nil || *sc1.Depth != 2 || sc1.Role == nil || *sc1.Role != 2 ||
+		sc1.SelectiveLogic == nil || *sc1.SelectiveLogic != 3 || sc1.Probability == nil || *sc1.Probability != 50 ||
+		sc1.DelayUntilRecursion == nil || *sc1.DelayUntilRecursion != 4 || sc1.Extra["extra_nested"] == nil {
+		t.Fatalf("unexpected card backfilled STConfig: %+v", sc1)
+	}
+	if _, hasPos := sc1.Extra["position"]; hasPos {
+		t.Fatalf("position should not leak into Extra: %+v", sc1.Extra)
+	}
+	if entries[2].STConfig != nil {
+		t.Fatalf("expected nil STConfig for corrupt raw_json, got %+v", entries[2].STConfig)
 	}
 }

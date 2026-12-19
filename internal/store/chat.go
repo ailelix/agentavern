@@ -59,6 +59,49 @@ func (s *Store) Children(ctx context.Context, parentID *uint64, chatID uint64) (
 	return msgs, nil
 }
 
+// ChildrenByParents batch-loads all direct child messages for the given parent IDs in chatID.
+// A nil parentID is mapped to key 0 in the returned map. Each slice is ordered by ascending ID.
+func (s *Store) ChildrenByParents(ctx context.Context, chatID uint64, parentIDs []*uint64) (map[uint64][]model.Message, error) {
+	out := make(map[uint64][]model.Message, len(parentIDs))
+	if len(parentIDs) == 0 {
+		return out, nil
+	}
+	hasNil := false
+	seen := make(map[uint64]struct{}, len(parentIDs))
+	nonNil := make([]uint64, 0, len(parentIDs))
+	for _, p := range parentIDs {
+		if p == nil {
+			hasNil = true
+			continue
+		}
+		if _, ok := seen[*p]; !ok {
+			seen[*p] = struct{}{}
+			nonNil = append(nonNil, *p)
+		}
+	}
+	q := s.db.WithContext(ctx).Where("chat_id = ?", chatID)
+	switch {
+	case hasNil && len(nonNil) > 0:
+		q = q.Where("parent_id IS NULL OR parent_id IN ?", nonNil)
+	case hasNil:
+		q = q.Where("parent_id IS NULL")
+	default:
+		q = q.Where("parent_id IN ?", nonNil)
+	}
+	var msgs []model.Message
+	if err := q.Order("id asc").Find(&msgs).Error; err != nil {
+		return nil, err
+	}
+	for _, m := range msgs {
+		var key uint64
+		if m.ParentID != nil {
+			key = *m.ParentID
+		}
+		out[key] = append(out[key], m)
+	}
+	return out, nil
+}
+
 // Branch walks ParentID links from leafID up to the root and returns the path in root-to-leaf order.
 func (s *Store) Branch(ctx context.Context, leafID uint64) ([]model.Message, error) {
 	db := s.db.WithContext(ctx)
@@ -189,6 +232,9 @@ func (s *Store) DeleteChat(ctx context.Context, chatID uint64) error {
 			}
 		}
 		if err := tx.Where("chat_id = ?", chatID).Delete(&model.ChatLorebook{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("scope IN ? AND owner_id = ?", []string{"chat", "wi_effects", "script"}, chatID).Delete(&model.ScopedVariable{}).Error; err != nil {
 			return err
 		}
 		if err := tx.Where("scope = ? AND owner_id = ?", "chat", chatID).Delete(&model.VariableBag{}).Error; err != nil {

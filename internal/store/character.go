@@ -147,6 +147,9 @@ func (s *Store) DeleteCharacter(ctx context.Context, id uint64) error {
 					return err
 				}
 			}
+			if err := tx.Where("scope IN ? AND owner_id IN ?", []string{"chat", "wi_effects", "script"}, chatIDs).Delete(&model.ScopedVariable{}).Error; err != nil {
+				return err
+			}
 			if err := tx.Where("scope = ? AND owner_id IN ?", "chat", chatIDs).Delete(&model.VariableBag{}).Error; err != nil {
 				return err
 			}
@@ -155,6 +158,9 @@ func (s *Store) DeleteCharacter(ctx context.Context, id uint64) error {
 			}
 		}
 
+		if err := tx.Where("scope = ? AND owner_id = ?", "character", id).Delete(&model.ScopedVariable{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("scope = ? AND owner_id = ?", "character", id).Delete(&model.VariableBag{}).Error; err != nil {
 			return err
 		}

@@ -67,6 +67,7 @@ func (s *Store) BranchChat(ctx context.Context, messageID uint64) (*model.Chat, 
 				Status:     m.Status,
 				Scratch:    m.Scratch,
 				ToolEvents: m.ToolEvents,
+				CompatVars: m.CompatVars,
 			}
 			if err := tx.Create(&nm).Error; err != nil {
 				return err
@@ -193,18 +194,25 @@ func (s *Store) BranchChat(ctx context.Context, messageID uint64) (*model.Chat, 
 			}
 		}
 
-		// Copy chat-scoped VariableBag if present.
-		var vb model.VariableBag
-		if err := tx.Where("scope = ? AND owner_id = ?", "chat", origChat.ID).First(&vb).Error; err == nil {
-			if err := tx.Create(&model.VariableBag{
-				Scope:   "chat",
-				OwnerID: newChat.ID,
-				Data:    vb.Data,
-			}).Error; err != nil {
+		// Copy chat-owned ScopedVariable rows (chat, wi_effects, script) if present.
+		var vars []model.ScopedVariable
+		if err := tx.Where("scope IN ? AND owner_id = ?", []string{"chat", "wi_effects", "script"}, origChat.ID).Order("id asc").Find(&vars).Error; err != nil {
+			return err
+		}
+		if len(vars) > 0 {
+			copiedVars := make([]model.ScopedVariable, len(vars))
+			for i, v := range vars {
+				copiedVars[i] = model.ScopedVariable{
+					Scope:    v.Scope,
+					OwnerID:  newChat.ID,
+					ScopeKey: v.ScopeKey,
+					Data:     v.Data,
+					Revision: 1,
+				}
+			}
+			if err := tx.Create(&copiedVars).Error; err != nil {
 				return err
 			}
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
 		}
 
 		created = &newChat

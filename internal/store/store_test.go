@@ -353,6 +353,7 @@ func TestDeleteCharacterCascade(t *testing.T) {
 		&model.StateSnapshot{},
 		&model.MemoryVersion{},
 		&model.AgentRun{},
+		&model.ScopedVariable{},
 		&model.VariableBag{},
 	}
 	for _, tbl := range tables {
