@@ -671,6 +671,7 @@ describe('B2: 6-scope variables, compat_vars separation, multi-swipe, write queu
 		let requestedUrl = '';
 		fetchHandler = (url) => {
 			if (url.includes('/lorebooks')) return jsonResponse([]);
+			if (url.endsWith('/compat-bootstrap')) return jsonResponse({});
 			if (url.startsWith('/api/chats/42')) {
 				requestedUrl = url;
 				return jsonResponse({
@@ -1569,5 +1570,251 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		host.setHooks({});
 		assert.equal(stopAllGeneration(), false);
 		host.unregisterIframe('script-stop-test');
+	});
+});
+
+describe('W4 11a: CompatSyncCache bootstrap, metadata, swipes_info, and currentLeafId', () => {
+	it('loads compat-bootstrap in parallel, falls back to empty defaults on error, and refreshes safely', async () => {
+		const cache = new CompatSyncCache();
+		assert.deepEqual(cache.bootstrap, {
+			personas: [],
+			current_persona_id: null,
+			presets: [],
+			in_use_preset_id: null,
+			in_use_preset_raw: null,
+			writing_presets_raw: {},
+			profiles: [],
+			background_profile: '',
+			characters: [],
+			script_trees: { character: [], preset: [] }
+		});
+
+		// refreshBootstrap is a no-op before any chat is loaded
+		let bootstrapCalls = 0;
+		fetchHandler = (url) => {
+			if (url.endsWith('/compat-bootstrap')) {
+				bootstrapCalls++;
+				return jsonResponse({});
+			}
+			return jsonResponse({});
+		};
+		await cache.refreshBootstrap();
+		assert.equal(bootstrapCalls, 0);
+
+		const sampleBootstrap = {
+			personas: [{ id: 1, name: 'Bob', description: 'Hero', avatar_url: '/p.png' }],
+			current_persona_id: 1,
+			presets: [{ id: 7, name: 'Main', kind: 'writing', builtin: false, has_raw: true }],
+			in_use_preset_id: 7,
+			in_use_preset_raw: { temperature: 0.8 },
+			writing_presets_raw: { Main: { temperature: 0.8 } },
+			profiles: ['Default'],
+			background_profile: 'BgProfile',
+			characters: [{ id: 10, name: 'Alice', avatar: '/a.png' }],
+			script_trees: { character: [], preset: [] }
+		};
+
+		let failBootstrap = false;
+		fetchHandler = (url) => {
+			if (url === '/api/chats/55/compat-bootstrap') {
+				bootstrapCalls++;
+				return failBootstrap
+					? jsonResponse({ error: 'boom' }, 500)
+					: jsonResponse(sampleBootstrap);
+			}
+			if (url.startsWith('/api/chats/55?')) {
+				return jsonResponse({
+					id: 55,
+					character_id: 10,
+					character_name: 'Alice',
+					persona_name: 'Bob',
+					current_leaf_id: 300,
+					messages: []
+				});
+			}
+			if (url.startsWith('/api/characters/10')) return jsonResponse({ id: 10, name: 'Alice' });
+			if (url.startsWith('/api/variables')) return jsonResponse({});
+			if (url.includes('/lorebooks') || url.startsWith('/api/regex')) return jsonResponse([]);
+			return jsonResponse({});
+		};
+
+		await cache.load(55);
+		assert.equal(bootstrapCalls, 1);
+		assert.deepEqual(cache.bootstrap, sampleBootstrap);
+		assert.equal(cache.currentLeafId, 300);
+
+		// refreshBootstrap updates cache with fresh payload
+		sampleBootstrap.background_profile = 'BgUpdated';
+		await cache.refreshBootstrap();
+		assert.equal(bootstrapCalls, 2);
+		assert.equal(cache.bootstrap.background_profile, 'BgUpdated');
+
+		// transient failure in refreshBootstrap keeps existing cache
+		failBootstrap = true;
+		await cache.refreshBootstrap();
+		assert.equal(bootstrapCalls, 3);
+		assert.equal(cache.bootstrap.background_profile, 'BgUpdated');
+
+		// failure during load() resets bootstrap to empty safe defaults
+		await cache.load(55);
+		assert.equal(bootstrapCalls, 4);
+		assert.deepEqual(cache.bootstrap, {
+			personas: [],
+			current_persona_id: null,
+			presets: [],
+			in_use_preset_id: null,
+			in_use_preset_raw: null,
+			writing_presets_raw: {},
+			profiles: [],
+			background_profile: '',
+			characters: [],
+			script_trees: { character: [], preset: [] }
+		});
+	});
+
+	it('preserves real is_hidden, extra, created_at, swipes_info, and currentLeafId across multi- and single-swipe messages', async () => {
+		const cache = new CompatSyncCache();
+		fetchHandler = (url) => {
+			if (url === '/api/chats/77/compat-bootstrap') return jsonResponse({});
+			if (url.startsWith('/api/chats/77?')) {
+				return jsonResponse({
+					id: 77,
+					character_id: 10,
+					character_name: 'Alice',
+					persona_name: 'Bob',
+					current_leaf_id: null,
+					messages: [
+						{
+							id: 201,
+							floor: 0,
+							role: 'assistant',
+							content: 'swipe B',
+							created_at: '2026-01-01T10:00:00Z',
+							is_hidden: true,
+							extra: { mvu: { status: 'pending', content_hash: 'h1' } },
+							swipe: { index: 2, total: 2, siblings: [200, 201] },
+							swipes: [
+								{
+									id: 200,
+									content: 'swipe A',
+									compat_vars: { tag: 'a' },
+									state_data: { hp: 100 },
+									is_hidden: true,
+									extra: { note: 'first' },
+									created_at: '2026-01-01T09:00:00Z'
+								},
+								{
+									id: 201,
+									content: 'swipe B',
+									compat_vars: { tag: 'b' },
+									state_data: { hp: 90 },
+									is_hidden: true,
+									extra: { mvu: { status: 'pending', content_hash: 'h1' } },
+									created_at: '2026-01-01T10:00:00Z'
+								}
+							]
+						},
+						{
+							id: 202,
+							floor: 1,
+							role: 'user',
+							content: 'hello single',
+							created_at: '2026-01-01T11:00:00Z',
+							is_hidden: false,
+							extra: { custom: 42 },
+							swipe: { index: 1, total: 1, siblings: [202] }
+						}
+					]
+				});
+			}
+			if (url.startsWith('/api/characters/10')) return jsonResponse({ id: 10, name: 'Alice' });
+			if (url.startsWith('/api/variables')) return jsonResponse({});
+			if (url.includes('/state/raw')) return jsonResponse({ data: {}, schema: null });
+			if (url.includes('/compat-vars')) return jsonResponse({});
+			if (url.includes('/lorebooks') || url.startsWith('/api/regex')) return jsonResponse([]);
+			return jsonResponse({});
+		};
+
+		await cache.load(77);
+		assert.equal(cache.currentLeafId, 202);
+		assert.equal(cache.floors.length, 2);
+
+		// Multi-swipe floor preserves real metadata and swipes_info
+		const f0 = cache.floors[0];
+		assert.equal(f0.is_hidden, true);
+		assert.deepEqual(f0.extra, { mvu: { status: 'pending', content_hash: 'h1' } });
+		assert.equal(f0.created_at, '2026-01-01T10:00:00Z');
+		assert.deepEqual(f0.swipes_info, [
+			{ send_date: '2026-01-01T09:00:00Z', extra: { note: 'first' } },
+			{
+				send_date: '2026-01-01T10:00:00Z',
+				extra: { mvu: { status: 'pending', content_hash: 'h1' } }
+			}
+		]);
+
+		// Single-swipe fallback floor also populates length-1 swipes_info
+		const f1 = cache.floors[1];
+		assert.equal(f1.is_hidden, false);
+		assert.deepEqual(f1.extra, { custom: 42 });
+		assert.equal(f1.created_at, '2026-01-01T11:00:00Z');
+		assert.deepEqual(f1.swipes_info, [
+			{ send_date: '2026-01-01T11:00:00Z', extra: { custom: 42 } }
+		]);
+
+		// setMessageMetaLocal updates floor + swipes_info + chatDetail siblings without aliasing
+		const patchExtra = { mvu: { status: 'applied' } };
+		cache.setMessageMetaLocal(0, { is_hidden: false, extra: patchExtra });
+		patchExtra.mvu.status = 'mutated';
+
+		assert.equal(cache.floors[0].is_hidden, false);
+		assert.deepEqual(cache.floors[0].extra, { mvu: { status: 'applied' } });
+		assert.deepEqual(cache.floors[0].swipes_info?.[1], {
+			send_date: '2026-01-01T10:00:00Z',
+			extra: { mvu: { status: 'applied' } }
+		});
+		assert.equal(cache.chatDetail?.messages[0].is_hidden, false);
+		assert.equal(cache.chatDetail?.messages[0].swipes?.[0].is_hidden, false);
+		assert.equal(cache.chatDetail?.messages[0].swipes?.[1].is_hidden, false);
+		assert.deepEqual(cache.chatDetail?.messages[0].swipes?.[1].extra, {
+			mvu: { status: 'applied' }
+		});
+		// Other swipe's extra stays untouched
+		assert.deepEqual(cache.floors[0].swipes_info?.[0], {
+			send_date: '2026-01-01T09:00:00Z',
+			extra: { note: 'first' }
+		});
+
+		// Unknown floorId is a no-op
+		cache.setMessageMetaLocal(999, { is_hidden: true });
+		assert.equal(cache.floors[0].is_hidden, false);
+		assert.equal(cache.floors[1].is_hidden, false);
+
+		// setRegexesCache updates only target scope and clones the input list
+		const inputRegex = [
+			{
+				id: 1,
+				scope: 'preset' as const,
+				owner_id: 7,
+				name: 'TestRule',
+				find_regex: '/a/g',
+				replace_string: 'b',
+				trim_strings: [],
+				placement: [2],
+				display_only: true,
+				prompt_only: false,
+				min_depth: null,
+				max_depth: null,
+				disabled: false,
+				run_on_edit: false,
+				substitute_regex: 0,
+				order: 0
+			}
+		];
+		cache.setRegexesCache('preset', inputRegex);
+		inputRegex[0].name = 'Mutated';
+		assert.equal(cache.regexes.preset.length, 1);
+		assert.equal(cache.regexes.preset[0].name, 'TestRule');
+		assert.deepEqual(cache.regexes.global, []);
+		assert.deepEqual(cache.regexes.character, []);
 	});
 });

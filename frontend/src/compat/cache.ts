@@ -6,6 +6,7 @@ import type {
 	ChatDetail,
 	ChatLorebook,
 	ChatMessage,
+	CompatBootstrapData,
 	LorebookItem,
 	RegexScript
 } from '../lib/types.ts';
@@ -15,8 +16,63 @@ export interface CachedFloor extends CompatChatMessage {
 	dbId: number;
 	swipeTotal: number;
 	siblingIds: number[];
+	swipes_info?: Array<Record<string, unknown>>;
+	created_at?: string;
 	compatVars?: Record<string, unknown>;
 	hasStatData?: boolean;
+}
+
+export function emptyBootstrap(): CompatBootstrapData {
+	return {
+		personas: [],
+		current_persona_id: null,
+		presets: [],
+		in_use_preset_id: null,
+		in_use_preset_raw: null,
+		writing_presets_raw: {},
+		profiles: [],
+		background_profile: '',
+		characters: [],
+		script_trees: { character: [], preset: [] }
+	};
+}
+
+function normalizeBootstrap(raw: Partial<CompatBootstrapData> | null | undefined): CompatBootstrapData {
+	const base = emptyBootstrap();
+	if (!raw || typeof raw !== 'object') return base;
+	return {
+		personas: Array.isArray(raw.personas) ? raw.personas : base.personas,
+		current_persona_id: raw.current_persona_id ?? base.current_persona_id,
+		presets: Array.isArray(raw.presets) ? raw.presets : base.presets,
+		in_use_preset_id: raw.in_use_preset_id ?? base.in_use_preset_id,
+		in_use_preset_raw:
+			raw.in_use_preset_raw && typeof raw.in_use_preset_raw === 'object'
+				? raw.in_use_preset_raw
+				: base.in_use_preset_raw,
+		writing_presets_raw:
+			raw.writing_presets_raw && typeof raw.writing_presets_raw === 'object'
+				? raw.writing_presets_raw
+				: base.writing_presets_raw,
+		profiles: Array.isArray(raw.profiles) ? raw.profiles : base.profiles,
+		background_profile:
+			typeof raw.background_profile === 'string'
+				? raw.background_profile
+				: base.background_profile,
+		characters: Array.isArray(raw.characters) ? raw.characters : base.characters,
+		script_trees:
+			raw.script_trees && typeof raw.script_trees === 'object'
+				? {
+						character: Array.isArray(raw.script_trees.character) ? raw.script_trees.character : [],
+						preset: Array.isArray(raw.script_trees.preset) ? raw.script_trees.preset : []
+					}
+				: base.script_trees
+	};
+}
+
+function normalizeExtra(val: unknown): Record<string, unknown> {
+	return val && typeof val === 'object' && !Array.isArray(val)
+		? deepClone(val as Record<string, unknown>)
+		: {};
 }
 
 export function deepClone<T>(val: T): T {
@@ -203,10 +259,12 @@ export class CompatSyncCache {
 	chatId = 0;
 	characterId = 0;
 	activePresetId: number | null = null;
+	currentLeafId: number | null = null;
 	chatDetail: ChatDetail | null = null;
 	characterDetail: CharacterDetail | null = null;
 	/** The card as SillyTavern stores it, for getContext().characters; null if unavailable. */
 	stCharacter: Record<string, unknown> | null = null;
+	bootstrap: CompatBootstrapData = emptyBootstrap();
 	chatLorebooks: ChatLorebook[] = [];
 	lorebooks: LorebookItem[] = [];
 	/** Unfiltered regex scripts per scope (includes disabled and prompt-only rules). */
@@ -317,6 +375,7 @@ export class CompatSyncCache {
 			globalRegexes,
 			charRegexes,
 			presetRegexes,
+			bootstrapData,
 			fallbackRawStates,
 			fallbackCompatVars
 		] = await Promise.all([
@@ -338,6 +397,7 @@ export class CompatSyncCache {
 			this.activePresetId
 				? api.listRegex('preset', this.activePresetId).catch(() => [])
 				: Promise.resolve([]),
+			api.getCompatBootstrap(chatId).catch(() => emptyBootstrap()),
 			needsFallbackMsgVars
 				? Promise.all(
 						chat.messages.map((m) =>
@@ -360,6 +420,7 @@ export class CompatSyncCache {
 
 		this.characterDetail = charDetail;
 		this.stCharacter = stCharacter;
+		this.bootstrap = normalizeBootstrap(bootstrapData);
 		this.chatLorebooks = chatLorebooks;
 		this.lorebooks = lorebooks;
 		this.regexes = {
@@ -394,6 +455,8 @@ export class CompatSyncCache {
 			const name = m.role === 'user' ? chat.persona_name || 'User' : chat.character_name;
 			const swipeId = Math.max(0, (m.swipe?.index ?? 1) - 1);
 			const swipeTotal = m.swipe?.total ?? 1;
+			const isHidden = Boolean(m.is_hidden);
+			const extra = normalizeExtra(m.extra);
 
 			if (Array.isArray(m.swipes) && m.swipes.length > 0) {
 				const swipes = m.swipes.map((s) => s.content);
@@ -404,6 +467,13 @@ export class CompatSyncCache {
 						s.state_data !== null && s.state_data !== undefined
 					)
 				);
+				const swipes_info: Array<{ send_date?: string; extra?: Record<string, unknown> }> =
+					m.swipes.map((s) => {
+						const info: { send_date?: string; extra?: Record<string, unknown> } = {};
+						if (s.created_at) info.send_date = s.created_at;
+						info.extra = normalizeExtra(s.extra);
+						return info;
+					});
 				const activeIdx = Math.max(
 					0,
 					m.swipes.findIndex((s) => s.id === m.id)
@@ -422,15 +492,17 @@ export class CompatSyncCache {
 					message_id: m.floor,
 					name,
 					role: m.role,
-					is_hidden: false,
+					is_hidden: isHidden,
 					message: m.content,
 					data: combined,
 					compatVars,
 					hasStatData,
-					extra: {},
+					extra,
+					created_at: m.created_at,
 					swipe_id: activeIdx,
 					swipes,
 					swipes_data,
+					swipes_info,
 					swipeTotal: Math.max(swipeTotal, m.swipes.length),
 					siblingIds: m.swipe?.siblings ?? m.swipes.map((s) => s.id)
 				};
@@ -446,24 +518,106 @@ export class CompatSyncCache {
 				swipeTotal,
 				compatVars
 			);
+			const swipes_info: Array<{ send_date?: string; extra?: Record<string, unknown> }> =
+				Array.from({ length: swipes.length }, () => ({}));
+			const activeInfo: { send_date?: string; extra?: Record<string, unknown> } = {
+				extra: deepClone(extra)
+			};
+			if (m.created_at) activeInfo.send_date = m.created_at;
+			swipes_info[swipeId] = activeInfo;
 			return {
 				dbId: m.id,
 				message_id: m.floor,
 				name,
 				role: m.role,
-				is_hidden: false,
+				is_hidden: isHidden,
 				message: m.content,
 				data: combineMessageVars(compatVars, rawData, hasStatData),
 				compatVars,
 				hasStatData,
-				extra: {},
+				extra,
+				created_at: m.created_at,
 				swipe_id: swipeId,
 				swipes,
 				swipes_data,
+				swipes_info,
 				swipeTotal,
 				siblingIds: m.swipe?.siblings ?? [m.id]
 			};
 		});
+
+		this.currentLeafId = chat.current_leaf_id ?? this.floors.at(-1)?.dbId ?? null;
+	}
+
+	async refreshBootstrap(): Promise<void> {
+		const targetChatId = this.chatId;
+		if (targetChatId <= 0) return;
+		try {
+			const data = await api.getCompatBootstrap(targetChatId);
+			if (this.chatId === targetChatId) {
+				this.bootstrap = normalizeBootstrap(data);
+			}
+		} catch {
+			// Keep existing bootstrap cache on transient refresh failure.
+		}
+	}
+
+	setRegexesCache(scope: 'global' | 'character' | 'preset', list: RegexScript[]): void {
+		if (!this.regexes) {
+			this.regexes = { global: [], character: [], preset: [] };
+		}
+		this.regexes[scope] = Array.isArray(list) ? deepClone(list) : [];
+	}
+
+	setMessageMetaLocal(
+		floorId: number,
+		patch: { is_hidden?: boolean; extra?: Record<string, unknown> }
+	): void {
+		const target = this.floors.find((f) => f.message_id === floorId);
+		if (!target) return;
+		if (patch.is_hidden !== undefined) {
+			const nextHidden = Boolean(patch.is_hidden);
+			for (const f of this.floors) {
+				if (f.message_id === floorId) {
+					f.is_hidden = nextHidden;
+				}
+			}
+			if (this.chatDetail && Array.isArray(this.chatDetail.messages)) {
+				for (const m of this.chatDetail.messages) {
+					if (m.floor === floorId) {
+						m.is_hidden = nextHidden;
+						if (Array.isArray(m.swipes)) {
+							for (const s of m.swipes) {
+								s.is_hidden = nextHidden;
+							}
+						}
+					}
+				}
+			}
+		}
+		if (patch.extra !== undefined) {
+			const nextExtra = normalizeExtra(patch.extra);
+			target.extra = nextExtra;
+			if (Array.isArray(target.swipes_info)) {
+				const sid = target.swipe_id ?? 0;
+				if (sid >= 0 && sid < target.swipes_info.length) {
+					target.swipes_info[sid] = {
+						...(target.swipes_info[sid] ?? {}),
+						extra: deepClone(nextExtra)
+					};
+				}
+			}
+			if (this.chatDetail && Array.isArray(this.chatDetail.messages)) {
+				const msg = this.chatDetail.messages.find((m) => m.id === target.dbId);
+				if (msg) {
+					msg.extra = deepClone(nextExtra);
+					if (Array.isArray(msg.swipes)) {
+						const swipe = msg.swipes.find((s) => s.id === target.dbId);
+						if (swipe) swipe.extra = deepClone(nextExtra);
+					}
+				}
+			}
+		}
 	}
 
 	async loadPresetVars(presetId: number | null): Promise<void> {
