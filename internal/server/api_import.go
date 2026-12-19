@@ -17,7 +17,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/importer"
 )
 
-const maxImportBytes = 20 << 20 // 20 MiB
+const maxImportBytes = 64 << 20 // 64 MiB
 
 func parseUintParam(c *gin.Context, name string) (uint64, bool) {
 	raw := strings.TrimSpace(c.Param(name))
@@ -40,14 +40,14 @@ func (s *Server) importResource(c *gin.Context) {
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, "导入文件大小不能超过 20MB")
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "导入文件大小不能超过 64MB")
 			return
 		}
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请上传名为 file 的文件字段")
 		return
 	}
 	if fh.Size > maxImportBytes {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "导入文件大小不能超过 20MB")
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "导入文件大小不能超过 64MB")
 		return
 	}
 
@@ -64,7 +64,7 @@ func (s *Server) importResource(c *gin.Context) {
 		return
 	}
 	if len(data) > maxImportBytes {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "导入文件大小不能超过 20MB")
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "导入文件大小不能超过 64MB")
 		return
 	}
 
@@ -91,6 +91,10 @@ func (s *Server) getAsset(c *gin.Context) {
 		return
 	}
 	rel := strings.TrimPrefix(c.Param("path"), "/")
+	if isForbiddenAssetPath(rel) {
+		writeErr(c, http.StatusForbidden, CodeBadRequest, "禁止通过资源端点访问受限文件目录")
+		return
+	}
 	rc, err := s.assets.Open(rel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -119,6 +123,16 @@ func (s *Server) getAsset(c *gin.Context) {
 	c.Header("Cache-Control", "public, max-age=31536000, immutable")
 	c.Status(http.StatusOK)
 	_, _ = io.Copy(c.Writer, reader)
+}
+
+func isForbiddenAssetPath(rel string) bool {
+	normalized := path.Clean("/" + strings.ReplaceAll(rel, `\`, "/"))
+	for _, seg := range strings.Split(strings.TrimPrefix(normalized, "/"), "/") {
+		if strings.EqualFold(seg, compatFilesDirName) {
+			return true
+		}
+	}
+	return false
 }
 
 func assetURL(relPath string) string {

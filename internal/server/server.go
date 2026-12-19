@@ -222,6 +222,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.PUT("/messages/:id/state/raw", s.putMessageRawState)
 	api.GET("/messages/:id/compat-vars", s.getMessageCompatVars)
 	api.PUT("/messages/:id/compat-vars", s.putMessageCompatVars)
+	s.registerCompatFileRoutes(api)
 }
 
 func (s *Server) health(c *gin.Context) {
