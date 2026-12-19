@@ -13,6 +13,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/macro"
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
@@ -151,7 +152,9 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	var ptRT *prompt.PTRuntime
 	if in.Renderer != nil {
 		ptRT = prompt.NewPTRuntime(in.Renderer, in.Lorebooks, in.Lore, staticMacros)
+		ptRT.SetPreset(in.Preset)
 		ptRT.LoadStickyFromVars(in.ChatVars)
+		ptRT.SetMacroEngine(macro.New(prompt.MacroEnvFrom(staticMacros, in.Branch, in.Renderer)))
 	}
 
 	// Step 1: Keyword scan (with PT preload/preprocessing/activewi) and synthetic step 0 pseudo-call placeholder.
@@ -160,10 +163,31 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	if in.PromptBranch != nil {
 		rawWindow = in.PromptBranch
 	}
+	var wiEffects *WIEffectsState
+	if in.Store != nil && in.Chat != nil {
+		if raw, _, err := in.Store.GetScopedVariables(ctx, "wi_effects", in.Chat.ID, ""); err == nil && len(raw) > 0 {
+			var st WIEffectsState
+			if json.Unmarshal(raw, &st) == nil {
+				wiEffects = &st
+			}
+		} else if err != nil {
+			log.Warn("load wi_effects failed", "chat_id", in.Chat.ID, "err", err)
+		}
+	}
+
 	var kwStep *llm.ToolStep
 	var kwPlaceholder *model.Message
 	var kwSummary *stepSummary
-	if kwStep = ScanKeywordsWithPT(in.Branch, rawWindow, in.Lore, staticMacros, renderFn, ptRT); kwStep != nil {
+	kwRes := ScanKeywordsWithOptions(KeywordScanOptions{
+		Branch:      in.Branch,
+		DedupWindow: rawWindow,
+		Lore:        in.Lore,
+		Macros:      staticMacros,
+		Render:      renderFn,
+		PTRuntime:   ptRT,
+		Effects:     wiEffects,
+	})
+	if kwStep = kwRes.Step; kwStep != nil {
 		retainedSteps = append(retainedSteps, *kwStep)
 		kwTools, kwCalls := buildCallSummaries(kwStep.Calls, kwStep.Results)
 		kwSummary = &stepSummary{
@@ -445,6 +469,13 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	if err := in.Store.AppendMessage(ctx, assistantMsg); err != nil {
 		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 		return
+	}
+	if in.Store != nil && in.Chat != nil {
+		if data, err := json.Marshal(kwRes.NextEffects); err == nil {
+			if _, err := in.Store.PutScopedVariables(ctx, "wi_effects", in.Chat.ID, "", data, nil); err != nil {
+				log.Warn("save wi_effects failed", "chat_id", in.Chat.ID, "err", err)
+			}
+		}
 	}
 	if in.State != nil && in.State.HasState() && (in.State.Dirty || in.State.BaseSnapshotID == nil) {
 		snapBytes, err := in.State.MarshalData()
