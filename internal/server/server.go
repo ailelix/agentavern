@@ -203,6 +203,8 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/messages/:id/state", s.getMessageState)
 	api.GET("/messages/:id/state/raw", s.getMessageRawState)
 	api.PUT("/messages/:id/state/raw", s.putMessageRawState)
+	api.GET("/messages/:id/compat-vars", s.getMessageCompatVars)
+	api.PUT("/messages/:id/compat-vars", s.putMessageCompatVars)
 }
 
 func (s *Server) health(c *gin.Context) {

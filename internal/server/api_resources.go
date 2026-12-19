@@ -16,20 +16,21 @@ import (
 )
 
 type loreEntryDTO struct {
-	ID            uint64   `json:"id"`
-	LorebookID    uint64   `json:"lorebook_id"`
-	SourceUID     int      `json:"source_uid"`
-	Title         string   `json:"title"`
-	Content       string   `json:"content"`
-	Keys          []string `json:"keys"`
-	SecondaryKeys []string `json:"secondary_keys"`
-	Constant      bool     `json:"constant"`
-	Enabled       bool     `json:"enabled"`
-	Zone          string   `json:"zone"`
-	Position      int      `json:"position"`
-	Order         int      `json:"order"`
-	HasEJS        bool     `json:"has_ejs"`
-	MVURole       string   `json:"mvu_role"`
+	ID            uint64              `json:"id"`
+	LorebookID    uint64              `json:"lorebook_id"`
+	SourceUID     int                 `json:"source_uid"`
+	Title         string              `json:"title"`
+	Content       string              `json:"content"`
+	Keys          []string            `json:"keys"`
+	SecondaryKeys []string            `json:"secondary_keys"`
+	Constant      bool                `json:"constant"`
+	Enabled       bool                `json:"enabled"`
+	Zone          string              `json:"zone"`
+	Position      int                 `json:"position"`
+	Order         int                 `json:"order"`
+	HasEJS        bool                `json:"has_ejs"`
+	MVURole       string              `json:"mvu_role"`
+	STConfig      *model.LoreSTConfig `json:"st_config,omitempty"`
 }
 
 func toLoreEntryDTO(e model.LoreEntry) loreEntryDTO {
@@ -56,6 +57,7 @@ func toLoreEntryDTO(e model.LoreEntry) loreEntryDTO {
 		Order:         e.Order,
 		HasEJS:        e.HasEJS,
 		MVURole:       e.MVURole,
+		STConfig:      e.STConfig,
 	}
 }
 
@@ -174,18 +176,31 @@ func (s *Server) patchLoreEntry(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req struct {
-		Title         *string   `json:"title"`
-		Content       *string   `json:"content"`
-		Keys          *[]string `json:"keys"`
-		SecondaryKeys *[]string `json:"secondary_keys"`
-		Enabled       *bool     `json:"enabled"`
-		Constant      *bool     `json:"constant"`
-		Zone          *string   `json:"zone"`
-		Order         *int      `json:"order"`
-		MVURole       *string   `json:"mvu_role"`
+	rawBytes, err := c.GetRawData()
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
+		return
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(rawBytes, &rawKeys); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	var req struct {
+		SourceUID     *int                `json:"source_uid"`
+		Title         *string             `json:"title"`
+		Content       *string             `json:"content"`
+		Keys          *[]string           `json:"keys"`
+		SecondaryKeys *[]string           `json:"secondary_keys"`
+		Enabled       *bool               `json:"enabled"`
+		Constant      *bool               `json:"constant"`
+		Zone          *string             `json:"zone"`
+		Position      *int                `json:"position"`
+		Order         *int                `json:"order"`
+		MVURole       *string             `json:"mvu_role"`
+		STConfig      *model.LoreSTConfig `json:"st_config"`
+	}
+	if err := json.Unmarshal(rawBytes, &req); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
 		return
 	}
@@ -215,6 +230,9 @@ func (s *Server) patchLoreEntry(c *gin.Context) {
 			return
 		}
 	}
+	if req.SourceUID != nil {
+		entry.SourceUID = *req.SourceUID
+	}
 	if req.Title != nil {
 		entry.Title = *req.Title
 	}
@@ -234,8 +252,16 @@ func (s *Server) patchLoreEntry(c *gin.Context) {
 	if req.Constant != nil {
 		entry.Constant = *req.Constant
 	}
+	if req.Position != nil {
+		entry.Position = *req.Position
+	}
 	if req.Order != nil {
 		entry.Order = *req.Order
+	}
+	if isExplicitJSONNull(rawKeys, "st_config") {
+		entry.STConfig = nil
+	} else if req.STConfig != nil {
+		entry.STConfig = req.STConfig
 	}
 
 	if err := s.store.UpdateLoreEntry(ctx, entry); err != nil {
@@ -251,15 +277,18 @@ func (s *Server) createLoreEntry(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Title         string   `json:"title"`
-		Content       string   `json:"content"`
-		Keys          []string `json:"keys"`
-		SecondaryKeys []string `json:"secondary_keys"`
-		Enabled       *bool    `json:"enabled"`
-		Constant      bool     `json:"constant"`
-		Zone          string   `json:"zone"`
-		MVURole       string   `json:"mvu_role"`
-		Order         int      `json:"order"`
+		SourceUID     int                 `json:"source_uid"`
+		Title         string              `json:"title"`
+		Content       string              `json:"content"`
+		Keys          []string            `json:"keys"`
+		SecondaryKeys []string            `json:"secondary_keys"`
+		Enabled       *bool               `json:"enabled"`
+		Constant      bool                `json:"constant"`
+		Zone          string              `json:"zone"`
+		Position      int                 `json:"position"`
+		MVURole       string              `json:"mvu_role"`
+		Order         int                 `json:"order"`
+		STConfig      *model.LoreSTConfig `json:"st_config"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
@@ -290,6 +319,7 @@ func (s *Server) createLoreEntry(c *gin.Context) {
 	}
 	entry := &model.LoreEntry{
 		LorebookID:    lbID,
+		SourceUID:     req.SourceUID,
 		Title:         req.Title,
 		Content:       req.Content,
 		Keys:          req.Keys,
@@ -297,9 +327,11 @@ func (s *Server) createLoreEntry(c *gin.Context) {
 		Constant:      req.Constant,
 		Enabled:       enabled,
 		Zone:          zone,
+		Position:      req.Position,
 		Order:         req.Order,
 		HasEJS:        importer.HasEJS(req.Content),
 		MVURole:       mvuRole,
+		STConfig:      req.STConfig,
 	}
 	if err := s.store.CreateLoreEntry(ctx, entry); err != nil {
 		s.mapAndWriteErr(c, err)

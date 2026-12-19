@@ -57,17 +57,25 @@ type runMetricsDTO struct {
 	Context      json.RawMessage  `json:"context"`
 }
 
+type swipeSiblingDTO struct {
+	ID         uint64          `json:"id"`
+	Content    string          `json:"content"`
+	CompatVars json.RawMessage `json:"compat_vars"`
+	StateData  json.RawMessage `json:"state_data"`
+}
+
 type messageDTO struct {
-	ID        uint64         `json:"id"`
-	Role      string         `json:"role"`
-	Content   string         `json:"content"`
-	Status    string         `json:"status"`
-	Floor     int            `json:"floor"`
-	CreatedAt time.Time      `json:"created_at"`
-	Scratch   string         `json:"scratch"`
-	ToolSteps []toolStepDTO  `json:"tool_steps"`
-	Swipe     swipeInfo      `json:"swipe"`
-	Metrics   *runMetricsDTO `json:"metrics"`
+	ID        uint64            `json:"id"`
+	Role      string            `json:"role"`
+	Content   string            `json:"content"`
+	Status    string            `json:"status"`
+	Floor     int               `json:"floor"`
+	CreatedAt time.Time         `json:"created_at"`
+	Scratch   string            `json:"scratch"`
+	ToolSteps []toolStepDTO     `json:"tool_steps"`
+	Swipe     swipeInfo         `json:"swipe"`
+	Swipes    []swipeSiblingDTO `json:"swipes,omitempty"`
+	Metrics   *runMetricsDTO    `json:"metrics"`
 }
 
 type chatDisplayDTO struct {
@@ -156,7 +164,9 @@ func (s *Server) createCharacterChat(c *gin.Context) {
 		return
 	}
 
-	detail, err := s.buildChatDetail(ctx, ch)
+	incSwipes := strings.TrimSpace(c.Query("include_swipes"))
+	includeSwipes := incSwipes == "1" || strings.EqualFold(incSwipes, "true")
+	detail, err := s.buildChatDetailWithOptions(ctx, ch, includeSwipes)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
@@ -175,7 +185,9 @@ func (s *Server) getChat(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	detail, err := s.buildChatDetail(ctx, ch)
+	incSwipes := strings.TrimSpace(c.Query("include_swipes"))
+	includeSwipes := incSwipes == "1" || strings.EqualFold(incSwipes, "true")
+	detail, err := s.buildChatDetailWithOptions(ctx, ch, includeSwipes)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
@@ -321,7 +333,9 @@ func (s *Server) selectMessage(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	detail, err := s.buildChatDetail(ctx, ch)
+	incSwipes := strings.TrimSpace(c.Query("include_swipes"))
+	includeSwipes := incSwipes == "1" || strings.EqualFold(incSwipes, "true")
+	detail, err := s.buildChatDetailWithOptions(ctx, ch, includeSwipes)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
@@ -910,6 +924,10 @@ func (s *Server) streamChatJobEvents(c *gin.Context) {
 }
 
 func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDetailDTO, error) {
+	return s.buildChatDetailWithOptions(ctx, ch, false)
+}
+
+func (s *Server) buildChatDetailWithOptions(ctx context.Context, ch *model.Chat, includeSwipes bool) (*chatDetailDTO, error) {
 	char, err := s.store.GetCharacter(ctx, ch.CharacterID)
 	if err != nil {
 		return nil, err
@@ -940,10 +958,97 @@ func (s *Server) buildChatDetail(ctx context.Context, ch *model.Chat) (*chatDeta
 
 	loreTitles := s.loadChatLoreTitles(ctx, ch.ID)
 	msgs := make([]messageDTO, len(branch))
-	for i, m := range branch {
-		dto, err := s.buildMessageDTO(ctx, m, i, loreTitles)
+
+	var sibsByParent map[uint64][]model.Message
+	var snapsByID map[uint64]model.StateSnapshot
+	var ancestorSnapIDs []*uint64
+	if includeSwipes && len(branch) > 0 {
+		parentIDs := make([]*uint64, len(branch))
+		ancestorSnapIDs = make([]*uint64, len(branch))
+		var curAnc *uint64
+		for i, m := range branch {
+			parentIDs[i] = m.ParentID
+			ancestorSnapIDs[i] = curAnc
+			if m.StateSnapshotID != nil {
+				id := *m.StateSnapshotID
+				curAnc = &id
+			}
+		}
+		sibsByParent, err = s.store.ChildrenByParents(ctx, ch.ID, parentIDs)
 		if err != nil {
 			return nil, err
+		}
+		snapSet := make(map[uint64]struct{})
+		snapIDs := make([]uint64, 0)
+		addSnap := func(id *uint64) {
+			if id == nil || *id == 0 {
+				return
+			}
+			if _, ok := snapSet[*id]; !ok {
+				snapSet[*id] = struct{}{}
+				snapIDs = append(snapIDs, *id)
+			}
+		}
+		for _, anc := range ancestorSnapIDs {
+			addSnap(anc)
+		}
+		for _, sibs := range sibsByParent {
+			for _, sib := range sibs {
+				addSnap(sib.StateSnapshotID)
+			}
+		}
+		snapsByID, err = s.store.GetSnapshotsByIDs(ctx, snapIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	for i, m := range branch {
+		var preSibs []model.Message
+		var hasPreSibs bool
+		if includeSwipes {
+			var pKey uint64
+			if m.ParentID != nil {
+				pKey = *m.ParentID
+			}
+			preSibs = sibsByParent[pKey]
+			hasPreSibs = true
+		}
+		dto, err := s.buildMessageDTOWithSiblings(ctx, m, i, loreTitles, preSibs, hasPreSibs)
+		if err != nil {
+			return nil, err
+		}
+		if includeSwipes {
+			sibList := preSibs
+			if len(sibList) == 0 {
+				sibList = []model.Message{m}
+			}
+			swipes := make([]swipeSiblingDTO, len(sibList))
+			for j, sib := range sibList {
+				compatRaw := json.RawMessage("{}")
+				if trimmed := bytes.TrimSpace([]byte(sib.CompatVars)); len(trimmed) > 0 && json.Valid(trimmed) {
+					compatRaw = json.RawMessage(trimmed)
+				}
+				stateRaw := json.RawMessage("null")
+				snapID := sib.StateSnapshotID
+				if snapID == nil {
+					snapID = ancestorSnapIDs[i]
+				}
+				if snapID != nil {
+					if sn, ok := snapsByID[*snapID]; ok {
+						if trimmed := bytes.TrimSpace([]byte(sn.Data)); len(trimmed) > 0 && json.Valid(trimmed) {
+							stateRaw = json.RawMessage(trimmed)
+						}
+					}
+				}
+				swipes[j] = swipeSiblingDTO{
+					ID:         sib.ID,
+					Content:    string(sib.Content),
+					CompatVars: compatRaw,
+					StateData:  stateRaw,
+				}
+			}
+			dto.Swipes = swipes
 		}
 		msgs[i] = dto
 	}
@@ -1099,9 +1204,17 @@ func (s *Server) buildSingleMessageDTO(ctx context.Context, chatID uint64, msg m
 }
 
 func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int, loreTitles map[uint64]string) (messageDTO, error) {
-	siblings, err := s.store.Children(ctx, m.ParentID, m.ChatID)
-	if err != nil {
-		return messageDTO{}, err
+	return s.buildMessageDTOWithSiblings(ctx, m, floor, loreTitles, nil, false)
+}
+
+func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Message, floor int, loreTitles map[uint64]string, preloadedSiblings []model.Message, hasPreloaded bool) (messageDTO, error) {
+	siblings := preloadedSiblings
+	if !hasPreloaded {
+		var err error
+		siblings, err = s.store.Children(ctx, m.ParentID, m.ChatID)
+		if err != nil {
+			return messageDTO{}, err
+		}
 	}
 	sibIDs := make([]uint64, len(siblings))
 	idx := 1

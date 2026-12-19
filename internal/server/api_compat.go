@@ -16,42 +16,150 @@ import (
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
+	"github.com/ailelix/AgenTavern/internal/store"
 )
 
-func parseVariableScopeOwner(c *gin.Context) (string, uint64, bool) {
-	scope := strings.TrimSpace(c.Query("scope"))
-	switch scope {
-	case "global":
-		rawOwner := strings.TrimSpace(c.Query("owner"))
+func parseVariableTarget(c *gin.Context) (scope string, ownerID uint64, scopeKey string, ok bool) {
+	scope = strings.TrimSpace(c.Query("scope"))
+	rawOwner := strings.TrimSpace(c.Query("owner"))
+	scopeKey = strings.TrimSpace(c.Query("key"))
+	if len(scopeKey) > 191 {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "key 长度不能超过 191 字节")
+		return "", 0, "", false
+	}
+
+	parseOptionalOwner := func() (uint64, bool) {
 		if rawOwner == "" {
-			return scope, 0, true
+			return 0, true
 		}
 		id, err := strconv.ParseUint(rawOwner, 10, 64)
 		if err != nil {
 			writeErr(c, http.StatusBadRequest, CodeBadRequest, "无效的 owner 参数")
-			return "", 0, false
+			return 0, false
 		}
-		return scope, id, true
-	case "character", "chat":
-		rawOwner := strings.TrimSpace(c.Query("owner"))
+		return id, true
+	}
+
+	switch scope {
+	case "global":
+		id, valid := parseOptionalOwner()
+		if !valid {
+			return "", 0, "", false
+		}
+		return scope, id, scopeKey, true
+	case "character", "chat", "preset":
 		id, err := strconv.ParseUint(rawOwner, 10, 64)
 		if err != nil || id == 0 {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, "character/chat 作用域必须提供有效的 owner ID")
-			return "", 0, false
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "character/chat/preset 作用域必须提供有效的 owner ID")
+			return "", 0, "", false
 		}
-		return scope, id, true
+		return scope, id, scopeKey, true
+	case "extension", "script":
+		if scopeKey == "" {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "extension/script 作用域必须提供非空的 key 参数")
+			return "", 0, "", false
+		}
+		id, valid := parseOptionalOwner()
+		if !valid {
+			return "", 0, "", false
+		}
+		return scope, id, scopeKey, true
 	default:
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "scope 只能为 global、character 或 chat")
-		return "", 0, false
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "scope 只能为 global、character、chat、preset、extension 或 script")
+		return "", 0, "", false
 	}
 }
 
+func parseExpectedRevision(c *gin.Context) (*int64, bool) {
+	if raw := strings.TrimSpace(c.Query("expected_revision")); raw != "" {
+		rev, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || rev < 0 {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "expected_revision 必须是非负整数")
+			return nil, false
+		}
+		return &rev, true
+	}
+	if ifMatch := strings.TrimSpace(c.GetHeader("If-Match")); ifMatch != "" && ifMatch != "*" {
+		clean := strings.TrimPrefix(ifMatch, "W/")
+		clean = strings.Trim(strings.TrimSpace(clean), "\"")
+		rev, err := strconv.ParseInt(clean, 10, 64)
+		if err != nil || rev < 0 {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "If-Match 必须是非负整数版本号")
+			return nil, false
+		}
+		return &rev, true
+	}
+	return nil, true
+}
+
+func readJSONObjectBody(c *gin.Context) ([]byte, bool) {
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 4<<20))
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "变量请求体必须是 JSON 对象")
+		return nil, false
+	}
+	var check map[string]any
+	if err := json.Unmarshal(trimmed, &check); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求体不是合法 JSON 对象")
+		return nil, false
+	}
+	return trimmed, true
+}
+
 func (s *Server) getVariables(c *gin.Context) {
-	scope, ownerID, ok := parseVariableScopeOwner(c)
+	scope, ownerID, scopeKey, ok := parseVariableTarget(c)
 	if !ok {
 		return
 	}
-	raw, err := s.store.GetVariables(c.Request.Context(), scope, ownerID)
+	raw, rev, err := s.store.GetScopedVariables(c.Request.Context(), scope, ownerID, scopeKey)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.Header("X-Variable-Revision", strconv.FormatInt(rev, 10))
+	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
+}
+
+func (s *Server) putVariables(c *gin.Context) {
+	scope, ownerID, scopeKey, ok := parseVariableTarget(c)
+	if !ok {
+		return
+	}
+	expectedRev, ok := parseExpectedRevision(c)
+	if !ok {
+		return
+	}
+	trimmed, ok := readJSONObjectBody(c)
+	if !ok {
+		return
+	}
+	newRev, err := s.store.PutScopedVariables(c.Request.Context(), scope, ownerID, scopeKey, json.RawMessage(trimmed), expectedRev)
+	if err != nil {
+		if errors.Is(err, store.ErrRevisionConflict) {
+			if _, curRev, gErr := s.store.GetScopedVariables(c.Request.Context(), scope, ownerID, scopeKey); gErr == nil {
+				c.Header("X-Variable-Revision", strconv.FormatInt(curRev, 10))
+			}
+			writeErr(c, http.StatusConflict, CodeConflict, "变量版本冲突，请重新加载后重试")
+			return
+		}
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.Header("X-Variable-Revision", strconv.FormatInt(newRev, 10))
+	c.Data(http.StatusOK, "application/json; charset=utf-8", trimmed)
+}
+
+func (s *Server) getMessageCompatVars(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	raw, err := s.store.GetMessageCompatVars(c.Request.Context(), msgID)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
@@ -59,27 +167,16 @@ func (s *Server) getVariables(c *gin.Context) {
 	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
 }
 
-func (s *Server) putVariables(c *gin.Context) {
-	scope, ownerID, ok := parseVariableScopeOwner(c)
+func (s *Server) putMessageCompatVars(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
 	if !ok {
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 4<<20))
-	if err != nil {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
+	trimmed, ok := readJSONObjectBody(c)
+	if !ok {
 		return
 	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "变量请求体必须是 JSON 对象")
-		return
-	}
-	var check map[string]any
-	if err := json.Unmarshal(trimmed, &check); err != nil {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求体不是合法 JSON 对象")
-		return
-	}
-	if err := s.store.PutVariables(c.Request.Context(), scope, ownerID, json.RawMessage(trimmed)); err != nil {
+	if err := s.store.PutMessageCompatVars(c.Request.Context(), msgID, json.RawMessage(trimmed)); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
@@ -236,12 +333,26 @@ func (s *Server) appendChatMessage(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
+		Role       string          `json:"role"`
+		Content    string          `json:"content"`
+		CompatVars json.RawMessage `json:"compat_vars"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
 		return
+	}
+	var compatVars model.LongText
+	if trimmedCV := bytes.TrimSpace(req.CompatVars); len(trimmedCV) > 0 && string(trimmedCV) != "null" {
+		if trimmedCV[0] != '{' {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "compat_vars 必须是 JSON 对象")
+			return
+		}
+		var check map[string]any
+		if err := json.Unmarshal(trimmedCV, &check); err != nil {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "compat_vars 不是合法 JSON 对象")
+			return
+		}
+		compatVars = model.LongText(trimmedCV)
 	}
 	role := strings.TrimSpace(req.Role)
 	if role != "user" && role != "assistant" && role != "system" {
@@ -278,6 +389,7 @@ func (s *Server) appendChatMessage(c *gin.Context) {
 		Role:            role,
 		Content:         model.LongText(req.Content),
 		Status:          "committed",
+		CompatVars:      compatVars,
 		StateSnapshotID: snapID,
 	}
 	if err := s.store.AppendMessage(ctx, msg); err != nil {
