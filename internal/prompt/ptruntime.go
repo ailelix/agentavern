@@ -72,14 +72,55 @@ type ptTurnInject struct {
 	Seq    int
 }
 
+// PTInjectItem represents an active injectPrompt payload with optional placement metadata
+// for deterministic sorting inside ④ Tail.
+type PTInjectItem struct {
+	Prompt   string
+	Position string
+	Depth    int
+	Order    int
+}
+
+// PTTempRegexInfo exposes registered activateRegex metadata (stage/depth/sticky) for inspection.
+type PTTempRegexInfo struct {
+	UUID     string
+	Stage    string
+	MinDepth *int
+	MaxDepth *int
+	Sticky   int
+	Order    int
+}
+
 type ptTempRegex struct {
-	UUID    string
-	re      *regexp2.Regexp
-	replace string
-	repFn   goja.Callable
-	global  bool
-	order   int
-	seq     int
+	UUID     string
+	re       *regexp2.Regexp
+	replace  string
+	repFn    goja.Callable
+	global   bool
+	order    int
+	seq      int
+	stage    string // "basic" | "generate" | "message" | "html" ("" defaults to "generate")
+	minDepth *int
+	maxDepth *int
+	sticky   int
+}
+
+func (r ptTempRegex) matchesDepth(depth int) bool {
+	if r.minDepth != nil && depth < *r.minDepth {
+		return false
+	}
+	if r.maxDepth != nil && depth > *r.maxDepth {
+		return false
+	}
+	return true
+}
+
+func (r ptTempRegex) matchesTailStage() bool {
+	return r.stage == "" || r.stage == "generate" || r.stage == "basic"
+}
+
+func (r ptTempRegex) matchesRenderStage() bool {
+	return r.stage == "message" || r.stage == "html" || r.stage == "basic"
 }
 
 // PTRuntime coordinates per-turn PT execution: preload, preprocessing, @@if evaluation,
@@ -176,6 +217,12 @@ func (rt *PTRuntime) attach() {
 	})
 	_ = rt.Renderer.SetGlobal("__getEnabledWorldInfoEntriesGo", func(book string) []map[string]any {
 		return rt.evalGetEnabledWIEntries(book)
+	})
+	_ = rt.Renderer.SetGlobal("__activateWorldInfoByKeywordsGo", func(text string, opts map[string]any) []map[string]any {
+		return rt.evalActivateWIByKeywords(text, opts)
+	})
+	_ = rt.Renderer.SetGlobal("__selectActivatedEntriesGo", func(entries any, opts map[string]any) []map[string]any {
+		return rt.evalSelectActivatedEntries(entries, opts)
 	})
 	_ = rt.Renderer.SetGlobal("__getpresetGo", func(idOrName string) (string, error) {
 		return rt.evalGetPreset(idOrName)
@@ -317,16 +364,32 @@ func (rt *PTRuntime) getInjectedForKey(key string) []string {
 // TailInjectPrompts returns unconsumed active injectPrompt payloads ordered by Order for ④.
 // Keys explicitly pulled via getPromptsInjected(key) during this turn are omitted to avoid duplication.
 func (rt *PTRuntime) TailInjectPrompts() []string {
+	items := rt.TailInjectItems()
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.Prompt
+	}
+	return out
+}
+
+// TailInjectItems returns unconsumed active injectPrompt entries with ordering metadata for ④ Tail.
+func (rt *PTRuntime) TailInjectItems() []PTInjectItem {
 	injects := rt.effectiveInjects()
 	if len(injects) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(injects))
+	out := make([]PTInjectItem, 0, len(injects))
 	for _, inj := range injects {
 		if rt.pulledInjectKeys[inj.Key] {
 			continue
 		}
-		out = append(out, inj.Prompt)
+		out = append(out, PTInjectItem{
+			Prompt: inj.Prompt,
+			Order:  inj.Order,
+		})
 	}
 	if len(out) == 0 {
 		return nil
@@ -425,21 +488,48 @@ func (rt *PTRuntime) registerTempRegex(call goja.FunctionCall) {
 	re.MatchTimeout = regexMatchTimeout
 
 	order := 100
-	var uuid string
+	var uuid, stage string
+	var minDepth, maxDepth *int
+	var sticky int
 	if len(call.Arguments) >= 3 && call.Arguments[2] != nil && !goja.IsUndefined(call.Arguments[2]) && !goja.IsNull(call.Arguments[2]) {
 		if optsMap, ok := call.Arguments[2].Export().(map[string]any); ok {
-			if v, ok := optsMap["order"]; ok {
-				switch n := v.(type) {
-				case int64:
-					order = int(n)
-				case float64:
-					order = int(n)
-				case int:
-					order = n
-				}
+			if n, ok := toIntOption(optsMap["order"]); ok {
+				order = n
 			}
 			if u, ok := optsMap["uuid"].(string); ok {
 				uuid = u
+			}
+			if s, ok := optsMap["stage"].(string); ok {
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "basic", "generate", "message", "html":
+					stage = strings.ToLower(strings.TrimSpace(s))
+				}
+			}
+			if st, ok := toIntOption(optsMap["sticky"]); ok && st > 0 {
+				sticky = st
+			}
+			if d, ok := optsMap["depth"]; ok && d != nil {
+				if n, ok := toIntOption(d); ok {
+					minDepth = intPtrVal(n)
+					maxDepth = intPtrVal(n)
+				} else if dm, ok := d.(map[string]any); ok {
+					if n, ok := toIntOption(dm["min"]); ok {
+						minDepth = intPtrVal(n)
+					}
+					if n, ok := toIntOption(dm["max"]); ok {
+						maxDepth = intPtrVal(n)
+					}
+				}
+			}
+			if n, ok := toIntOption(optsMap["minDepth"]); ok {
+				minDepth = intPtrVal(n)
+			} else if n, ok := toIntOption(optsMap["min_depth"]); ok {
+				minDepth = intPtrVal(n)
+			}
+			if n, ok := toIntOption(optsMap["maxDepth"]); ok {
+				maxDepth = intPtrVal(n)
+			} else if n, ok := toIntOption(optsMap["max_depth"]); ok {
+				maxDepth = intPtrVal(n)
 			}
 		}
 	}
@@ -453,13 +543,17 @@ func (rt *PTRuntime) registerTempRegex(call goja.FunctionCall) {
 	}
 
 	item := ptTempRegex{
-		UUID:    uuid,
-		re:      re,
-		replace: repStr,
-		repFn:   repFn,
-		global:  global,
-		order:   order,
-		seq:     len(rt.tempRegexes),
+		UUID:     uuid,
+		re:       re,
+		replace:  repStr,
+		repFn:    repFn,
+		global:   global,
+		order:    order,
+		seq:      len(rt.tempRegexes),
+		stage:    stage,
+		minDepth: minDepth,
+		maxDepth: maxDepth,
+		sticky:   sticky,
 	}
 	if uuid != "" {
 		for i := range rt.tempRegexes {
@@ -473,12 +567,72 @@ func (rt *PTRuntime) registerTempRegex(call goja.FunctionCall) {
 	rt.tempRegexes = append(rt.tempRegexes, item)
 }
 
-// ApplyTailRegexes executes temporary activateRegex rules against the assembled ④ text.
-func (rt *PTRuntime) ApplyTailRegexes(tail string) string {
-	if rt == nil || len(rt.tempRegexes) == 0 || tail == "" {
-		return tail
+func intPtrVal(v int) *int { return &v }
+
+func toIntOption(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int32:
+		return int(n), true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	case float32:
+		return int(n), true
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
 	}
-	rules := slices.Clone(rt.tempRegexes)
+}
+
+func toBoolOption(v any) (bool, bool) {
+	b, ok := v.(bool)
+	return b, ok
+}
+
+// TempRegexes returns a copy of registered activateRegex rule metadata (stage/depth/sticky).
+func (rt *PTRuntime) TempRegexes() []PTTempRegexInfo {
+	if rt == nil || len(rt.tempRegexes) == 0 {
+		return nil
+	}
+	out := make([]PTTempRegexInfo, len(rt.tempRegexes))
+	for i, r := range rt.tempRegexes {
+		stage := r.stage
+		if stage == "" {
+			stage = "generate"
+		}
+		var minD, maxD *int
+		if r.minDepth != nil {
+			v := *r.minDepth
+			minD = &v
+		}
+		if r.maxDepth != nil {
+			v := *r.maxDepth
+			maxD = &v
+		}
+		out[i] = PTTempRegexInfo{
+			UUID:     r.UUID,
+			Stage:    stage,
+			MinDepth: minD,
+			MaxDepth: maxD,
+			Sticky:   r.sticky,
+			Order:    r.order,
+		}
+	}
+	return out
+}
+
+func (rt *PTRuntime) applyTempRegexList(rules []ptTempRegex, text string) string {
+	if len(rules) == 0 || text == "" {
+		return text
+	}
 	sort.SliceStable(rules, func(i, j int) bool {
 		if rules[i].order != rules[j].order {
 			return rules[i].order < rules[j].order
@@ -486,7 +640,7 @@ func (rt *PTRuntime) ApplyTailRegexes(tail string) string {
 		return rules[i].seq < rules[j].seq
 	})
 
-	out := tail
+	out := text
 	for _, r := range rules {
 		count := 1
 		if r.global {
@@ -513,8 +667,45 @@ func (rt *PTRuntime) ApplyTailRegexes(tail string) string {
 		}
 		out = replaced
 	}
+	return out
+}
+
+// ApplyTailRegexes executes temporary activateRegex rules targeting generation/basic stages
+// against the assembled ④ Tail text.
+func (rt *PTRuntime) ApplyTailRegexes(tail string) string {
+	if rt == nil || len(rt.tempRegexes) == 0 || tail == "" {
+		return tail
+	}
+	var rules []ptTempRegex
+	for _, r := range rt.tempRegexes {
+		if r.matchesTailStage() {
+			rules = append(rules, r)
+		}
+	}
+	if len(rules) == 0 {
+		return tail
+	}
+	out := rt.applyTempRegexList(rules, tail)
 	slog.Info("pt activateRegex applied to tail", "rules", len(rules))
 	return out
+}
+
+// ApplyRenderRegexes executes temporary activateRegex rules targeting message/html/basic stages
+// whose depth constraint matches depth against rendered output text.
+func (rt *PTRuntime) ApplyRenderRegexes(text string, depth int) string {
+	if rt == nil || len(rt.tempRegexes) == 0 || text == "" {
+		return text
+	}
+	var rules []ptTempRegex
+	for _, r := range rt.tempRegexes {
+		if r.matchesRenderStage() && r.matchesDepth(depth) {
+			rules = append(rules, r)
+		}
+	}
+	if len(rules) == 0 {
+		return text
+	}
+	return rt.applyTempRegexList(rules, text)
 }
 
 // CompileCaseInsensitiveRegex compiles pattern with regexp2.IgnoreCase and 200ms timeout.
@@ -618,7 +809,7 @@ func (rt *PTRuntime) RunPreload() {
 		if !(pt.Preload || pt.OnlyPreload) {
 			continue
 		}
-		if !(e.Enabled || pt.AlwaysEnabled) {
+		if !pt.IsEnabled(e.Enabled) {
 			continue
 		}
 		indices = append(indices, i)
@@ -670,7 +861,7 @@ func (rt *PTRuntime) RunPreprocessing() string {
 		if !pt.Preprocess || pt.Render || pt.Initial || pt.OnlyPreload || pt.DontActivate {
 			continue
 		}
-		if !(e.Enabled || pt.AlwaysEnabled) {
+		if !pt.IsEnabled(e.Enabled) {
 			continue
 		}
 		indices = append(indices, i)
@@ -923,7 +1114,7 @@ func (rt *PTRuntime) evalActiveWI(book, kind, strVal string, numVal int, flags s
 	if pt.DontActivate || pt.Render || pt.Initial || pt.OnlyPreload {
 		return nil
 	}
-	if !e.Enabled && !pt.AlwaysEnabled && !force {
+	if !pt.IsEnabled(e.Enabled) && !force {
 		return nil
 	}
 	if e.ID > 0 {
@@ -971,6 +1162,257 @@ func (rt *PTRuntime) evalGetEnabledWIEntries(book string) []map[string]any {
 			continue
 		}
 		out = append(out, loreEntryToWorldInfoData(e))
+	}
+	return out
+}
+
+func (rt *PTRuntime) allowedBookSet(opts map[string]any) map[string]bool {
+	if len(opts) == 0 {
+		return nil
+	}
+	var set map[string]bool
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if set == nil {
+			set = make(map[string]bool)
+		}
+		set[name] = true
+	}
+	if b, ok := opts["book"].(string); ok {
+		add(b)
+	}
+	switch raw := opts["books"].(type) {
+	case string:
+		add(raw)
+	case []string:
+		for _, s := range raw {
+			add(s)
+		}
+	case []any:
+		for _, item := range raw {
+			if s, ok := item.(string); ok {
+				add(s)
+			}
+		}
+	}
+	return set
+}
+
+func matchesAnyPrimaryKey(text, lowerText string, keys []string) bool {
+	for _, rawKey := range keys {
+		key := strings.TrimSpace(rawKey)
+		if key == "" {
+			continue
+		}
+		if strings.HasPrefix(key, "/") && strings.LastIndexByte(key, '/') > 0 {
+			pat, flags := parseFindRegex(key)
+			var ropts regexp2.RegexOptions
+			for i := 0; i < len(flags); i++ {
+				switch flags[i] {
+				case 'i':
+					ropts |= regexp2.IgnoreCase
+				case 'm':
+					ropts |= regexp2.Multiline
+				case 's':
+					ropts |= regexp2.Singleline
+				}
+			}
+			re, err := regexp2.Compile(pat, ropts)
+			if err != nil {
+				continue
+			}
+			re.MatchTimeout = regexMatchTimeout
+			if ok, err := re.MatchString(text); err == nil && ok {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(lowerText, strings.ToLower(key)) {
+			return true
+		}
+	}
+	return false
+}
+
+// evalActivateWIByKeywords scans only the current chat's bound rt.Lore (ADR-0004)
+// using simple primary keyword matching. Unsupported ST options (selectiveLogic,
+// scanDepth, probability, vectorized, triggers, global books) are safely ignored.
+func (rt *PTRuntime) evalActivateWIByKeywords(text string, opts map[string]any) []map[string]any {
+	out := make([]map[string]any, 0)
+	if rt == nil || strings.TrimSpace(text) == "" || len(rt.Lore) == 0 {
+		return out
+	}
+	books := rt.allowedBookSet(opts)
+	force, _ := toBoolOption(opts["force"])
+	doActivate := true
+	if v, ok := toBoolOption(opts["activate"]); ok {
+		doActivate = v
+	}
+	lowerText := strings.ToLower(text)
+
+	var matchedIdx []int
+	for i, e := range rt.Lore {
+		pt := rt.metas[i]
+		if pt.DontActivate || pt.Render || pt.Initial || pt.OnlyPreload || pt.Activate || e.Constant {
+			continue
+		}
+		if !pt.IsEnabled(e.Enabled) && !force {
+			continue
+		}
+		if books != nil && (rt.Books == nil || !books[rt.Books[e.LorebookID]]) {
+			continue
+		}
+		if !matchesAnyPrimaryKey(text, lowerText, e.Keys) {
+			continue
+		}
+		matchedIdx = append(matchedIdx, i)
+	}
+	sort.SliceStable(matchedIdx, func(a, b int) bool {
+		ia, ib := matchedIdx[a], matchedIdx[b]
+		if rt.Lore[ia].Order != rt.Lore[ib].Order {
+			return rt.Lore[ia].Order < rt.Lore[ib].Order
+		}
+		return rt.Lore[ia].ID < rt.Lore[ib].ID
+	})
+	for _, i := range matchedIdx {
+		e := rt.Lore[i]
+		if doActivate && e.ID > 0 {
+			rt.MarkActivated(e.ID)
+		}
+		data := loreEntryToWorldInfoData(e)
+		data["content"] = rt.metas[i].Body
+		out = append(out, data)
+	}
+	return out
+}
+
+// evalSelectActivatedEntries resolves candidate entries strictly against the current
+// chat's bound rt.Lore (ADR-0004). Unsupported ST extension options are ignored safely.
+func (rt *PTRuntime) evalSelectActivatedEntries(entries any, opts map[string]any) []map[string]any {
+	out := make([]map[string]any, 0)
+	if rt == nil || len(rt.Lore) == 0 {
+		return out
+	}
+	books := rt.allowedBookSet(opts)
+	doActivate := true
+	if v, ok := toBoolOption(opts["activate"]); ok {
+		doActivate = v
+	}
+	limit := 0
+	if n, ok := toIntOption(opts["limit"]); ok && n > 0 {
+		limit = n
+	} else if n, ok := toIntOption(opts["max"]); ok && n > 0 {
+		limit = n
+	}
+
+	seen := make(map[int]bool)
+	var pickedIdx []int
+	addIdx := func(idx int) {
+		if idx < 0 || idx >= len(rt.Lore) || seen[idx] {
+			return
+		}
+		e := rt.Lore[idx]
+		pt := rt.metas[idx]
+		if pt.DontActivate || pt.Render || pt.Initial || pt.OnlyPreload {
+			return
+		}
+		if books != nil && (rt.Books == nil || !books[rt.Books[e.LorebookID]]) {
+			return
+		}
+		seen[idx] = true
+		pickedIdx = append(pickedIdx, idx)
+	}
+
+	resolveRef := func(ref any) {
+		switch v := ref.(type) {
+		case string:
+			if idx, ok := rt.findLoreEntry("", "title", v, 0, ""); ok {
+				addIdx(idx)
+			}
+		case int, int32, int64, float64:
+			if n, ok := toIntOption(v); ok {
+				if idx, ok := rt.findLoreEntry("", "uid", "", n, ""); ok {
+					addIdx(idx)
+				}
+			}
+		case map[string]any:
+			book, _ := v["book"].(string)
+			if uid, ok := toIntOption(v["uid"]); ok {
+				if idx, ok := rt.findLoreEntry(book, "uid", "", uid, ""); ok {
+					addIdx(idx)
+					return
+				}
+			}
+			if id, ok := toIntOption(v["id"]); ok && id > 0 {
+				for i, e := range rt.Lore {
+					if e.ID == uint64(id) {
+						addIdx(i)
+						return
+					}
+				}
+			}
+			if title, ok := v["comment"].(string); ok && title != "" {
+				if idx, ok := rt.findLoreEntry(book, "title", title, 0, ""); ok {
+					addIdx(idx)
+					return
+				}
+			}
+			if title, ok := v["title"].(string); ok && title != "" {
+				if idx, ok := rt.findLoreEntry(book, "title", title, 0, ""); ok {
+					addIdx(idx)
+					return
+				}
+			}
+		}
+	}
+
+	switch list := entries.(type) {
+	case nil:
+		for _, id := range rt.activatedIDs {
+			for i, e := range rt.Lore {
+				if e.ID == id {
+					addIdx(i)
+					break
+				}
+			}
+		}
+	case []any:
+		for _, ref := range list {
+			resolveRef(ref)
+		}
+	case []map[string]any:
+		for _, ref := range list {
+			resolveRef(ref)
+		}
+	case []string:
+		for _, ref := range list {
+			resolveRef(ref)
+		}
+	default:
+		resolveRef(entries)
+	}
+
+	sort.SliceStable(pickedIdx, func(a, b int) bool {
+		ia, ib := pickedIdx[a], pickedIdx[b]
+		if rt.Lore[ia].Order != rt.Lore[ib].Order {
+			return rt.Lore[ia].Order < rt.Lore[ib].Order
+		}
+		return rt.Lore[ia].ID < rt.Lore[ib].ID
+	})
+	if limit > 0 && len(pickedIdx) > limit {
+		pickedIdx = pickedIdx[:limit]
+	}
+	for _, i := range pickedIdx {
+		e := rt.Lore[i]
+		if doActivate && e.ID > 0 {
+			rt.MarkActivated(e.ID)
+		}
+		data := loreEntryToWorldInfoData(e)
+		data["content"] = rt.metas[i].Body
+		out = append(out, data)
 	}
 	return out
 }
@@ -1118,6 +1560,14 @@ function getWorldInfoActivatedData() {
 
 function getEnabledWorldInfoEntries(book) {
 	return __getEnabledWorldInfoEntriesGo(book == null ? '' : String(book));
+}
+
+function activateWorldInfoByKeywords(text, opts) {
+	return __activateWorldInfoByKeywordsGo(text == null ? '' : String(text), opts || {});
+}
+
+function selectActivatedEntries(entries, opts) {
+	return __selectActivatedEntriesGo(entries == null ? null : entries, opts || {});
 }
 
 function injectPrompt(key, prompt, order, sticky, uid) {

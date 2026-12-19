@@ -150,6 +150,30 @@ func TestParsePTDecoratorsAndPrefixes(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:    "invert_enabled_and_structured_render_spec",
+			title:   "[RENDER:BEFORE] Panel",
+			content: "@@invert_enabled\n@@render_after\n@@iframe Stats\n@@message_formatting\n<div>body</div>",
+			check: func(t *testing.T, m PTMeta) {
+				if !m.InvertEnabled || !m.Render || !m.RenderBefore || !m.RenderAfter || !m.Iframe || !m.MessageFormatting {
+					t.Fatalf("missing flags: %+v", m)
+				}
+				want := &PTRender{
+					Before:            true,
+					After:             true,
+					Iframe:            true,
+					IframeTitle:       "Stats",
+					MessageFormatting: true,
+					InvertEnabled:     true,
+				}
+				if !reflect.DeepEqual(m.RenderSpec, want) {
+					t.Fatalf("RenderSpec = %+v, want %+v", m.RenderSpec, want)
+				}
+				if !m.IsEnabled(false) || m.IsEnabled(true) {
+					t.Fatalf("expected InvertEnabled to flip enabled state")
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {

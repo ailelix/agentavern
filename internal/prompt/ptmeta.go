@@ -26,6 +26,18 @@ type PTInject struct {
 	HasOrder bool
 }
 
+// PTRender captures structured render-phase metadata for [RENDER:*], @@render_*,
+// @@iframe, and @@message_formatting entries. These entries are excluded from
+// prompt generation and consumed by the batch render extractor.
+type PTRender struct {
+	Before            bool
+	After             bool
+	Iframe            bool
+	IframeTitle       string
+	MessageFormatting bool
+	InvertEnabled     bool
+}
+
 // PTMeta holds all Prompt Template decorators and title prefixes parsed from a lore entry.
 type PTMeta struct {
 	Body              string
@@ -40,6 +52,7 @@ type PTMeta struct {
 	Iframe            bool
 	IframeTitle       string
 	MessageFormatting bool
+	InvertEnabled     bool
 	Preload           bool
 	OnlyPreload       bool
 	DontPreload       bool
@@ -48,7 +61,20 @@ type PTMeta struct {
 	AlwaysEnabled     bool
 	Generate          PTGenerate
 	Render            bool
+	RenderSpec        *PTRender
 	Inject            *PTInject
+}
+
+// IsEnabled reports whether a lore entry is effectively enabled given PT modifiers
+// (@@always_enabled takes precedence, otherwise @@invert_enabled flips entryEnabled).
+func (m PTMeta) IsEnabled(entryEnabled bool) bool {
+	if m.AlwaysEnabled {
+		return true
+	}
+	if m.InvertEnabled {
+		return !entryEnabled
+	}
+	return entryEnabled
 }
 
 // ParsePT parses Prompt Template decorators at the top of content and title prefixes on title.
@@ -62,6 +88,16 @@ func ParsePT(title, content string) PTMeta {
 			meta.Generate.Mode = "before"
 		case meta.GenerateAfter:
 			meta.Generate.Mode = "after"
+		}
+	}
+	if meta.Render {
+		meta.RenderSpec = &PTRender{
+			Before:            meta.RenderBefore,
+			After:             meta.RenderAfter,
+			Iframe:            meta.Iframe,
+			IframeTitle:       meta.IframeTitle,
+			MessageFormatting: meta.MessageFormatting,
+			InvertEnabled:     meta.InvertEnabled,
 		}
 	}
 	return meta
@@ -136,6 +172,8 @@ func parseDecorators(content string, meta *PTMeta) string {
 			meta.Initial = true
 		case "always_enabled":
 			meta.AlwaysEnabled = true
+		case "invert_enabled":
+			meta.InvertEnabled = true
 		default:
 			// Unrecognized @@xxx lines are discarded per PT spec.
 		}

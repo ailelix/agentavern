@@ -27,11 +27,36 @@ var builtinPrompt string
 const StartNewChatPrompt = "[Start a new chat]"
 
 // ScriptInject carries a runtime prompt injection from front-end card scripts (injectPrompts).
-// Regardless of the caller's position/depth, it is placed into ④ Tail right after flattened injects;
-// should_scan (re-scanning injected content for lorebook keywords) is intentionally not implemented.
+// In main chat Build, regardless of the caller's position/depth, it stays inside ④ Tail
+// (never spliced into mid-history, preserving ADR-0003 KV cache) and is deterministically
+// sorted within Tail by (positionRank, depth, order); should_scan is intentionally not implemented.
 type ScriptInject struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role     string `json:"role"`
+	Content  string `json:"content"`
+	Position string `json:"position,omitempty"`
+	Depth    int    `json:"depth,omitempty"`
+	Order    int    `json:"order,omitempty"`
+}
+
+type flatInject struct {
+	text     string
+	position string
+	depth    int
+	order    int
+	seq      int
+}
+
+func injectPositionRank(pos string) int {
+	switch strings.ToLower(strings.TrimSpace(pos)) {
+	case "before", "before_char", "before_prompt", "top":
+		return 0
+	case "after", "after_char", "after_prompt":
+		return 1
+	case "", "in_chat", "chat", "none", "at_depth", "depth":
+		return 2
+	default:
+		return 3
+	}
 }
 
 // Input supplies all persisted entities needed to assemble a four-layer LLM request.
@@ -182,7 +207,7 @@ func Build(in Input) (Built, error) {
 
 	sections := make(Sections)
 	loreBuckets := classifyLore(in, rt)
-	prefix, dynamicFromPrefix := buildPrefix(in, loreBuckets, baseMacros, eng, sections)
+	prefix, dynamicFromPrefix := buildPrefix(in, loreBuckets, baseMacros, mEnv, eng, sections)
 	syncLocalVars()
 
 	sysParts := make([]llm.Part, 0, 2)
@@ -229,7 +254,7 @@ func Build(in Input) (Built, error) {
 	}
 
 	exactBefore, exactAfter, flatInjects := resolveInjections(in, rt, loreBuckets.injects, len(sysParts) > 0, convMsgs, lastUserConvIdx, eng, syncLocalVars)
-	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, eng, syncLocalVars, sections)
+	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, mEnv, eng, syncLocalVars, sections)
 	if sk := FormatSkills(in.Skills); sk != "" {
 		if tail == "" {
 			tail = sk
@@ -312,7 +337,7 @@ func classifyLore(in Input, rt *PTRuntime) loreBuckets {
 		if pt.Generate.Mode == "regex" || (pt.Inject != nil && pt.Inject.Mode == "regex") {
 			continue
 		}
-		if !(e.Enabled || pt.AlwaysEnabled) {
+		if !pt.IsEnabled(e.Enabled) {
 			continue
 		}
 		if pt.Generate.Mode == "index" || (pt.Inject != nil && (pt.Inject.Mode == "pos" || pt.Inject.Mode == "target")) {
@@ -420,15 +445,48 @@ func presetSource(e model.PresetEntry) string {
 	return "preset:" + e.Identifier
 }
 
-func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, eng *macro.Engine, sections Sections) (string, []dynamicSegment) {
+func evalWithOriginal(baseEnv macro.Env, eng *macro.Engine, raw, original, label string) macro.Result {
+	origEnv := baseEnv
+	origEnv.Original = original
+	// Preserve any local/global macro variables already set during this Build pass.
+	if localVars := eng.LocalVars(); len(localVars) > 0 {
+		chatCopy := make(map[string]any, len(baseEnv.Vars.Chat)+len(localVars))
+		for k, v := range baseEnv.Vars.Chat {
+			chatCopy[k] = v
+		}
+		for k, v := range localVars {
+			chatCopy[k] = v
+		}
+		origEnv.Vars.Chat = chatCopy
+	}
+	if globalVars := eng.GlobalVars(); len(globalVars) > 0 {
+		globalCopy := make(map[string]any, len(baseEnv.Vars.Global)+len(globalVars))
+		for k, v := range baseEnv.Vars.Global {
+			globalCopy[k] = v
+		}
+		for k, v := range globalVars {
+			globalCopy[k] = v
+		}
+		origEnv.Vars.Global = globalCopy
+	}
+	return macro.New(origEnv).Eval(raw, macro.EvalOptions{Source: label})
+}
+
+func expandDefaultOriginal(baseEnv macro.Env, raw, label string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	return macro.New(baseEnv).Eval(raw, macro.EvalOptions{
+		Source:     label,
+		StaticOnly: true,
+	}).Text
+}
+
+func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, mEnv macro.Env, eng *macro.Engine, sections Sections) (string, []dynamicSegment) {
 	var segs []string
 	var dynamic []dynamicSegment
 
-	appendSeg := func(raw string, label string, flaggedEJS bool) {
-		if strings.TrimSpace(raw) == "" {
-			return
-		}
-		res := eng.Eval(raw, macro.EvalOptions{Source: label})
+	appendResult := func(res macro.Result, label string, flaggedEJS bool) {
 		if flaggedEJS || hasEJS(res.Text) {
 			if in.Render == nil {
 				slog.Debug("skipping EJS content in prefix", "source", label)
@@ -447,6 +505,13 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, eng *ma
 			segs = append(segs, res.Text)
 			sections.add(categoryForLabel(label), res.Text)
 		}
+	}
+
+	appendSeg := func(raw string, label string, flaggedEJS bool) {
+		if strings.TrimSpace(raw) == "" {
+			return
+		}
+		appendResult(eng.Eval(raw, macro.EvalOptions{Source: label}), label, flaggedEJS)
 	}
 
 	appendLore := func(rl resolvedLore) {
@@ -481,15 +546,43 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, eng *ma
 		}
 	}
 
-	appendSeg(strings.TrimSpace(builtinPrompt), "builtin", false)
-	appendSeg(in.Character.SystemPrompt, "char:system_prompt", false)
-
+	var beforeEntries []model.PresetEntry
+	presetMainIdx := -1
 	if len(in.Preset) > 0 {
-		entries := append([]model.PresetEntry(nil), in.Preset...)
-		sort.SliceStable(entries, func(i, j int) bool {
-			return entries[i].Order < entries[j].Order
+		beforeEntries = append([]model.PresetEntry(nil), in.Preset...)
+		sort.SliceStable(beforeEntries, func(i, j int) bool {
+			return beforeEntries[i].Order < beforeEntries[j].Order
 		})
-		for _, e := range entries {
+		for i, e := range beforeEntries {
+			if e.Zone != "before" || !e.Enabled {
+				continue
+			}
+			if e.Marker && e.Identifier == "chatHistory" {
+				break
+			}
+			if !e.Marker && e.Identifier == "main" && presetMainIdx < 0 {
+				presetMainIdx = i
+			}
+		}
+	}
+
+	hasCharSys := strings.TrimSpace(in.Character.SystemPrompt) != ""
+	builtinText := strings.TrimSpace(builtinPrompt)
+
+	// C14 CC V2/V3 replacement semantics:
+	// - When preset has an enabled "main" entry, Character.SystemPrompt replaces that entry
+	//   (unless ForbidOverrides is set), exposing the default main text via {{original}}.
+	// - Otherwise, Character.SystemPrompt replaces builtinPrompt, exposing builtinPrompt via {{original}}.
+	if hasCharSys && presetMainIdx < 0 {
+		origText := expandDefaultOriginal(mEnv, builtinText, "builtin")
+		res := evalWithOriginal(mEnv, eng, in.Character.SystemPrompt, origText, "char:system_prompt")
+		appendResult(res, "char:system_prompt", false)
+	} else {
+		appendSeg(builtinText, "builtin", false)
+	}
+
+	if len(beforeEntries) > 0 {
+		for i, e := range beforeEntries {
 			if e.Zone != "before" || !e.Enabled {
 				continue
 			}
@@ -517,6 +610,12 @@ func buildPrefix(in Input, buckets loreBuckets, baseMacros StaticMacros, eng *ma
 						appendLore(rl)
 					}
 				}
+				continue
+			}
+			if i == presetMainIdx && hasCharSys && !e.ForbidOverrides {
+				origText := expandDefaultOriginal(mEnv, StripPresetDirectives(e.Content), presetSource(e))
+				res := evalWithOriginal(mEnv, eng, in.Character.SystemPrompt, origText, "char:system_prompt")
+				appendResult(res, "char:system_prompt", false)
 				continue
 			}
 			appendSeg(StripPresetDirectives(e.Content), presetSource(e), e.HasEJS)
@@ -547,7 +646,7 @@ func resolveInjections(
 	lastUserConvIdx int,
 	eng *macro.Engine,
 	syncLocalVars func(),
-) (exactBefore, exactAfter, flattened []string) {
+) (exactBefore, exactAfter []string, flattened []flatInject) {
 	if len(injects) == 0 {
 		return nil, nil, nil
 	}
@@ -657,13 +756,19 @@ func resolveInjections(
 				exactBefore = append(exactBefore, text)
 			}
 		} else {
-			flattened = append(flattened, fmt.Sprintf("[%s]\n%s", roleLabel, text))
+			flattened = append(flattened, flatInject{
+				text:     fmt.Sprintf("[%s]\n%s", roleLabel, text),
+				position: "in_chat",
+				depth:    0,
+				order:    sortOrder(rl),
+				seq:      len(flattened),
+			})
 		}
 	}
 	return exactBefore, exactAfter, flattened
 }
 
-func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, flatInjects []string, eng *macro.Engine, syncLocalVars func(), sections Sections) string {
+func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix []dynamicSegment, flatInjects []flatInject, mEnv macro.Env, eng *macro.Engine, syncLocalVars func(), sections Sections) string {
 	var segs []string
 
 	appendExpanded := func(expanded string, label string, flaggedEJS bool) {
@@ -738,36 +843,82 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 		appendLore(rl)
 	}
 
-	// 2. Enabled non-marker preset entries in after zone.
+	// 2. Enabled non-marker preset entries in after zone (with C14 PostHistoryInstructions replacement).
+	hasCharPHI := strings.TrimSpace(in.Character.PostHistoryInstructions) != ""
+	phiReplaced := false
 	if len(in.Preset) > 0 {
 		entries := append([]model.PresetEntry(nil), in.Preset...)
 		sort.SliceStable(entries, func(i, j int) bool {
 			return entries[i].Order < entries[j].Order
 		})
-		for _, e := range entries {
+		presetPHIIdx := -1
+		for i, e := range entries {
 			if e.Zone != "after" || !e.Enabled || e.Marker {
 				continue
+			}
+			if (e.Identifier == "jailbreak" || e.Identifier == "postHistoryInstructions") && presetPHIIdx < 0 {
+				presetPHIIdx = i
+			}
+		}
+		for i, e := range entries {
+			if e.Zone != "after" || !e.Enabled || e.Marker {
+				continue
+			}
+			if i == presetPHIIdx && hasCharPHI {
+				phiReplaced = true
+				if !e.ForbidOverrides {
+					origText := expandDefaultOriginal(mEnv, StripPresetDirectives(e.Content), presetSource(e))
+					res := evalWithOriginal(mEnv, eng, in.Character.PostHistoryInstructions, origText, "char:post_history_instructions")
+					appendExpanded(res.Text, "char:post_history_instructions", false)
+					continue
+				}
 			}
 			appendSeg(StripPresetDirectives(e.Content), presetSource(e), e.HasEJS)
 		}
 	}
 
-	// 3. Character PostHistoryInstructions.
-	appendSeg(in.Character.PostHistoryInstructions, "char:post_history_instructions", false)
+	// 3. Character PostHistoryInstructions (when no preset jailbreak/post-history entry was replaced).
+	if !phiReplaced {
+		appendSeg(in.Character.PostHistoryInstructions, "char:post_history_instructions", false)
+	}
 
-	// 4. Flattened historical @INJECT / [GENERATE:idx] and injectPrompt entries (ordered by Order).
-	for _, s := range flatInjects {
-		if strings.TrimSpace(s) != "" {
-			segs = append(segs, s)
-			sections.add("lore", s)
+	// 4. Flattened historical @INJECT / [GENERATE:idx], injectPrompt entries, and ScriptInjects.
+	// All remain inside ④ Tail (ADR-0003) and are sorted deterministically by (positionRank, depth, order, seq).
+	type tailInject struct {
+		text     string
+		position string
+		depth    int
+		order    int
+		seq      int
+		cat      string
+	}
+	var combined []tailInject
+	for _, fi := range flatInjects {
+		if strings.TrimSpace(fi.text) == "" {
+			continue
 		}
+		combined = append(combined, tailInject{
+			text:     fi.text,
+			position: fi.position,
+			depth:    fi.depth,
+			order:    fi.order,
+			seq:      len(combined),
+			cat:      "lore",
+		})
 	}
 	if rt != nil {
-		for _, s := range rt.TailInjectPrompts() {
-			if strings.TrimSpace(s) != "" {
-				segs = append(segs, s)
-				sections.add("other", s)
+		for _, item := range rt.TailInjectItems() {
+			if strings.TrimSpace(item.Prompt) == "" {
+				continue
 			}
+			combined = append(combined, tailInject{
+				text:     item.Prompt,
+				position: item.Position,
+				depth:    item.Depth,
+				order:    item.Order,
+				seq:      len(combined),
+				cat:      "other",
+			})
 		}
 	}
 	for _, inj := range in.ScriptInjects {
@@ -778,12 +929,34 @@ func buildTail(in Input, rt *PTRuntime, buckets loreBuckets, dynamicFromPrefix [
 		if strings.TrimSpace(inj.Content) == "" {
 			continue
 		}
-		txt := fmt.Sprintf("[%s]\n%s", role, inj.Content)
-		segs = append(segs, txt)
-		sections.add("other", txt)
+		combined = append(combined, tailInject{
+			text:     fmt.Sprintf("[%s]\n%s", role, inj.Content),
+			position: inj.Position,
+			depth:    inj.Depth,
+			order:    inj.Order,
+			seq:      len(combined),
+			cat:      "other",
+		})
+	}
+	sort.SliceStable(combined, func(i, j int) bool {
+		pi, pj := injectPositionRank(combined[i].position), injectPositionRank(combined[j].position)
+		if pi != pj {
+			return pi < pj
+		}
+		if combined[i].depth != combined[j].depth {
+			return combined[i].depth < combined[j].depth
+		}
+		if combined[i].order != combined[j].order {
+			return combined[i].order < combined[j].order
+		}
+		return combined[i].seq < combined[j].seq
+	})
+	for _, item := range combined {
+		segs = append(segs, item.text)
+		sections.add(item.cat, item.text)
 	}
 
-	// 5. @@generate_after / [GENERATE:AFTER] entries at the end of ④.
+	// 5. @@generate_after / [GENERATE:AFTER] entries at the end of ④ (before skills appended in Build).
 	for _, rl := range buckets.genAfter {
 		appendLore(rl)
 	}
