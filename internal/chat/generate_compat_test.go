@@ -2,12 +2,17 @@ package chat
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
+	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
@@ -284,5 +289,444 @@ func TestGenerateCompatRawUsesChatProfile(t *testing.T) {
 	}
 	if gotTarget == nil || gotTarget.Model != "gpt-test" {
 		t.Fatalf("expected fallback to default profile model gpt-test, got %+v", gotTarget)
+	}
+}
+
+func TestGenerateCompatPlaceholdersOverridesAndInjects(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := setupChatTest(t)
+
+	lb := &model.Lorebook{Name: "PlaceholderBook"}
+	entries := []model.LoreEntry{
+		{Title: "PrefixConst", Zone: "prefix", Constant: true, Enabled: true, Order: 1, Content: "PREFIX_LORE"},
+		{Title: "TailConst", Zone: "tail", Constant: true, Enabled: true, Order: 2, Content: "TAIL_LORE"},
+		{Title: "KeywordHit", Zone: "search", Keys: []string{"amber_rune"}, Enabled: true, Order: 3, Content: "KEYWORD_LORE"},
+	}
+	if err := st.CreateLorebook(ctx, lb, entries); err != nil {
+		t.Fatalf("CreateLorebook: %v", err)
+	}
+	ch := &model.Character{
+		Name:        "Lyra",
+		Description: "CHAR_DESC",
+		Personality: "CHAR_PERS",
+		Scenario:    "CHAR_SCENARIO",
+		MesExample:  "CHAR_EXAMPLES",
+		FirstMes:    "GREETING_MSG",
+		LorebookID:  &lb.ID,
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	persona := &model.Persona{Name: "Kai", Description: "PERSONA_DESC"}
+	if err := st.CreatePersona(ctx, persona); err != nil {
+		t.Fatalf("CreatePersona: %v", err)
+	}
+	chatObj, err := svc.CreateChat(ctx, ch.ID, &persona.ID, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	// Seed extra branch messages for max_chat_history truncation check.
+	m1 := &model.Message{ChatID: chatObj.ID, ParentID: chatObj.CurrentLeafID, Role: "user", Content: "HIST_U1", Status: "committed"}
+	if err := st.AppendMessage(ctx, m1); err != nil {
+		t.Fatalf("AppendMessage m1: %v", err)
+	}
+	m2 := &model.Message{ChatID: chatObj.ID, ParentID: &m1.ID, Role: "assistant", Content: "HIST_A1", Status: "committed"}
+	if err := st.AppendMessage(ctx, m2); err != nil {
+		t.Fatalf("AppendMessage m2: %v", err)
+	}
+
+	var gotReq llm.Request
+	svc.SetRunFunc(fakeGenerateRunner(nil, &gotReq, "ok"))
+
+	ordered := []json.RawMessage{
+		json.RawMessage(`"world_info_before"`),
+		json.RawMessage(`"persona_description"`),
+		json.RawMessage(`"char_description"`),
+		json.RawMessage(`"char_personality"`),
+		json.RawMessage(`"scenario"`),
+		json.RawMessage(`"dialogue_examples"`),
+		json.RawMessage(`"world_info_after"`),
+		json.RawMessage(`"chat_history"`),
+		json.RawMessage(`"user_input"`),
+	}
+	_, err = svc.Generate(ctx, chatObj.ID, GenerateRequest{
+		Mode:           "generate",
+		UserInput:      "Touch the amber_rune",
+		OrderedPrompts: ordered,
+		MaxChatHistory: 2, // keeps HIST_U1 and HIST_A1, drops GREETING_MSG
+		Injects: []GenerateInject{
+			{Role: "system", Content: "INJ_BEFORE", Position: "before_prompt", Order: 1},
+			{Role: "system", Content: "INJ_D1", Position: "in_chat", Depth: 1, Order: 1},
+			{Role: "system", Content: "INJ_D0_B", Position: "in_chat", Depth: 0, Order: 2},
+			{Role: "system", Content: "INJ_D0_A", Position: "in_chat", Depth: 0, Order: 1},
+			{Role: "system", Content: "INJ_NONE", Position: "none", Order: 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Generate(ordered_prompts): %v", err)
+	}
+
+	var gotTexts []string
+	for _, msg := range gotReq.Messages {
+		gotTexts = append(gotTexts, msg.Role+":"+msg.Parts[0].Text)
+	}
+	wantTexts := []string{
+		"system:INJ_BEFORE",
+		"system:PREFIX_LORE\n\nKEYWORD_LORE",
+		"system:PERSONA_DESC",
+		"system:CHAR_DESC",
+		"system:CHAR_PERS",
+		"system:CHAR_SCENARIO",
+		"system:CHAR_EXAMPLES",
+		"system:TAIL_LORE",
+		"user:HIST_U1",
+		"assistant:HIST_A1",
+		"system:INJ_D1",
+		"user:Touch the amber_rune",
+		"system:INJ_D0_A",
+		"system:INJ_D0_B",
+	}
+	if !reflect.DeepEqual(gotTexts, wantTexts) {
+		t.Fatalf("ordered prompts mismatch:\n got=%#v\nwant=%#v", gotTexts, wantTexts)
+	}
+
+	// Overrides replace placeholders and ignore P1.2 fields (with_depth_entries / author_note).
+	ovWI := "OV_WI_BEFORE"
+	ovChar := "OV_CHAR"
+	withDepth := true
+	authorNote := "IGNORED_AUTHOR_NOTE"
+	_, err = svc.Generate(ctx, chatObj.ID, GenerateRequest{
+		Mode:           "generate",
+		UserInput:      "Override test",
+		OrderedPrompts: []json.RawMessage{json.RawMessage(`"world_info_before"`), json.RawMessage(`"char_description"`), json.RawMessage(`"chat_history"`), json.RawMessage(`"user_input"`)},
+		Overrides: &GenerateOverrides{
+			WorldInfoBefore: &ovWI,
+			CharDescription: &ovChar,
+			ChatHistory: &GenerateChatHistoryOverride{
+				Prompts:          []PromptMessage{{Role: "user", Content: "OV_HIST"}},
+				WithDepthEntries: &withDepth,
+				AuthorNote:       &authorNote,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Generate(overrides): %v", err)
+	}
+	var ovTexts []string
+	for _, msg := range gotReq.Messages {
+		ovTexts = append(ovTexts, msg.Role+":"+msg.Parts[0].Text)
+	}
+	wantOV := []string{
+		"system:OV_WI_BEFORE",
+		"system:OV_CHAR",
+		"user:OV_HIST",
+		"user:Override test",
+	}
+	if !reflect.DeepEqual(ovTexts, wantOV) {
+		t.Fatalf("overrides mismatch:\n got=%#v\nwant=%#v", ovTexts, wantOV)
+	}
+}
+
+func TestGenerateCompatValidationTable(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, charID := setupChatTest(t)
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	var captured llm.Request
+	svc.SetRunFunc(fakeGenerateRunner(nil, &captured, "ok"))
+
+	tinyPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte{0x89, 0x50, 0x4e, 0x47})
+	oversized := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, maxCompatImageBytes+1))
+
+	cases := []struct {
+		name    string
+		req     GenerateRequest
+		wantErr bool
+		checkFn func(t *testing.T, req llm.Request)
+	}{
+		{
+			name: "accepts valid data png image",
+			req: GenerateRequest{
+				Mode:      "raw",
+				UserInput: "look",
+				Image:     tinyPNG,
+			},
+			checkFn: func(t *testing.T, req llm.Request) {
+				t.Helper()
+				if len(req.Messages) != 1 || len(req.Messages[0].Parts) != 2 {
+					t.Fatalf("expected text+image parts, got %#v", req.Messages)
+				}
+				if req.Messages[0].Parts[1].ImageMIMEType != "image/png" || len(req.Messages[0].Parts[1].ImageData) != 4 {
+					t.Fatalf("unexpected image part: %#v", req.Messages[0].Parts[1])
+				}
+			},
+		},
+		{
+			name: "rejects http image url",
+			req: GenerateRequest{
+				Mode:      "raw",
+				UserInput: "look",
+				Image:     "http://169.254.169.254/latest/meta-data/",
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects svg data url",
+			req: GenerateRequest{
+				Mode:      "raw",
+				UserInput: "look",
+				Image:     "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects image over 10MiB",
+			req: GenerateRequest{
+				Mode:      "raw",
+				UserInput: "look",
+				Image:     oversized,
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects proxy_preset combined with apiurl",
+			req: GenerateRequest{
+				Mode:      "raw",
+				UserInput: "hi",
+				CustomAPI: &llm.CustomAPIConfig{
+					ProxyPreset: "Default",
+					APIURL:      "https://example.com/v1",
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects non-in_use preset_name combined with key",
+			req: GenerateRequest{
+				Mode:       "raw",
+				UserInput:  "hi",
+				PresetName: "OtherProfile",
+				CustomAPI: &llm.CustomAPIConfig{
+					Key: "sk-evil",
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects invalid json_schema",
+			req: GenerateRequest{
+				Mode:       "raw",
+				UserInput:  "hi",
+				JSONSchema: &GenerateJSONSchema{Name: "bad", Schema: json.RawMessage(`{broken`)},
+			},
+			wantErr: true,
+		},
+		{
+			name: "accepts valid json_schema",
+			req: GenerateRequest{
+				Mode:       "raw",
+				UserInput:  "hi",
+				JSONSchema: &GenerateJSONSchema{Name: "card", Schema: json.RawMessage(`{"type":"object"}`)},
+			},
+			checkFn: func(t *testing.T, req llm.Request) {
+				t.Helper()
+				if string(req.ResponseSchema) != `{"type":"object"}` || req.ResponseSchemaName != "card" {
+					t.Fatalf("unexpected response schema: name=%q schema=%s", req.ResponseSchemaName, req.ResponseSchema)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			captured = llm.Request{}
+			_, err := svc.Generate(ctx, chatObj.ID, tc.req)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidGenerateRequest) {
+					t.Fatalf("expected ErrInvalidGenerateRequest, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.checkFn != nil {
+				tc.checkFn(t, captured)
+			}
+		})
+	}
+}
+
+func TestGenerateStreamToolCallsAndReasoning(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, charID := setupChatTest(t)
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	var gotMaxSteps int
+	var gotToolCount int
+	var gotChoice string
+	svc.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error) {
+		gotMaxSteps = maxSteps
+		gotToolCount = len(tools)
+		gotChoice = toolChoice
+		ch := make(chan llm.Event, 5)
+		ch <- llm.Event{Kind: llm.EventReasoning, Text: "thinking...", ReasoningSignature: "sig-123"}
+		ch <- llm.Event{Kind: llm.EventText, Text: "hello "}
+		ch <- llm.Event{Kind: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "call_1", Name: "lookup", Input: json.RawMessage(`{"q":"test"}`)}}
+		ch <- llm.Event{Kind: llm.EventDone, Finish: "tool-calls"}
+		close(ch)
+		return ch, nil
+	})
+
+	evCh, err := svc.GenerateStream(ctx, chatObj.ID, GenerateRequest{
+		Mode:            "raw",
+		Stream:          true,
+		ReturnReasoning: true,
+		UserInput:       "go",
+		ToolChoice:      "auto",
+		Tools: []GenerateTool{
+			{Type: "function", Function: GenerateToolFunction{Name: "lookup", Description: "d", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("GenerateStream: %v", err)
+	}
+	if gotMaxSteps != 1 || gotToolCount != 1 || gotChoice != "auto" {
+		t.Fatalf("unexpected run args: maxSteps=%d tools=%d choice=%q", gotMaxSteps, gotToolCount, gotChoice)
+	}
+
+	var kinds []string
+	var doneRes *GenerateResult
+	for ev := range evCh {
+		kinds = append(kinds, ev.Kind)
+		if ev.Kind == "done" {
+			doneRes = ev.Result
+		}
+	}
+	wantKinds := []string{"reasoning", "text", "tool_call", "done"}
+	if !reflect.DeepEqual(kinds, wantKinds) {
+		t.Fatalf("event kinds = %v, want %v", kinds, wantKinds)
+	}
+	if doneRes == nil || doneRes.ReasoningSignature != "sig-123" || doneRes.Reasoning != "thinking..." {
+		t.Fatalf("unexpected done reasoning: %+v", doneRes)
+	}
+	if len(doneRes.ToolCalls) != 1 || doneRes.ToolCalls[0].Type != "function" || doneRes.ToolCalls[0].Function.Arguments != `{"q":"test"}` {
+		t.Fatalf("unexpected tool calls: %+v", doneRes.ToolCalls)
+	}
+}
+
+func TestFilterScriptInjectsPreservesPositionDepthOrder(t *testing.T) {
+	in := []prompt.ScriptInject{
+		{Role: "system", Content: "keep", Position: "in_chat", Depth: 2, Order: 7},
+		{Role: "invalid", Content: "drop", Position: "in_chat", Depth: 1, Order: 1},
+		{Role: "user", Content: "   ", Position: "in_chat", Depth: 1, Order: 1},
+	}
+	got := filterScriptInjects(in)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 filtered inject, got %d: %+v", len(got), got)
+	}
+	if got[0].Position != "in_chat" || got[0].Depth != 2 || got[0].Order != 7 {
+		t.Fatalf("expected position/depth/order preserved, got %+v", got[0])
+	}
+}
+
+func TestOnCommittedMVUPendingAndSkipStateExtract(t *testing.T) {
+	ctx := context.Background()
+	svc, st, db, _ := setupChatTest(t)
+
+	// Enable state extractor on default profile.
+	profs, err := st.ListProfiles(ctx)
+	if err != nil || len(profs) == 0 {
+		t.Fatalf("ListProfiles: %v", err)
+	}
+	enableExt := true
+	if err := st.UpdateProfile(ctx, profs[0].ID, store.ProfilePatch{StateExtractorEnabled: &enableExt}); err != nil {
+		t.Fatalf("UpdateProfile: %v", err)
+	}
+
+	ch := &model.Character{
+		Name:     "MVUChar",
+		FirstMes: "Start.",
+		Report:   model.ImportReport{MVU: &model.MVUReport{Signals: []string{"mvu"}}},
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	// Seed a chat state schema so state_extract would normally run.
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	parsedSchema, err := state.ParseJSON([]byte(`{"hp":100}`))
+	if err != nil {
+		t.Fatalf("ParseJSON: %v", err)
+	}
+	if err := st.SaveStateSchema(ctx, &model.StateSchema{
+		ChatID: chatObj.ID,
+		Schema: state.MergeInferred(state.Schema{}, parsedSchema),
+	}); err != nil {
+		t.Fatalf("SaveStateSchema: %v", err)
+	}
+
+	// Case 1: MVU tag outside think block, no MainPatches -> Extra.mvu.status=="pending" and skip state_extract.
+	mvuReply := "<think>plan</think>Prose.\n<UpdateVariable>hp - 5</UpdateVariable>"
+	svc.SetRunFunc(fakeGenerateRunner(nil, nil, mvuReply))
+	evCh, err := svc.Send(ctx, chatObj.ID, "hit me")
+	if err != nil {
+		t.Fatalf("Send 1: %v", err)
+	}
+	var doneMsg1 *model.Message
+	for ev := range evCh {
+		if ev.Kind == "done" {
+			doneMsg1 = ev.Message
+		}
+	}
+	if err := svc.WaitJobs(ctx, chatObj.ID); err != nil {
+		t.Fatalf("WaitJobs 1: %v", err)
+	}
+	if doneMsg1 == nil {
+		t.Fatal("expected done message 1")
+	}
+	gotMsg1, err := st.GetMessage(ctx, doneMsg1.ID)
+	if err != nil {
+		t.Fatalf("GetMessage 1: %v", err)
+	}
+	var extra1 map[string]map[string]any
+	if err := json.Unmarshal([]byte(gotMsg1.Extra), &extra1); err != nil {
+		t.Fatalf("unmarshal extra1 %s: %v", gotMsg1.Extra, err)
+	}
+	if extra1["mvu"]["status"] != "pending" || extra1["mvu"]["content_hash"] != sha256Hex(string(gotMsg1.Content)) {
+		t.Fatalf("unexpected mvu extra1: %+v (content=%q)", extra1, gotMsg1.Content)
+	}
+	var extractCount int64
+	db.Model(&model.AgentRun{}).Where("chat_id = ? AND kind = ?", chatObj.ID, "state_extract").Count(&extractCount)
+	if extractCount != 0 {
+		t.Fatalf("expected 0 state_extract runs when MVU is pending, got %d", extractCount)
+	}
+
+	// Case 2: MVU tag ONLY inside <think> block -> NOT marked pending.
+	thinkOnlyReply := "<think>consider <UpdateVariable>foo</UpdateVariable></think>Normal prose."
+	svc.SetRunFunc(fakeGenerateRunner(nil, nil, thinkOnlyReply))
+	evCh, err = svc.Send(ctx, chatObj.ID, "just think")
+	if err != nil {
+		t.Fatalf("Send 2: %v", err)
+	}
+	var doneMsg2 *model.Message
+	for ev := range evCh {
+		if ev.Kind == "done" {
+			doneMsg2 = ev.Message
+		}
+	}
+	if err := svc.WaitJobs(ctx, chatObj.ID); err != nil {
+		t.Fatalf("WaitJobs 2: %v", err)
+	}
+	gotMsg2, _ := st.GetMessage(ctx, doneMsg2.ID)
+	if strings.Contains(string(gotMsg2.Extra), `"pending"`) {
+		t.Fatalf("did not expect pending status for tag inside <think>, got extra=%s", gotMsg2.Extra)
 	}
 }

@@ -4,6 +4,7 @@ package llm
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,24 +76,38 @@ type ToolEvents struct {
 
 // Event represents one chunk, tool event, step boundary, or terminal status from a streaming LLM call.
 type Event struct {
-	Kind         EventKind
-	Step         int
-	Text         string
-	HadToolCalls bool             // populated when Kind == EventStepEnd
-	ToolCall     *ToolCall        // populated when Kind == EventToolCall
-	ToolResult   *ToolResult      // populated when Kind == EventToolResult
-	Usage        model.TokenUsage // populated when Kind == EventStepEnd or Kind == EventDone
-	Finish       string           // populated only when Kind == EventDone
-	Err          error            // populated only when Kind == EventError
+	Kind               EventKind
+	Step               int
+	Text               string
+	ReasoningSignature string           // populated when Kind == EventReasoning and provider supplies a signature
+	HadToolCalls       bool             // populated when Kind == EventStepEnd
+	ToolCall           *ToolCall        // populated when Kind == EventToolCall
+	ToolResult         *ToolResult      // populated when Kind == EventToolResult
+	Usage              model.TokenUsage // populated when Kind == EventStepEnd or Kind == EventDone
+	Finish             string           // populated only when Kind == EventDone
+	Err                error            // populated only when Kind == EventError
 }
 
 // Part is a single content element within a Message. Each Part carries either
-// text, a ToolCall, or a ToolResult.
+// text, decoded image bytes, a ToolCall, or a ToolResult.
 type Part struct {
-	Text       string
-	CacheBreak bool
-	ToolCall   *ToolCall
-	ToolResult *ToolResult
+	Text          string
+	ImageMIMEType string // allowed: image/png, image/jpeg, image/webp, image/gif
+	ImageData     []byte // raw decoded bytes from a data: URL; never fetched from external URLs
+	CacheBreak    bool
+	ToolCall      *ToolCall
+	ToolResult    *ToolResult
+}
+
+// SamplingOverrides applies optional per-request sampling parameters over target defaults.
+type SamplingOverrides struct {
+	Temperature      *float64
+	TopP             *float64
+	TopK             *int
+	MaxTokens        *int
+	FrequencyPenalty *float64
+	PresencePenalty  *float64
+	StopSequences    []string
 }
 
 // Message is one turn in a Request. The first message is expected to have Role == "system".
@@ -101,9 +116,15 @@ type Message struct {
 	Parts []Part
 }
 
-// Request carries the ordered messages sent to a provider.
+// Request carries the ordered messages and optional per-request overrides sent to a provider.
 type Request struct {
-	Messages []Message
+	Messages           []Message
+	ResponseSchema     json.RawMessage
+	ResponseSchemaName string
+	Sampling           *SamplingOverrides
+	CustomModel        provider.LanguageModel
+	CustomProviderOpts map[string]any
+	CustomSecrets      []string
 }
 
 // Tool defines an executable tool passed to Run.
@@ -124,7 +145,7 @@ func Stream(ctx context.Context, target *Target, req Request) (<-chan Event, err
 // The caller controls timeouts and cancellation via ctx (never via goai.WithTimeout).
 // The returned channel closes after emitting a terminal EventDone or EventError.
 func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxSteps int, toolChoice string) (<-chan Event, error) {
-	if target == nil {
+	if target == nil && req.CustomModel == nil {
 		return nil, errors.New("llm: target is nil")
 	}
 	if maxSteps < 1 {
@@ -136,13 +157,42 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 		return nil, err
 	}
 
-	secrets := target.SecretValues()
-	langModel, providerOpts, enablePromptCaching, err := buildModel(ctx, target, systemParts)
-	if err != nil {
-		return nil, SanitizeError(err, secrets...)
+	var secrets []string
+	if target != nil {
+		secrets = append(secrets, target.SecretValues()...)
+	}
+	if len(req.CustomSecrets) > 0 {
+		secrets = append(secrets, req.CustomSecrets...)
 	}
 
-	opts := make([]goai.Option, 0, 14)
+	var langModel provider.LanguageModel
+	var providerOpts map[string]any
+	var enablePromptCaching bool
+	if req.CustomModel != nil {
+		langModel = req.CustomModel
+		providerOpts = req.CustomProviderOpts
+	} else {
+		langModel, providerOpts, enablePromptCaching, err = buildModel(ctx, target, systemParts)
+		if err != nil {
+			return nil, SanitizeError(err, secrets...)
+		}
+	}
+
+	if len(req.ResponseSchema) > 0 {
+		if !json.Valid(req.ResponseSchema) {
+			return nil, errors.New("llm: invalid response schema JSON")
+		}
+		params := buildDirectGenerateParams(target, req, systemParts, convMsgs, providerOpts, enablePromptCaching, tools, toolChoice)
+		sr, err := langModel.DoStream(ctx, params)
+		if err != nil {
+			return nil, SanitizeError(err, secrets...)
+		}
+		out := make(chan Event, 64)
+		go forwardProviderStream(ctx, sr.Stream, secrets, out)
+		return out, nil
+	}
+
+	opts := make([]goai.Option, 0, 20)
 	if sysText := joinSystemParts(systemParts); sysText != "" {
 		opts = append(opts, goai.WithSystem(sysText))
 	}
@@ -161,11 +211,16 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 	if len(tools) > 0 {
 		goaiTools := make([]goai.Tool, len(tools))
 		for i, t := range tools {
+			execFn := t.Execute
+			if maxSteps == 1 {
+				// Single-step tool passthrough: never execute tools server-side.
+				execFn = nil
+			}
 			goaiTools[i] = goai.Tool{
 				Name:        t.Name,
 				Description: t.Description,
 				InputSchema: t.Schema,
-				Execute:     t.Execute,
+				Execute:     execFn,
 			}
 		}
 		opts = append(opts, goai.WithTools(goaiTools...), goai.WithMaxSteps(maxSteps))
@@ -196,6 +251,7 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 		}
 	}
 	opts = append(opts, targetParams(target)...)
+	opts = append(opts, samplingParams(req.Sampling)...)
 
 	ts, err := goai.StreamText(ctx, langModel, opts...)
 	if err != nil {
@@ -279,8 +335,11 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 				}
 			}
 		case provider.ChunkReasoning:
-			if !sendEvent(ctx, out, Event{Kind: EventReasoning, Step: currentStep, Text: chunk.Text}) {
-				return
+			sig := reasoningSignatureFromMetadata(chunk.Metadata)
+			if chunk.Text != "" || sig != "" {
+				if !sendEvent(ctx, out, Event{Kind: EventReasoning, Step: currentStep, Text: chunk.Text, ReasoningSignature: sig}) {
+					return
+				}
 			}
 		case provider.ChunkToolCall:
 			stepToolCalls++
@@ -332,6 +391,179 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 	})
 }
 
+func reasoningSignatureFromMetadata(meta map[string]any) string {
+	if meta == nil {
+		return ""
+	}
+	if sig, ok := meta["signature"].(string); ok && sig != "" {
+		return sig
+	}
+	if sig, ok := meta["thoughtSignature"].(string); ok && sig != "" {
+		return sig
+	}
+	return ""
+}
+
+func forwardProviderStream(ctx context.Context, stream <-chan provider.StreamChunk, secrets []string, out chan<- Event) {
+	defer close(out)
+
+	const currentStep = 1
+	var stepText strings.Builder
+	var stepToolCalls int
+	var totalUsage model.TokenUsage
+	var finishReason string
+	splitter := NewThinkSplitter()
+
+	for chunk := range stream {
+		switch chunk.Type {
+		case provider.ChunkText:
+			vis, reas := splitter.Feed(chunk.Text)
+			if reas != "" {
+				if !sendEvent(ctx, out, Event{Kind: EventReasoning, Step: currentStep, Text: reas}) {
+					return
+				}
+			}
+			if vis != "" {
+				stepText.WriteString(vis)
+				if !sendEvent(ctx, out, Event{Kind: EventText, Step: currentStep, Text: vis}) {
+					return
+				}
+			}
+		case provider.ChunkReasoning:
+			sig := reasoningSignatureFromMetadata(chunk.Metadata)
+			if chunk.Text != "" || sig != "" {
+				if !sendEvent(ctx, out, Event{Kind: EventReasoning, Step: currentStep, Text: chunk.Text, ReasoningSignature: sig}) {
+					return
+				}
+			}
+		case provider.ChunkToolCall:
+			stepToolCalls++
+			tc := &ToolCall{
+				ID:    chunk.ToolCallID,
+				Name:  chunk.ToolName,
+				Input: json.RawMessage(chunk.ToolInput),
+			}
+			if !sendEvent(ctx, out, Event{Kind: EventToolCall, Step: currentStep, ToolCall: tc}) {
+				return
+			}
+		case provider.ChunkError:
+			if chunk.Error != nil {
+				sendEvent(ctx, out, Event{Kind: EventError, Err: SanitizeError(chunk.Error, secrets...)})
+				return
+			}
+		case provider.ChunkFinish:
+			totalUsage = mapUsage(chunk.Usage)
+			finishReason = string(chunk.FinishReason)
+		}
+	}
+
+	if remText, remReason := splitter.Flush(); remText != "" || remReason != "" {
+		if remReason != "" {
+			if !sendEvent(ctx, out, Event{Kind: EventReasoning, Step: currentStep, Text: remReason}) {
+				return
+			}
+		}
+		if remText != "" {
+			stepText.WriteString(remText)
+			if !sendEvent(ctx, out, Event{Kind: EventText, Step: currentStep, Text: remText}) {
+				return
+			}
+		}
+	}
+
+	if !sendEvent(ctx, out, Event{
+		Kind:         EventStepEnd,
+		Step:         currentStep,
+		HadToolCalls: stepToolCalls > 0,
+		Text:         stepText.String(),
+		Usage:        totalUsage,
+	}) {
+		return
+	}
+
+	sendEvent(ctx, out, Event{
+		Kind:   EventDone,
+		Usage:  totalUsage,
+		Finish: finishReason,
+	})
+}
+
+func buildDirectGenerateParams(
+	target *Target,
+	req Request,
+	systemParts []Part,
+	convMsgs []provider.Message,
+	providerOpts map[string]any,
+	enablePromptCaching bool,
+	tools []Tool,
+	toolChoice string,
+) provider.GenerateParams {
+	params := provider.GenerateParams{
+		System:          joinSystemParts(systemParts),
+		Messages:        convMsgs,
+		ProviderOptions: providerOpts,
+		PromptCaching:   enablePromptCaching,
+		ResponseFormat: &provider.ResponseFormat{
+			Name:   cmp.Or(strings.TrimSpace(req.ResponseSchemaName), "response"),
+			Schema: req.ResponseSchema,
+		},
+	}
+	if len(tools) > 0 {
+		defs := make([]provider.ToolDefinition, len(tools))
+		for i, t := range tools {
+			defs[i] = provider.ToolDefinition{
+				Name:        t.Name,
+				Description: t.Description,
+				InputSchema: t.Schema,
+			}
+		}
+		params.Tools = defs
+		if toolChoice != "" {
+			params.ToolChoice = toolChoice
+		}
+	}
+	if target != nil {
+		params.Temperature = target.Temperature
+		params.TopP = target.TopP
+		if target.MaxOutputTokens != nil && *target.MaxOutputTokens > 0 {
+			params.MaxOutputTokens = *target.MaxOutputTokens
+		}
+	}
+	if s := req.Sampling; s != nil {
+		if s.Temperature != nil {
+			params.Temperature = s.Temperature
+		}
+		if s.TopP != nil {
+			params.TopP = s.TopP
+		}
+		if s.TopK != nil {
+			params.TopK = s.TopK
+		}
+		if s.MaxTokens != nil && *s.MaxTokens > 0 {
+			params.MaxOutputTokens = *s.MaxTokens
+		}
+		if s.FrequencyPenalty != nil {
+			params.FrequencyPenalty = s.FrequencyPenalty
+		}
+		if s.PresencePenalty != nil {
+			params.PresencePenalty = s.PresencePenalty
+		}
+		if len(s.StopSequences) > 0 {
+			params.StopSequences = s.StopSequences
+		}
+	}
+	return params
+}
+
+func isAllowedImageMIME(mime string) bool {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
+
 func sendEvent(ctx context.Context, out chan<- Event, ev Event) bool {
 	select {
 	case out <- ev:
@@ -376,15 +608,35 @@ func splitRequestMessages(msgs []Message) (systemParts []Part, convMsgs []provid
 						pp.CacheControl = "ephemeral"
 					}
 					parts = append(parts, pp)
-				case p.Text != "":
-					pp := provider.Part{
-						Type: provider.PartText,
-						Text: p.Text,
+				default:
+					if p.Text != "" {
+						pp := provider.Part{
+							Type: provider.PartText,
+							Text: p.Text,
+						}
+						if p.CacheBreak {
+							pp.CacheControl = "ephemeral"
+						}
+						parts = append(parts, pp)
 					}
-					if p.CacheBreak {
-						pp.CacheControl = "ephemeral"
+					if p.ImageMIMEType != "" || len(p.ImageData) > 0 {
+						if !isAllowedImageMIME(p.ImageMIMEType) {
+							return nil, nil, fmt.Errorf("llm: unsupported image mime type %q", p.ImageMIMEType)
+						}
+						if len(p.ImageData) == 0 {
+							return nil, nil, errors.New("llm: image part has empty data")
+						}
+						mime := strings.ToLower(strings.TrimSpace(p.ImageMIMEType))
+						pp := provider.Part{
+							Type:      provider.PartImage,
+							MediaType: mime,
+							URL:       "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(p.ImageData),
+						}
+						if p.CacheBreak {
+							pp.CacheControl = "ephemeral"
+						}
+						parts = append(parts, pp)
 					}
-					parts = append(parts, pp)
 				}
 			}
 			if len(parts) > 0 {
@@ -710,6 +962,35 @@ func targetParams(target *Target) []goai.Option {
 	}
 	if target.MaxOutputTokens != nil && *target.MaxOutputTokens > 0 {
 		opts = append(opts, goai.WithMaxOutputTokens(*target.MaxOutputTokens))
+	}
+	return opts
+}
+
+func samplingParams(s *SamplingOverrides) []goai.Option {
+	if s == nil {
+		return nil
+	}
+	var opts []goai.Option
+	if s.Temperature != nil {
+		opts = append(opts, goai.WithTemperature(*s.Temperature))
+	}
+	if s.TopP != nil {
+		opts = append(opts, goai.WithTopP(*s.TopP))
+	}
+	if s.TopK != nil {
+		opts = append(opts, goai.WithTopK(*s.TopK))
+	}
+	if s.MaxTokens != nil && *s.MaxTokens > 0 {
+		opts = append(opts, goai.WithMaxOutputTokens(*s.MaxTokens))
+	}
+	if s.FrequencyPenalty != nil {
+		opts = append(opts, goai.WithFrequencyPenalty(*s.FrequencyPenalty))
+	}
+	if s.PresencePenalty != nil {
+		opts = append(opts, goai.WithPresencePenalty(*s.PresencePenalty))
+	}
+	if len(s.StopSequences) > 0 {
+		opts = append(opts, goai.WithStopSequences(s.StopSequences...))
 	}
 	return opts
 }
