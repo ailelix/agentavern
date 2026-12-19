@@ -77,7 +77,7 @@ func (im *Importer) ImportFile(ctx context.Context, filename string, data []byte
 }
 
 func detectKind(data []byte) (Kind, error) {
-	if bytes.HasPrefix(data, pngMagic) {
+	if bytes.HasPrefix(data, pngMagic) || st.IsCHARX(data) {
 		return KindCard, nil
 	}
 	trimmed := bytes.TrimSpace(data)
@@ -161,10 +161,12 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 	}
 
 	var rb reportBuilder
+	rb.addWarnings(card.Warnings...)
 
 	// Build embedded lorebook entries if present.
 	var lbModel *model.Lorebook
 	var loreEntries []model.LoreEntry
+	hasOutlet := false
 	if card.CharacterBook != nil {
 		lbModel = &model.Lorebook{
 			Name:    card.CharacterBook.Name,
@@ -174,6 +176,7 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 		for _, e := range card.CharacterBook.Entries {
 			zone := st.ZoneOf(e)
 			if e.Constant && e.Position == 7 {
+				hasOutlet = true
 				rb.addWarning(fmt.Sprintf("世界书条目 %q 使用了 outlet 位置 (7)，已归类为 search", e.Title))
 			}
 			loreEntries = append(loreEntries, model.LoreEntry{
@@ -193,12 +196,14 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 	}
 
 	// Optional depth_prompt extension turns into a constant tail lore entry.
+	hasDepthPrompt := false
 	if rawDP, ok := card.Extensions["depth_prompt"]; ok && len(bytes.TrimSpace(rawDP)) > 0 {
 		var dp struct {
 			Depth  int    `json:"depth"`
 			Prompt string `json:"prompt"`
 		}
 		if err := json.Unmarshal(rawDP, &dp); err == nil && strings.TrimSpace(dp.Prompt) != "" {
+			hasDepthPrompt = true
 			if lbModel == nil {
 				lbModel = &model.Lorebook{
 					Name:    card.Name,
@@ -218,11 +223,15 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 
 	// Parse character-scoped regex scripts.
 	var regexModels []model.RegexScript
+	hasCardRegex := false
+	droppedCardRegex := 0
 	if rawRegex, ok := card.Extensions["regex_scripts"]; ok && len(bytes.TrimSpace(rawRegex)) > 0 && string(bytes.TrimSpace(rawRegex)) != "null" {
+		hasCardRegex = true
 		res, err := st.ParseRegexScripts(rawRegex)
 		if err != nil {
 			return nil, fmt.Errorf("card regex_scripts: %w", err)
 		}
+		droppedCardRegex = len(res.Dropped)
 		rb.report.DroppedRegex = append(rb.report.DroppedRegex, res.Dropped...)
 		rb.addWarnings(res.Warnings...)
 		regexModels = toModelRegexScripts("character", 0, res.Scripts)
@@ -278,9 +287,54 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 		rb.addMacroHits(hits...)
 	}
 
-	// Save PNG avatar into assets store.
+	// Save PNG avatar and any extracted CHARX assets into assets store.
 	var avatarPath string
-	if len(card.Avatar) > 0 && im.assets != nil {
+	var assetsJSON model.LongText
+	savedAssetCount := 0
+	missingEmbedCount := 0
+	if len(card.Assets) > 0 {
+		avatarIdx := pickAvatarAssetIndex(card.Assets)
+		manifest := make([]persistedCardAsset, 0, len(card.Assets))
+		for i, a := range card.Assets {
+			entry := persistedCardAsset{
+				Type: a.Type,
+				Name: a.Name,
+				URI:  a.URI,
+				Ext:  a.Ext,
+			}
+			if len(a.Data) > 0 && im.assets != nil {
+				ext := sanitizeAssetExt(a.Ext)
+				if i == avatarIdx {
+					if ext == "" {
+						ext = "png"
+					}
+					p, saveErr := im.assets.Save("avatars", a.Data, ext)
+					if saveErr != nil {
+						return nil, fmt.Errorf("save charx avatar: %w", saveErr)
+					}
+					avatarPath = p
+					entry.LocalPath = p
+				} else {
+					if ext == "" {
+						ext = "bin"
+					}
+					p, saveErr := im.assets.Save("card_assets", a.Data, ext)
+					if saveErr != nil {
+						return nil, fmt.Errorf("save charx asset %q: %w", a.Name, saveErr)
+					}
+					entry.LocalPath = p
+				}
+				savedAssetCount++
+			} else if isEmbeddedURI(a.URI) {
+				missingEmbedCount++
+			}
+			manifest = append(manifest, entry)
+		}
+		if b, marshalErr := json.Marshal(manifest); marshalErr == nil {
+			assetsJSON = model.LongText(b)
+		}
+	}
+	if avatarPath == "" && len(card.Avatar) > 0 && im.assets != nil {
 		avatarPath, err = im.assets.Save("avatars", card.Avatar, "png")
 		if err != nil {
 			return nil, fmt.Errorf("save avatar: %w", err)
@@ -291,6 +345,8 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 		rb.report.PromptTemplate = ptRep
 		rb.addWarnings(ptWarns...)
 	}
+
+	appendCardFieldStatuses(&rb, card, loreEntries, avatarPath, savedAssetCount, missingEmbedCount, hasOutlet, hasDepthPrompt, hasCardRegex, droppedCardRegex, regexModels)
 
 	report := rb.build()
 	if lbModel != nil {
@@ -311,6 +367,15 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 		Tags:                    card.Tags,
 		AvatarPath:              avatarPath,
 		SourceFormat:            card.SourceFormat,
+		SpecVersion:             card.SpecVersion,
+		Nickname:                card.Nickname,
+		Creator:                 card.Creator,
+		CharacterVersion:        card.CharacterVersion,
+		GroupOnlyGreetings:      card.GroupOnlyGreetings,
+		SourceURLs:              card.SourceURLs,
+		AssetsJSON:              assetsJSON,
+		CreationDate:            card.CreationDate,
+		ModificationDate:        card.ModificationDate,
 		RawJSON:                 model.LongText(card.Raw),
 		FooterWidget:            mvuRes.FooterWidget,
 		Report:                  report,
@@ -361,15 +426,19 @@ func (im *Importer) importPreset(ctx context.Context, filename string, data []by
 			rb.addWarning(fmt.Sprintf("预设条目 %q 原为 assistant 角色（预填充），已保留文本但不作为预填充发送", e.Name))
 		}
 		entryModels[i] = model.PresetEntry{
-			Identifier:   e.Identifier,
-			Name:         e.Name,
-			Content:      e.Content,
-			Enabled:      e.Enabled,
-			Marker:       e.Marker,
-			Order:        e.Order,
-			Zone:         e.Zone,
-			OriginalRole: e.OriginalRole,
-			HasEJS:       e.HasEJS,
+			Identifier:        e.Identifier,
+			Name:              e.Name,
+			Content:           e.Content,
+			Enabled:           e.Enabled,
+			Marker:            e.Marker,
+			Order:             e.Order,
+			Zone:              e.Zone,
+			OriginalRole:      e.OriginalRole,
+			HasEJS:            e.HasEJS,
+			InjectionDepth:    e.InjectionDepth,
+			InjectionOrder:    e.InjectionOrder,
+			InjectionTriggers: e.InjectionTriggers,
+			ForbidOverrides:   e.ForbidOverrides,
 		}
 	}
 
@@ -378,6 +447,7 @@ func (im *Importer) importPreset(ctx context.Context, filename string, data []by
 		rb.report.PromptTemplate = ptRep
 		rb.addWarnings(ptWarns...)
 	}
+	appendPresetFieldStatuses(&rb, p.Raw, entryModels, regexModels, p.DroppedRegex, p.SkippedMarkers)
 	report := rb.build()
 
 	presetModel := &model.Preset{
@@ -410,9 +480,11 @@ func (im *Importer) importLorebook(ctx context.Context, filename string, data []
 
 	var rb reportBuilder
 	entryModels := make([]model.LoreEntry, len(book.Entries))
+	hasOutlet := false
 	for i, e := range book.Entries {
 		zone := st.ZoneOf(e)
 		if e.Constant && e.Position == 7 {
+			hasOutlet = true
 			rb.addWarning(fmt.Sprintf("世界书条目 %q 使用了 outlet 位置 (7)，已归类为 search", e.Title))
 		}
 		out, hasEJS, hits := ProcessTextMacros("世界书:"+e.Title, e.Content)
@@ -437,6 +509,7 @@ func (im *Importer) importLorebook(ctx context.Context, filename string, data []
 		rb.report.PromptTemplate = ptRep
 		rb.addWarnings(ptWarns...)
 	}
+	appendLorebookFieldStatuses(&rb, entryModels, hasOutlet)
 	report := rb.build()
 	lbModel := &model.Lorebook{
 		Name:    name,
@@ -469,11 +542,326 @@ func (im *Importer) importRegex(ctx context.Context, data []byte) (*Result, erro
 		return nil, fmt.Errorf("persist global regex scripts: %w", err)
 	}
 
+	appendRegexFieldStatuses(&rb, regexModels, res.Dropped)
 	return &Result{
 		Kind:   KindRegex,
 		ID:     0,
 		Report: rb.build(),
 	}, nil
+}
+
+type persistedCardAsset struct {
+	Type      string `json:"type"`
+	Name      string `json:"name"`
+	URI       string `json:"uri"`
+	Ext       string `json:"ext"`
+	LocalPath string `json:"local_path,omitempty"`
+}
+
+func pickAvatarAssetIndex(assets []st.CardAsset) int {
+	firstIcon := -1
+	for i, a := range assets {
+		if len(a.Data) == 0 || !strings.EqualFold(a.Type, "icon") {
+			continue
+		}
+		if strings.EqualFold(a.Name, "main") {
+			return i
+		}
+		if firstIcon < 0 {
+			firstIcon = i
+		}
+	}
+	return firstIcon
+}
+
+func isEmbeddedURI(uri string) bool {
+	lower := strings.ToLower(uri)
+	return strings.HasPrefix(lower, "embeded://") || strings.HasPrefix(lower, "embedded://")
+}
+
+func sanitizeAssetExt(ext string) string {
+	ext = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ext)), ".")
+	var b strings.Builder
+	for _, r := range ext {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			if b.Len() >= 16 {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
+func addReportField(rb *reportBuilder, field, status, note string) {
+	rb.report.Fields = append(rb.report.Fields, model.FieldImportStatus{
+		Field:  field,
+		Status: status,
+		Note:   note,
+	})
+}
+
+func countLoreFlags(entries []model.LoreEntry) (hasSTConfig, hasCCV3Decorators bool) {
+	for _, e := range entries {
+		if e.STConfig == nil {
+			continue
+		}
+		hasSTConfig = true
+		if e.STConfig.Extra != nil {
+			if _, ok := e.STConfig.Extra["ccv3_decorators"]; ok {
+				hasCCV3Decorators = true
+			}
+		}
+	}
+	return hasSTConfig, hasCCV3Decorators
+}
+
+func hasRunOnEdit(scripts []model.RegexScript) bool {
+	for _, s := range scripts {
+		if s.RunOnEdit {
+			return true
+		}
+	}
+	return false
+}
+
+func appendCardFieldStatuses(
+	rb *reportBuilder,
+	card *st.Card,
+	loreEntries []model.LoreEntry,
+	avatarPath string,
+	savedAssets, missingEmbeds int,
+	hasOutlet, hasDepthPrompt, hasCardRegex bool,
+	droppedRegex int,
+	regexModels []model.RegexScript,
+) {
+	for _, f := range []struct {
+		name string
+		ok   bool
+	}{
+		{"name", card.Name != ""},
+		{"description", card.Description != ""},
+		{"personality", card.Personality != ""},
+		{"scenario", card.Scenario != ""},
+		{"first_mes", card.FirstMes != ""},
+		{"alternate_greetings", len(card.AltGreetings) > 0},
+		{"mes_example", card.MesExample != ""},
+		{"system_prompt", card.SystemPrompt != ""},
+		{"post_history_instructions", card.PostHistoryInstructions != ""},
+		{"creator_notes", card.CreatorNotes != ""},
+		{"tags", len(card.Tags) > 0},
+		{"spec_version", card.SpecVersion != ""},
+		{"nickname", card.Nickname != ""},
+		{"creator", card.Creator != ""},
+		{"character_version", card.CharacterVersion != ""},
+		{"group_only_greetings", len(card.GroupOnlyGreetings) > 0},
+		{"source", len(card.SourceURLs) > 0},
+		{"creation_date", card.CreationDate != nil},
+		{"modification_date", card.ModificationDate != nil},
+	} {
+		if f.ok {
+			addReportField(rb, f.name, "imported", "")
+		}
+	}
+
+	if avatarPath != "" {
+		addReportField(rb, "avatar", "imported", "")
+	}
+	if len(card.Assets) > 0 {
+		status := "imported"
+		note := fmt.Sprintf("已解包保存 %d/%d 项资产", savedAssets, len(card.Assets))
+		if missingEmbeds > 0 || savedAssets < len(card.Assets) {
+			status = "runtime-partial"
+			if missingEmbeds > 0 {
+				note = fmt.Sprintf("已解包保存 %d/%d 项资产，%d 项内嵌资产缺失", savedAssets, len(card.Assets), missingEmbeds)
+			} else {
+				note = fmt.Sprintf("已保存 %d/%d 项资产（其余为外部/引用 URI，清单已留存）", savedAssets, len(card.Assets))
+			}
+		}
+		addReportField(rb, "assets", status, note)
+	}
+
+	if card.CharacterBook != nil {
+		addReportField(rb, "character_book", "imported", "")
+	}
+	hasSTCfg, hasCCV3Dec := countLoreFlags(loreEntries)
+	if hasSTCfg {
+		addReportField(rb, "lorebook.st_config", "unsupported", "ST 世界书扩展条件已无损保存，P1.2 排除不接入运行时激活")
+	}
+	if hasCCV3Dec {
+		addReportField(rb, "lorebook.ccv3_decorators", "unsupported", "CCV3 @@ 装饰器已无损记录至 STConfig.Extra.ccv3_decorators，正文 @@ 行未剥离且未接入关键词引擎")
+	}
+	if hasOutlet {
+		addReportField(rb, "lorebook.outlet", "transformed", "outlet 位置 (7) 已归类为 search")
+	}
+	if hasDepthPrompt {
+		addReportField(rb, "extensions.depth_prompt", "transformed", "已转换为常驻 tail 世界书条目")
+	}
+	if hasCardRegex {
+		if droppedRegex > 0 {
+			addReportField(rb, "extensions.regex_scripts", "runtime-partial", fmt.Sprintf("按 ADR-0003 丢弃 %d 条提示词侧 minDepth > 0 正则", droppedRegex))
+		} else {
+			addReportField(rb, "extensions.regex_scripts", "imported", "")
+		}
+		if hasRunOnEdit(regexModels) {
+			addReportField(rb, "extensions.regex_scripts.runOnEdit", "runtime-partial", "已保存用于往返，不执行破坏性编辑正则")
+		}
+	}
+	if rb.report.MVU != nil {
+		addReportField(rb, "mvu", "transformed", "已转换为状态模板与角色脚本")
+	}
+	if rb.report.PromptTemplate != nil {
+		addReportField(rb, "prompt_template", "runtime-partial", "PT 特性部分支持，详见 prompt_template 报告")
+	}
+	if len(rb.report.UnsupportedMacros) > 0 {
+		addReportField(rb, "unsupported_macros", "unsupported", fmt.Sprintf("检测到 %d 处未支持宏，详见 unsupported_macros", len(rb.report.UnsupportedMacros)))
+	}
+}
+
+var presetSamplingKeys = []string{
+	"temperature",
+	"top_p",
+	"top_k",
+	"min_p",
+	"top_a",
+	"repetition_penalty",
+	"frequency_penalty",
+	"presence_penalty",
+	"openai_max_context",
+	"openai_max_tokens",
+	"seed",
+	"n",
+	"stream_openai",
+	"max_context_unlocked",
+}
+
+var presetUtilityAndUnsupportedKeys = []string{
+	"new_chat_prompt",
+	"new_group_chat_prompt",
+	"new_example_chat_prompt",
+	"continue_nudge_prompt",
+	"impersonation_prompt",
+	"wi_format",
+	"scenario_format",
+	"personality_format",
+	"group_nudge_prompt",
+	"assistant_prefill",
+	"assistant_impersonation",
+	"wrap_in_quotes",
+	"squash_system_messages",
+	"names_behavior",
+	"continue_prefill",
+	"continue_postfix",
+}
+
+func appendPresetFieldStatuses(
+	rb *reportBuilder,
+	raw []byte,
+	entries []model.PresetEntry,
+	regexModels []model.RegexScript,
+	droppedRegex, skippedMarkers []string,
+) {
+	addReportField(rb, "prompts", "imported", "")
+	addReportField(rb, "prompt_order", "imported", "")
+	addReportField(rb, "raw_json", "imported", "完整预设 JSON（含采样参数与 utility prompt）已留存至 Preset.RawJSON")
+
+	var hasDepth, hasOrder, hasTriggers, hasForbid bool
+	for _, e := range entries {
+		if e.InjectionDepth != nil {
+			hasDepth = true
+		}
+		if e.InjectionOrder != nil {
+			hasOrder = true
+		}
+		if len(e.InjectionTriggers) > 0 {
+			hasTriggers = true
+		}
+		if e.ForbidOverrides {
+			hasForbid = true
+		}
+	}
+	if hasDepth {
+		addReportField(rb, "prompts.injection_depth", "runtime-partial", "已落库；主聊天按 ADR-0003 压平至 Tail，单次 generate 可定位")
+	}
+	if hasOrder {
+		addReportField(rb, "prompts.injection_order", "imported", "")
+	}
+	if hasTriggers {
+		addReportField(rb, "prompts.injection_trigger", "runtime-partial", "已落库；主聊天前缀条目不按 trigger 过滤以保持 KV cache 稳定")
+	}
+	if hasForbid {
+		addReportField(rb, "prompts.forbid_overrides", "imported", "")
+	}
+	if len(rb.report.AssistantEntries) > 0 {
+		addReportField(rb, "prompts.role_assistant", "transformed", "assistant 预填充条目已保留文本，不作为预填充发送")
+	}
+	if len(skippedMarkers) > 0 {
+		addReportField(rb, "skipped_markers", "unsupported", fmt.Sprintf("跳过 %d 个未知标记", len(skippedMarkers)))
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err == nil {
+		for _, k := range presetSamplingKeys {
+			if v, ok := top[k]; ok && len(bytes.TrimSpace(v)) > 0 && string(bytes.TrimSpace(v)) != "null" {
+				addReportField(rb, k, "transformed", "已留存至 Preset.RawJSON；实际采样由 ModelProfile 控制")
+			}
+		}
+		for _, k := range presetUtilityAndUnsupportedKeys {
+			if v, ok := top[k]; ok && len(bytes.TrimSpace(v)) > 0 && string(bytes.TrimSpace(v)) != "null" {
+				addReportField(rb, k, "unsupported", "已留存至 Preset.RawJSON，提示词构建未自动应用")
+			}
+		}
+	}
+
+	if len(regexModels) > 0 || len(droppedRegex) > 0 {
+		if len(droppedRegex) > 0 {
+			addReportField(rb, "extensions.regex_scripts", "runtime-partial", fmt.Sprintf("按 ADR-0003 丢弃 %d 条提示词侧 minDepth > 0 正则", len(droppedRegex)))
+		} else {
+			addReportField(rb, "extensions.regex_scripts", "imported", "")
+		}
+		if hasRunOnEdit(regexModels) {
+			addReportField(rb, "extensions.regex_scripts.runOnEdit", "runtime-partial", "已保存用于往返，不执行破坏性编辑正则")
+		}
+	}
+	if rb.report.PromptTemplate != nil {
+		addReportField(rb, "prompt_template", "runtime-partial", "PT 特性部分支持，详见 prompt_template 报告")
+	}
+	if len(rb.report.UnsupportedMacros) > 0 {
+		addReportField(rb, "unsupported_macros", "unsupported", fmt.Sprintf("检测到 %d 处未支持宏", len(rb.report.UnsupportedMacros)))
+	}
+}
+
+func appendLorebookFieldStatuses(rb *reportBuilder, entries []model.LoreEntry, hasOutlet bool) {
+	addReportField(rb, "name", "imported", "")
+	addReportField(rb, "entries", "imported", "")
+	hasSTCfg, hasCCV3Dec := countLoreFlags(entries)
+	if hasSTCfg {
+		addReportField(rb, "entries.st_config", "unsupported", "ST 世界书扩展条件已无损保存，P1.2 排除不接入运行时激活")
+	}
+	if hasCCV3Dec {
+		addReportField(rb, "entries.ccv3_decorators", "unsupported", "CCV3 @@ 装饰器已无损记录至 STConfig.Extra.ccv3_decorators，正文 @@ 行未剥离且未接入关键词引擎")
+	}
+	if hasOutlet {
+		addReportField(rb, "entries.outlet", "transformed", "outlet 位置 (7) 已归类为 search")
+	}
+	if rb.report.PromptTemplate != nil {
+		addReportField(rb, "prompt_template", "runtime-partial", "PT 特性部分支持，详见 prompt_template 报告")
+	}
+	if len(rb.report.UnsupportedMacros) > 0 {
+		addReportField(rb, "unsupported_macros", "unsupported", fmt.Sprintf("检测到 %d 处未支持宏", len(rb.report.UnsupportedMacros)))
+	}
+}
+
+func appendRegexFieldStatuses(rb *reportBuilder, scripts []model.RegexScript, dropped []string) {
+	if len(dropped) > 0 {
+		addReportField(rb, "scripts", "runtime-partial", fmt.Sprintf("已导入 %d 条，按 ADR-0003 丢弃 %d 条提示词侧 minDepth > 0 正则", len(scripts), len(dropped)))
+		addReportField(rb, "minDepth", "unsupported", "提示词侧 minDepth > 0 会破坏 KV cache 前缀，已丢弃")
+	} else {
+		addReportField(rb, "scripts", "imported", "")
+	}
+	if hasRunOnEdit(scripts) {
+		addReportField(rb, "runOnEdit", "runtime-partial", "已保存用于往返，不执行破坏性编辑正则")
+	}
 }
 
 func toModelRegexScripts(scope string, ownerID uint64, in []st.RegexScript) []model.RegexScript {

@@ -19,15 +19,19 @@ type Preset struct {
 
 // PresetEntry is one ordered prompt entry from a preset.
 type PresetEntry struct {
-	Identifier   string
-	Name         string
-	Content      string
-	Enabled      bool
-	Marker       bool
-	Order        int
-	Zone         string // before | after
-	OriginalRole string
-	HasEJS       bool
+	Identifier        string
+	Name              string
+	Content           string
+	Enabled           bool
+	Marker            bool
+	Order             int
+	Zone              string // before | after
+	OriginalRole      string
+	HasEJS            bool
+	InjectionDepth    *int
+	InjectionOrder    *int
+	InjectionTriggers []string
+	ForbidOverrides   bool
 }
 
 var knownMarkers = map[string]bool{
@@ -51,12 +55,16 @@ type rawPreset struct {
 }
 
 type rawPresetPrompt struct {
-	Identifier        string `json:"identifier"`
-	Name              string `json:"name"`
-	Role              string `json:"role"`
-	Content           string `json:"content"`
-	Marker            bool   `json:"marker"`
-	InjectionPosition *int   `json:"injection_position"`
+	Identifier        string          `json:"identifier"`
+	Name              string          `json:"name"`
+	Role              string          `json:"role"`
+	Content           string          `json:"content"`
+	Marker            bool            `json:"marker"`
+	InjectionPosition *int            `json:"injection_position"`
+	InjectionDepth    *int            `json:"injection_depth"`
+	InjectionOrder    *int            `json:"injection_order"`
+	InjectionTriggers json.RawMessage `json:"injection_trigger"`
+	ForbidOverrides   bool            `json:"forbid_overrides"`
 }
 
 type rawPromptOrder struct {
@@ -115,19 +123,24 @@ func ParsePreset(data []byte) (*Preset, error) {
 		}
 
 		isMarker := p.Marker || item.Identifier == "chatHistory"
+		injTriggers := decodeStringSliceFlexible(p.InjectionTriggers)
 		if isMarker {
 			if !knownMarkers[item.Identifier] {
 				out.SkippedMarkers = append(out.SkippedMarkers, item.Identifier)
 			}
 			out.Entries = append(out.Entries, PresetEntry{
-				Identifier:   item.Identifier,
-				Name:         p.Name,
-				Content:      "",
-				Enabled:      item.Enabled,
-				Marker:       true,
-				Order:        idx,
-				Zone:         zone,
-				OriginalRole: p.Role,
+				Identifier:        item.Identifier,
+				Name:              p.Name,
+				Content:           "",
+				Enabled:           item.Enabled,
+				Marker:            true,
+				Order:             idx,
+				Zone:              zone,
+				OriginalRole:      p.Role,
+				InjectionDepth:    cloneIntPtr(p.InjectionDepth),
+				InjectionOrder:    cloneIntPtr(p.InjectionOrder),
+				InjectionTriggers: injTriggers,
+				ForbidOverrides:   p.ForbidOverrides,
 			})
 			if item.Identifier == "chatHistory" {
 				seenChatHistory = true
@@ -136,14 +149,18 @@ func ParsePreset(data []byte) (*Preset, error) {
 		}
 
 		out.Entries = append(out.Entries, PresetEntry{
-			Identifier:   item.Identifier,
-			Name:         p.Name,
-			Content:      p.Content,
-			Enabled:      item.Enabled,
-			Marker:       false,
-			Order:        idx,
-			Zone:         zone,
-			OriginalRole: p.Role,
+			Identifier:        item.Identifier,
+			Name:              p.Name,
+			Content:           p.Content,
+			Enabled:           item.Enabled,
+			Marker:            false,
+			Order:             idx,
+			Zone:              zone,
+			OriginalRole:      p.Role,
+			InjectionDepth:    cloneIntPtr(p.InjectionDepth),
+			InjectionOrder:    cloneIntPtr(p.InjectionOrder),
+			InjectionTriggers: injTriggers,
+			ForbidOverrides:   p.ForbidOverrides,
 		})
 	}
 
@@ -177,6 +194,29 @@ func selectPromptOrder(orders []rawPromptOrder) []struct {
 	}
 	if len(orders) > 0 {
 		return orders[0].Order
+	}
+	return nil
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func decodeStringSliceFlexible(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	var vals []string
+	if err := json.Unmarshal(trimmed, &vals); err == nil {
+		if len(vals) == 0 {
+			return nil
+		}
+		return vals
 	}
 	return nil
 }
