@@ -31,15 +31,23 @@ type MacroHit struct {
 	Macro    string `json:"macro"`
 }
 
+// FieldImportStatus records the import status of a single card, preset, or lorebook field.
+type FieldImportStatus struct {
+	Field  string `json:"field"`
+	Status string `json:"status"` // "imported" | "transformed" | "runtime-partial" | "unsupported"
+	Note   string `json:"note,omitempty"`
+}
+
 // ImportReport captures warnings and transformation details produced during import.
 type ImportReport struct {
-	Warnings          []string   `json:"warnings,omitempty"`
-	UnsupportedMacros []MacroHit `json:"unsupported_macros,omitempty"`
-	SkippedMarkers    []string   `json:"skipped_markers,omitempty"`
-	AssistantEntries  []string   `json:"assistant_entries,omitempty"`
-	DroppedRegex      []string   `json:"dropped_regex,omitempty"`
-	MVU               *MVUReport `json:"mvu,omitempty"`
-	PromptTemplate    *PTReport  `json:"prompt_template,omitempty"`
+	Warnings          []string            `json:"warnings,omitempty"`
+	UnsupportedMacros []MacroHit          `json:"unsupported_macros,omitempty"`
+	SkippedMarkers    []string            `json:"skipped_markers,omitempty"`
+	AssistantEntries  []string            `json:"assistant_entries,omitempty"`
+	DroppedRegex      []string            `json:"dropped_regex,omitempty"`
+	MVU               *MVUReport          `json:"mvu,omitempty"`
+	PromptTemplate    *PTReport           `json:"prompt_template,omitempty"`
+	Fields            []FieldImportStatus `json:"fields,omitempty"`
 }
 
 // PTFeature records a recognized ST-Prompt-Template feature and how AgenTavern handles it.
@@ -89,6 +97,15 @@ type Character struct {
 	FooterWidget            string       `gorm:"size:255"`
 	Report                  ImportReport `gorm:"serializer:json;type:text"`
 	UserProfileEnabled      bool
+	Nickname                string   `gorm:"size:255"`
+	Creator                 string   `gorm:"size:255"`
+	CharacterVersion        string   `gorm:"size:128"`
+	GroupOnlyGreetings      []string `gorm:"serializer:json;type:text"`
+	SourceURLs              []string `gorm:"serializer:json;type:text" json:"source,omitempty"`
+	AssetsJSON              LongText `gorm:"type:text"`
+	CreationDate            *int64
+	ModificationDate        *int64
+	SpecVersion             string `gorm:"size:32"`
 }
 
 type Lorebook struct {
@@ -173,8 +190,12 @@ type PresetEntry struct {
 	Marker       bool
 	Order        int
 	Zone         string `gorm:"size:32"` // before | after
-	OriginalRole string `gorm:"size:32"`
-	HasEJS       bool
+	OriginalRole      string `gorm:"size:32"`
+	HasEJS            bool
+	InjectionDepth    *int
+	InjectionOrder    *int
+	InjectionTriggers []string `gorm:"serializer:json;type:text"`
+	ForbidOverrides   bool     `gorm:"not null;default:false"`
 }
 
 type RegexScript struct {
@@ -283,6 +304,8 @@ type Message struct {
 	CompatVars      LongText `gorm:"type:text"`
 	StateSnapshotID *uint64
 	MemoryVersionID *uint64
+	IsHidden        bool     `gorm:"not null;default:false"`
+	Extra           LongText `gorm:"type:text"`
 }
 
 type StateSchema struct {

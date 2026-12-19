@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -82,4 +83,24 @@ func (s *Store) CreateRegexScript(ctx context.Context, script *model.RegexScript
 // DeleteRegexScript deletes a regex script by ID.
 func (s *Store) DeleteRegexScript(ctx context.Context, id uint64) error {
 	return s.db.WithContext(ctx).Delete(&model.RegexScript{}, id).Error
+}
+
+// ReplaceRegexScripts replaces all regex scripts for (scope, ownerID) inside a single transaction.
+func (s *Store) ReplaceRegexScripts(ctx context.Context, scope string, ownerID uint64, scripts []model.RegexScript) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("scope = ? AND owner_id = ?", scope, ownerID).Delete(&model.RegexScript{}).Error; err != nil {
+			return err
+		}
+		if len(scripts) == 0 {
+			return nil
+		}
+		toCreate := make([]model.RegexScript, len(scripts))
+		copy(toCreate, scripts)
+		for i := range toCreate {
+			toCreate[i].ID = 0
+			toCreate[i].Scope = scope
+			toCreate[i].OwnerID = ownerID
+		}
+		return tx.Create(&toCreate).Error
+	})
 }

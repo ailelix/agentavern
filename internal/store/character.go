@@ -83,6 +83,45 @@ func (s *Store) CreateCharacterGraph(ctx context.Context, g *CharacterGraph) err
 	})
 }
 
+// CreateCharacter inserts a standalone Character record (including all V3 metadata fields).
+func (s *Store) CreateCharacter(ctx context.Context, ch *model.Character) error {
+	if ch == nil {
+		return errors.New("character must not be nil")
+	}
+	return s.db.WithContext(ctx).Create(ch).Error
+}
+
+// FindCharacterByName returns the character matching name with the smallest ID.
+func (s *Store) FindCharacterByName(ctx context.Context, name string) (*model.Character, error) {
+	var ch model.Character
+	if err := s.db.WithContext(ctx).Where("name = ?", name).Order("id asc").First(&ch).Error; err != nil {
+		return nil, err
+	}
+	return &ch, nil
+}
+
+// ReplaceCardScripts replaces all CardScript rows for charID inside a single transaction.
+func (s *Store) ReplaceCardScripts(ctx context.Context, charID uint64, scripts []model.CardScript) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Select("id").First(&model.Character{}, charID).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("character_id = ?", charID).Delete(&model.CardScript{}).Error; err != nil {
+			return err
+		}
+		if len(scripts) == 0 {
+			return nil
+		}
+		toCreate := make([]model.CardScript, len(scripts))
+		copy(toCreate, scripts)
+		for i := range toCreate {
+			toCreate[i].ID = 0
+			toCreate[i].CharacterID = charID
+		}
+		return tx.Create(&toCreate).Error
+	})
+}
+
 // GetCharacter loads a single character by ID.
 func (s *Store) GetCharacter(ctx context.Context, id uint64) (*model.Character, error) {
 	var c model.Character

@@ -48,6 +48,48 @@ func (s *Store) GetPreset(ctx context.Context, id uint64) (*model.Preset, error)
 	return &p, nil
 }
 
+// UpdatePresetRaw replaces the authoritative RawJSON blob for presetID.
+func (s *Store) UpdatePresetRaw(ctx context.Context, presetID uint64, rawJSON model.LongText) error {
+	res := s.db.WithContext(ctx).
+		Model(&model.Preset{}).
+		Where("id = ?", presetID).
+		Update("raw_json", rawJSON)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+// RenamePreset updates the name of presetID.
+func (s *Store) RenamePreset(ctx context.Context, presetID uint64, name string) error {
+	res := s.db.WithContext(ctx).
+		Model(&model.Preset{}).
+		Where("id = ?", presetID).
+		Update("name", name)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+// FindWritingPresetByName returns the non-background preset matching name with the smallest ID.
+func (s *Store) FindWritingPresetByName(ctx context.Context, name string) (*model.Preset, error) {
+	var p model.Preset
+	if err := s.db.WithContext(ctx).
+		Where("name = ? AND (kind IS NULL OR kind != ?)", name, "background").
+		Order("id asc").
+		First(&p).Error; err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
 // ListPresetEntries returns entries for a preset ordered by prompt order then ID.
 func (s *Store) ListPresetEntries(ctx context.Context, presetID uint64) ([]model.PresetEntry, error) {
 	var entries []model.PresetEntry

@@ -65,12 +65,23 @@ func (s *Store) InvalidateBranchMemoriesFrom(ctx context.Context, chatID uint64,
 	if editIdx < 0 || editIdx >= len(branch) {
 		return false, nil
 	}
+	var invalidated bool
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var txErr error
+		invalidated, txErr = invalidateBranchMemoriesFromTx(tx, chatID, branch, editIdx)
+		return txErr
+	})
+	return invalidated, err
+}
+
+func invalidateBranchMemoriesFromTx(tx *gorm.DB, chatID uint64, branch []model.Message, editIdx int) (bool, error) {
+	if editIdx < 0 || editIdx >= len(branch) {
+		return false, nil
+	}
 
 	branchIDs := make([]uint64, len(branch))
-	branchSet := make(map[uint64]bool, len(branch))
 	for i, m := range branch {
 		branchIDs[i] = m.ID
-		branchSet[m.ID] = true
 	}
 
 	affectedIDs := make([]uint64, 0, len(branch)-editIdx)
@@ -80,76 +91,71 @@ func (s *Store) InvalidateBranchMemoriesFrom(ctx context.Context, chatID uint64,
 		affectedSet[m.ID] = true
 	}
 
-	var invalidated bool
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Find all MemoryVersions anchored on branch[editIdx:] as well as any Pending versions on branch.
-		var candidates []model.MemoryVersion
-		if err := tx.Where("chat_id = ? AND (anchor_message_id IN ? OR (anchor_message_id IN ? AND pending = ?))",
-			chatID, affectedIDs, branchIDs, true).
-			Find(&candidates).Error; err != nil {
-			return err
-		}
+	// Find all MemoryVersions anchored on branch[editIdx:] as well as any Pending versions on branch.
+	var candidates []model.MemoryVersion
+	if err := tx.Where("chat_id = ? AND (anchor_message_id IN ? OR (anchor_message_id IN ? AND pending = ?))",
+		chatID, affectedIDs, branchIDs, true).
+		Find(&candidates).Error; err != nil {
+		return false, err
+	}
 
-		// Also gather any MemoryVersionIDs directly linked on branch[editIdx:] or Pending on branch.
-		linkedToClear := make(map[uint64]bool)
-		mvIDs := make(map[uint64]bool)
-		for _, mv := range candidates {
-			mvIDs[mv.ID] = true
-			if affectedSet[mv.AnchorMessageID] || mv.Pending {
-				linkedToClear[mv.AnchorMessageID] = true
-			}
+	// Also gather any MemoryVersionIDs directly linked on branch[editIdx:] or Pending on branch.
+	linkedToClear := make(map[uint64]bool)
+	mvIDs := make(map[uint64]bool)
+	for _, mv := range candidates {
+		mvIDs[mv.ID] = true
+		if affectedSet[mv.AnchorMessageID] || mv.Pending {
+			linkedToClear[mv.AnchorMessageID] = true
 		}
-		for _, m := range branch[editIdx:] {
-			if m.MemoryVersionID != nil {
-				linkedToClear[m.ID] = true
-				mvIDs[*m.MemoryVersionID] = true
-			}
+	}
+	for _, m := range branch[editIdx:] {
+		if m.MemoryVersionID != nil {
+			linkedToClear[m.ID] = true
+			mvIDs[*m.MemoryVersionID] = true
 		}
-		for _, m := range branch[:editIdx] {
-			if m.MemoryVersionID != nil && mvIDs[*m.MemoryVersionID] {
-				linkedToClear[m.ID] = true
-			}
+	}
+	for _, m := range branch[:editIdx] {
+		if m.MemoryVersionID != nil && mvIDs[*m.MemoryVersionID] {
+			linkedToClear[m.ID] = true
 		}
+	}
 
-		if len(linkedToClear) == 0 && len(mvIDs) == 0 {
-			return nil
-		}
-		invalidated = true
+	if len(linkedToClear) == 0 && len(mvIDs) == 0 {
+		return false, nil
+	}
 
-		clearMsgIDs := make([]uint64, 0, len(linkedToClear))
-		for id := range linkedToClear {
-			clearMsgIDs = append(clearMsgIDs, id)
+	clearMsgIDs := make([]uint64, 0, len(linkedToClear))
+	for id := range linkedToClear {
+		clearMsgIDs = append(clearMsgIDs, id)
+	}
+	if len(clearMsgIDs) > 0 {
+		if err := tx.Model(&model.Message{}).
+			Where("chat_id = ? AND id IN ?", chatID, clearMsgIDs).
+			Update("memory_version_id", nil).Error; err != nil {
+			return false, err
 		}
-		if len(clearMsgIDs) > 0 {
-			if err := tx.Model(&model.Message{}).
-				Where("chat_id = ? AND id IN ?", chatID, clearMsgIDs).
-				Update("memory_version_id", nil).Error; err != nil {
-				return err
-			}
-		}
+	}
 
-		// Delete each candidate MemoryVersion only when its anchor has no branches outside branchSet
-		// and no remaining message references it.
-		for _, mv := range candidates {
-			var outsideChildren int64
-			if err := tx.Model(&model.Message{}).
-				Where("chat_id = ? AND parent_id = ? AND id NOT IN ?", chatID, mv.AnchorMessageID, branchIDs).
-				Count(&outsideChildren).Error; err != nil {
-				return err
-			}
-			var refCount int64
-			if err := tx.Model(&model.Message{}).
-				Where("chat_id = ? AND memory_version_id = ?", chatID, mv.ID).
-				Count(&refCount).Error; err != nil {
-				return err
-			}
-			if outsideChildren == 0 && refCount == 0 {
-				if err := tx.Delete(&model.MemoryVersion{}, mv.ID).Error; err != nil {
-					return err
-				}
+	// Delete each candidate MemoryVersion only when its anchor has no branches outside branchIDs
+	// and no remaining message references it.
+	for _, mv := range candidates {
+		var outsideChildren int64
+		if err := tx.Model(&model.Message{}).
+			Where("chat_id = ? AND parent_id = ? AND id NOT IN ?", chatID, mv.AnchorMessageID, branchIDs).
+			Count(&outsideChildren).Error; err != nil {
+			return false, err
+		}
+		var refCount int64
+		if err := tx.Model(&model.Message{}).
+			Where("chat_id = ? AND memory_version_id = ?", chatID, mv.ID).
+			Count(&refCount).Error; err != nil {
+			return false, err
+		}
+		if outsideChildren == 0 && refCount == 0 {
+			if err := tx.Delete(&model.MemoryVersion{}, mv.ID).Error; err != nil {
+				return false, err
 			}
 		}
-		return nil
-	})
-	return invalidated, err
+	}
+	return true, nil
 }

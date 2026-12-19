@@ -68,6 +68,8 @@ func (s *Store) BranchChat(ctx context.Context, messageID uint64) (*model.Chat, 
 				Scratch:    m.Scratch,
 				ToolEvents: m.ToolEvents,
 				CompatVars: m.CompatVars,
+				IsHidden:   m.IsHidden,
+				Extra:      m.Extra,
 			}
 			if err := tx.Create(&nm).Error; err != nil {
 				return err

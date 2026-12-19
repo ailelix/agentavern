@@ -30,8 +30,8 @@ func openTestDB(t *testing.T) *gorm.DB {
 }
 
 func TestMigrateIdempotentAndVersionGuard(t *testing.T) {
-	if CurrentSchemaVersion != 3 {
-		t.Fatalf("expected CurrentSchemaVersion == 3, got %d", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 4 {
+		t.Fatalf("expected CurrentSchemaVersion == 4, got %d", CurrentSchemaVersion)
 	}
 
 	db := openTestDB(t)
@@ -295,8 +295,8 @@ func TestMigrateV2ToV3(t *testing.T) {
 	if err := db.Order("id asc").First(&sv).Error; err != nil {
 		t.Fatalf("query schema_version: %v", err)
 	}
-	if sv.Version != 3 {
-		t.Fatalf("expected schema_version == 3, got %d", sv.Version)
+	if sv.Version != CurrentSchemaVersion {
+		t.Fatalf("expected schema_version == %d, got %d", CurrentSchemaVersion, sv.Version)
 	}
 
 	// Verify scoped_variables copied with scope_key="" and revision=1.
@@ -348,5 +348,263 @@ func TestMigrateV2ToV3(t *testing.T) {
 	}
 	if entries[2].STConfig != nil {
 		t.Fatalf("expected nil STConfig for corrupt raw_json, got %+v", entries[2].STConfig)
+	}
+}
+
+func TestMigrateV3ToV4(t *testing.T) {
+	db := openTestDB(t)
+
+	// Simulate a v3 database before the v4 columns exist on characters, preset_entries, and messages.
+	type v3Character struct {
+		ID                      uint64 `gorm:"primaryKey"`
+		CreatedAt               time.Time
+		UpdatedAt               time.Time
+		Name                    string       `gorm:"size:255"`
+		RawJSON                 LongText     `gorm:"type:text"`
+		Report                  ImportReport `gorm:"serializer:json;type:text"`
+		UserProfileEnabled      bool
+	}
+	type v3PresetEntry struct {
+		ID           uint64 `gorm:"primaryKey"`
+		CreatedAt    time.Time
+		UpdatedAt    time.Time
+		PresetID     uint64 `gorm:"index"`
+		Identifier   string `gorm:"size:255"`
+		Name         string `gorm:"size:512"`
+		Content      string `gorm:"type:text"`
+		Enabled      bool
+		Marker       bool
+		Order        int
+		Zone         string `gorm:"size:32"`
+		OriginalRole string `gorm:"size:32"`
+		HasEJS       bool
+	}
+	type v3Message struct {
+		ID              uint64 `gorm:"primaryKey"`
+		CreatedAt       time.Time
+		UpdatedAt       time.Time
+		ChatID          uint64   `gorm:"index"`
+		ParentID        *uint64  `gorm:"index"`
+		Role            string   `gorm:"size:32"`
+		Content         LongText `gorm:"type:text"`
+		Status          string   `gorm:"size:32"`
+		CompatVars      LongText `gorm:"type:text"`
+		StateSnapshotID *uint64
+		MemoryVersionID *uint64
+	}
+
+	if err := db.AutoMigrate(&SchemaVersion{}, &Preset{}); err != nil {
+		t.Fatalf("auto migrate v3 base tables: %v", err)
+	}
+	if err := db.Table("characters").AutoMigrate(&v3Character{}); err != nil {
+		t.Fatalf("auto migrate v3 characters: %v", err)
+	}
+	if err := db.Table("preset_entries").AutoMigrate(&v3PresetEntry{}); err != nil {
+		t.Fatalf("auto migrate v3 preset_entries: %v", err)
+	}
+	if err := db.Table("messages").AutoMigrate(&v3Message{}); err != nil {
+		t.Fatalf("auto migrate v3 messages: %v", err)
+	}
+	if err := db.Create(&SchemaVersion{Version: 3}).Error; err != nil {
+		t.Fatalf("seed schema_version=3: %v", err)
+	}
+
+	// Seed v3 characters: V3 with ms timestamps, V2 with seconds timestamps, corrupt JSON.
+	v3Raw := `{
+		"spec": "chara_card_v3",
+		"spec_version": "3.0",
+		"data": {
+			"name": "Iris",
+			"nickname": "Ir",
+			"creator": "Alice",
+			"character_version": "1.2.0",
+			"group_only_greetings": ["Group hi 1", "Group hi 2"],
+			"source": ["https://example.com/iris"],
+			"assets": [{"type":"icon","uri":"ccdefault:","name":"main","ext":"png"}],
+			"creation_date": 1730000000123,
+			"modification_date": 1730000999456
+		}
+	}`
+	v2Raw := `{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "Bob",
+			"creator": "Maker",
+			"creation_date": 1700000100,
+			"modification_date": "1700000200000"
+		}
+	}`
+	if err := db.Table("characters").Create(&[]v3Character{
+		{Name: "Iris", RawJSON: LongText(v3Raw)},
+		{Name: "Bob", RawJSON: LongText(v2Raw)},
+		{Name: "Corrupt", RawJSON: `{bad json`},
+	}).Error; err != nil {
+		t.Fatalf("seed v3 characters: %v", err)
+	}
+
+	// Seed preset with prompts[] injection metadata and preset entries.
+	presetRaw := `{
+		"prompts": [
+			{
+				"identifier": "main",
+				"injection_depth": 4,
+				"injection_order": 100,
+				"injection_trigger": ["normal", "continue"],
+				"forbid_overrides": true
+			},
+			{
+				"identifier": "zero_depth",
+				"injection_depth": 0,
+				"injection_order": 0,
+				"forbid_overrides": false
+			}
+		]
+	}`
+	preset := Preset{Name: "P1", Kind: "writing", RawJSON: LongText(presetRaw)}
+	if err := db.Create(&preset).Error; err != nil {
+		t.Fatalf("seed preset: %v", err)
+	}
+	if err := db.Table("preset_entries").Create(&[]v3PresetEntry{
+		{PresetID: preset.ID, Identifier: "main", Name: "Main", Enabled: true},
+		{PresetID: preset.ID, Identifier: "zero_depth", Name: "Zero", Enabled: true},
+		{PresetID: preset.ID, Identifier: "unmatched", Name: "Other", Enabled: true},
+	}).Error; err != nil {
+		t.Fatalf("seed v3 preset_entries: %v", err)
+	}
+
+	// Seed v3 message row.
+	if err := db.Table("messages").Create(&v3Message{ChatID: 1, Role: "assistant", Content: "hi", Status: "committed"}).Error; err != nil {
+		t.Fatalf("seed v3 message: %v", err)
+	}
+
+	// Run migration twice for idempotency.
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate v3->v4 failed: %v", err)
+	}
+	// Override one character field to verify existing values are preserved on rerun.
+	if err := db.Model(&Character{}).Where("name = ?", "Bob").Update("creator", "CustomCreator").Error; err != nil {
+		t.Fatalf("override Bob creator: %v", err)
+	}
+	if err := db.Model(&SchemaVersion{}).Where("version = ?", 4).Update("version", 3).Error; err != nil {
+		t.Fatalf("rewind schema version to 3 for idempotency check: %v", err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("second Migrate v3->v4 failed: %v", err)
+	}
+
+	// Verify messages.extra has no SQL DEFAULT (MySQL TEXT compatibility).
+	var cols []struct {
+		Name       string  `gorm:"column:name"`
+		DfltValue  *string `gorm:"column:dflt_value"`
+	}
+	if err := db.Raw("PRAGMA table_info(messages)").Scan(&cols).Error; err != nil {
+		t.Fatalf("pragma table_info(messages): %v", err)
+	}
+	for _, col := range cols {
+		if col.Name == "extra" && col.DfltValue != nil {
+			t.Fatalf("messages.extra must not have SQL DEFAULT, got %q", *col.DfltValue)
+		}
+	}
+
+	var sv SchemaVersion
+	if err := db.Order("id asc").First(&sv).Error; err != nil {
+		t.Fatalf("query schema_version: %v", err)
+	}
+	if sv.Version != 4 {
+		t.Fatalf("expected schema_version == 4, got %d", sv.Version)
+	}
+
+	// Verify Preset does NOT have st_settings_json column.
+	if db.Migrator().HasColumn(&Preset{}, "st_settings_json") {
+		t.Fatal("Preset must not have st_settings_json column")
+	}
+
+	// Verify message is_hidden defaulted to false.
+	var msgs []Message
+	if err := db.Order("id asc").Find(&msgs).Error; err != nil {
+		t.Fatalf("query messages: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].IsHidden {
+		t.Fatalf("expected single message with is_hidden=false, got %+v", msgs)
+	}
+
+	// Verify Character V3 metadata backfill & ms->s normalization.
+	var chars []Character
+	if err := db.Order("id asc").Find(&chars).Error; err != nil {
+		t.Fatalf("query characters: %v", err)
+	}
+	c0 := chars[0]
+	if c0.Nickname != "Ir" || c0.Creator != "Alice" || c0.CharacterVersion != "1.2.0" || c0.SpecVersion != "3.0" {
+		t.Fatalf("unexpected V3 scalar metadata: %+v", c0)
+	}
+	if len(c0.GroupOnlyGreetings) != 2 || c0.GroupOnlyGreetings[0] != "Group hi 1" {
+		t.Fatalf("unexpected group_only_greetings: %+v", c0.GroupOnlyGreetings)
+	}
+	if len(c0.SourceURLs) != 1 || c0.SourceURLs[0] != "https://example.com/iris" {
+		t.Fatalf("unexpected source urls: %+v", c0.SourceURLs)
+	}
+	if !strings.Contains(string(c0.AssetsJSON), `"ccdefault:"`) {
+		t.Fatalf("unexpected assets_json: %q", c0.AssetsJSON)
+	}
+	if c0.CreationDate == nil || *c0.CreationDate != 1730000000 {
+		t.Fatalf("expected CreationDate normalized to 1730000000, got %v", c0.CreationDate)
+	}
+	if c0.ModificationDate == nil || *c0.ModificationDate != 1730000999 {
+		t.Fatalf("expected ModificationDate normalized to 1730000999, got %v", c0.ModificationDate)
+	}
+
+	c1 := chars[1]
+	if c1.Creator != "CustomCreator" {
+		t.Fatalf("expected existing creator preserved on rerun, got %q", c1.Creator)
+	}
+	if c1.SpecVersion != "2.0" || c1.CreationDate == nil || *c1.CreationDate != 1700000100 || c1.ModificationDate == nil || *c1.ModificationDate != 1700000200 {
+		t.Fatalf("unexpected V2 metadata/timestamps: %+v", c1)
+	}
+
+	c2 := chars[2]
+	if c2.SpecVersion != "" || c2.Creator != "" || c2.CreationDate != nil {
+		t.Fatalf("expected corrupt raw_json character untouched, got %+v", c2)
+	}
+
+	// Verify PresetEntry backfill.
+	var entries []PresetEntry
+	if err := db.Order("id asc").Find(&entries).Error; err != nil {
+		t.Fatalf("query preset_entries: %v", err)
+	}
+	e0 := entries[0]
+	if e0.InjectionDepth == nil || *e0.InjectionDepth != 4 ||
+		e0.InjectionOrder == nil || *e0.InjectionOrder != 100 ||
+		len(e0.InjectionTriggers) != 2 || e0.InjectionTriggers[0] != "normal" || e0.InjectionTriggers[1] != "continue" ||
+		!e0.ForbidOverrides {
+		t.Fatalf("unexpected backfilled main preset entry: %+v", e0)
+	}
+	e1 := entries[1]
+	if e1.InjectionDepth == nil || *e1.InjectionDepth != 0 ||
+		e1.InjectionOrder == nil || *e1.InjectionOrder != 0 ||
+		len(e1.InjectionTriggers) != 0 || e1.ForbidOverrides {
+		t.Fatalf("unexpected backfilled zero_depth preset entry: %+v", e1)
+	}
+	e2 := entries[2]
+	if e2.InjectionDepth != nil || e2.InjectionOrder != nil || len(e2.InjectionTriggers) != 0 || e2.ForbidOverrides {
+		t.Fatalf("expected unmatched preset entry untouched, got %+v", e2)
+	}
+
+	// Verify ImportReport.Fields JSON round-trip.
+	rep := ImportReport{
+		Fields: []FieldImportStatus{
+			{Field: "assets", Status: "imported", Note: "2 embedded files"},
+		},
+	}
+	rawRep, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatalf("marshal ImportReport: %v", err)
+	}
+	var decoded ImportReport
+	if err := json.Unmarshal(rawRep, &decoded); err != nil {
+		t.Fatalf("unmarshal ImportReport: %v", err)
+	}
+	if len(decoded.Fields) != 1 || decoded.Fields[0].Field != "assets" || decoded.Fields[0].Status != "imported" {
+		t.Fatalf("unexpected decoded ImportReport.Fields: %+v", decoded.Fields)
 	}
 }

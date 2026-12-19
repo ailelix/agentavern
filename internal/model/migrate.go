@@ -14,7 +14,7 @@ import (
 )
 
 // CurrentSchemaVersion is the database schema version expected by this binary.
-const CurrentSchemaVersion = 3
+const CurrentSchemaVersion = 4
 
 // ErrNewerSchema indicates the database was created or migrated by a newer version of AgenTavern.
 var ErrNewerSchema = errors.New("database schema version is newer than supported")
@@ -27,6 +27,7 @@ type schemaMigration struct {
 var migrations = []schemaMigration{
 	{version: 2, run: migrateV1ToV2},
 	{version: 3, run: migrateV2ToV3},
+	{version: 4, run: migrateV3ToV4},
 }
 
 var allModels = []any{
@@ -658,4 +659,323 @@ func decodeMigrateDelayUntilRecursion(raw json.RawMessage) (int, bool) {
 		return 0, true
 	}
 	return decodeMigrateInt(raw)
+}
+
+const msTimestampThreshold int64 = 1_000_000_000_000 // > 1e12 treated as milliseconds
+
+func migrateV3ToV4(tx *gorm.DB) error {
+	// 1. Ensure messages.is_hidden defaults to false on pre-existing rows.
+	if tx.Migrator().HasTable(&Message{}) {
+		if err := tx.Exec("UPDATE messages SET is_hidden = false WHERE is_hidden IS NULL").Error; err != nil {
+			return fmt.Errorf("backfill messages.is_hidden: %w", err)
+		}
+	}
+
+	// 2. Backfill Character V3 metadata fields from Character.RawJSON (only where currently empty/nil).
+	if tx.Migrator().HasTable(&Character{}) {
+		var chars []Character
+		if err := tx.Select(
+			"id", "raw_json", "nickname", "creator", "character_version",
+			"group_only_greetings", "source_urls", "assets_json",
+			"creation_date", "modification_date", "spec_version",
+		).Where("raw_json IS NOT NULL AND raw_json != ''").
+			Order("id asc").
+			Find(&chars).Error; err != nil {
+			return fmt.Errorf("query characters for v3 metadata backfill: %w", err)
+		}
+		for _, ch := range chars {
+			meta := parseCharacterV3MetaFromRawJSON([]byte(ch.RawJSON))
+			if meta == nil {
+				continue
+			}
+			var cols []string
+			var upd Character
+			if ch.Nickname == "" && meta.Nickname != "" {
+				upd.Nickname = meta.Nickname
+				cols = append(cols, "nickname")
+			}
+			if ch.Creator == "" && meta.Creator != "" {
+				upd.Creator = meta.Creator
+				cols = append(cols, "creator")
+			}
+			if ch.CharacterVersion == "" && meta.CharacterVersion != "" {
+				upd.CharacterVersion = meta.CharacterVersion
+				cols = append(cols, "character_version")
+			}
+			if len(ch.GroupOnlyGreetings) == 0 && len(meta.GroupOnlyGreetings) > 0 {
+				upd.GroupOnlyGreetings = meta.GroupOnlyGreetings
+				cols = append(cols, "group_only_greetings")
+			}
+			if len(ch.SourceURLs) == 0 && len(meta.SourceURLs) > 0 {
+				upd.SourceURLs = meta.SourceURLs
+				cols = append(cols, "source_urls")
+			}
+			if ch.AssetsJSON == "" && meta.AssetsJSON != "" {
+				upd.AssetsJSON = meta.AssetsJSON
+				cols = append(cols, "assets_json")
+			}
+			if ch.CreationDate == nil && meta.CreationDate != nil {
+				upd.CreationDate = meta.CreationDate
+				cols = append(cols, "creation_date")
+			}
+			if ch.ModificationDate == nil && meta.ModificationDate != nil {
+				upd.ModificationDate = meta.ModificationDate
+				cols = append(cols, "modification_date")
+			}
+			if ch.SpecVersion == "" && meta.SpecVersion != "" {
+				upd.SpecVersion = meta.SpecVersion
+				cols = append(cols, "spec_version")
+			}
+			if len(cols) == 0 {
+				continue
+			}
+			if err := tx.Model(&Character{}).Where("id = ?", ch.ID).Select(cols).Updates(&upd).Error; err != nil {
+				return fmt.Errorf("backfill character %d v3 metadata: %w", ch.ID, err)
+			}
+		}
+	}
+
+	// 3. Backfill PresetEntry injection metadata from parent Preset.RawJSON prompts[].
+	if tx.Migrator().HasTable(&Preset{}) && tx.Migrator().HasTable(&PresetEntry{}) {
+		var presets []Preset
+		if err := tx.Select("id", "raw_json").
+			Where("raw_json IS NOT NULL AND raw_json != ''").
+			Order("id asc").
+			Find(&presets).Error; err != nil {
+			return fmt.Errorf("query presets for entry backfill: %w", err)
+		}
+		for _, p := range presets {
+			byIdent := parsePresetPromptsMetaFromRawJSON([]byte(p.RawJSON))
+			if len(byIdent) == 0 {
+				continue
+			}
+			var entries []PresetEntry
+			if err := tx.Select(
+				"id", "identifier", "injection_depth", "injection_order",
+				"injection_triggers", "forbid_overrides",
+			).Where("preset_id = ?", p.ID).
+				Order("id asc").
+				Find(&entries).Error; err != nil {
+				return fmt.Errorf("query preset %d entries for backfill: %w", p.ID, err)
+			}
+			for _, e := range entries {
+				meta, ok := byIdent[e.Identifier]
+				if !ok {
+					continue
+				}
+				var cols []string
+				var upd PresetEntry
+				if e.InjectionDepth == nil && meta.InjectionDepth != nil {
+					upd.InjectionDepth = meta.InjectionDepth
+					cols = append(cols, "injection_depth")
+				}
+				if e.InjectionOrder == nil && meta.InjectionOrder != nil {
+					upd.InjectionOrder = meta.InjectionOrder
+					cols = append(cols, "injection_order")
+				}
+				if len(e.InjectionTriggers) == 0 && len(meta.InjectionTriggers) > 0 {
+					upd.InjectionTriggers = meta.InjectionTriggers
+					cols = append(cols, "injection_triggers")
+				}
+				if !e.ForbidOverrides && meta.ForbidOverrides {
+					upd.ForbidOverrides = true
+					cols = append(cols, "forbid_overrides")
+				}
+				if len(cols) == 0 {
+					continue
+				}
+				if err := tx.Model(&PresetEntry{}).Where("id = ?", e.ID).Select(cols).Updates(&upd).Error; err != nil {
+					return fmt.Errorf("backfill preset entry %d metadata: %w", e.ID, err)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+type characterV3Meta struct {
+	Nickname           string
+	Creator            string
+	CharacterVersion   string
+	GroupOnlyGreetings []string
+	SourceURLs         []string
+	AssetsJSON         LongText
+	CreationDate       *int64
+	ModificationDate   *int64
+	SpecVersion        string
+}
+
+func parseCharacterV3MetaFromRawJSON(raw []byte) *characterV3Meta {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return nil
+	}
+
+	meta := &characterV3Meta{}
+	hasAny := false
+
+	if svRaw, ok := top["spec_version"]; ok {
+		if sv, ok := decodeMigrateString(svRaw); ok && strings.TrimSpace(sv) != "" {
+			meta.SpecVersion = strings.TrimSpace(sv)
+			hasAny = true
+		}
+	}
+
+	data := top
+	if dataRaw, ok := top["data"]; ok {
+		var nested map[string]json.RawMessage
+		if err := json.Unmarshal(dataRaw, &nested); err == nil && len(nested) > 0 {
+			data = nested
+		}
+	}
+
+	if v, ok := decodeMigrateString(data["nickname"]); ok && v != "" {
+		meta.Nickname = v
+		hasAny = true
+	}
+	if v, ok := decodeMigrateString(data["creator"]); ok && v != "" {
+		meta.Creator = v
+		hasAny = true
+	}
+	if v, ok := decodeMigrateString(data["character_version"]); ok && v != "" {
+		meta.CharacterVersion = v
+		hasAny = true
+	}
+	if v := decodeMigrateStringSlice(data["group_only_greetings"]); len(v) > 0 {
+		meta.GroupOnlyGreetings = v
+		hasAny = true
+	}
+	if v := decodeMigrateStringSlice(data["source"]); len(v) > 0 {
+		meta.SourceURLs = v
+		hasAny = true
+	}
+	if assetsRaw, ok := data["assets"]; ok {
+		at := bytes.TrimSpace(assetsRaw)
+		if len(at) > 0 && string(at) != "null" && string(at) != "[]" && string(at) != "{}" {
+			meta.AssetsJSON = LongText(at)
+			hasAny = true
+		}
+	}
+	if ts, ok := decodeMigrateUnixSeconds(data["creation_date"]); ok {
+		meta.CreationDate = &ts
+		hasAny = true
+	}
+	if ts, ok := decodeMigrateUnixSeconds(data["modification_date"]); ok {
+		meta.ModificationDate = &ts
+		hasAny = true
+	}
+
+	if !hasAny {
+		return nil
+	}
+	return meta
+}
+
+type presetPromptMeta struct {
+	InjectionDepth    *int
+	InjectionOrder    *int
+	InjectionTriggers []string
+	ForbidOverrides   bool
+}
+
+func parsePresetPromptsMetaFromRawJSON(raw []byte) map[string]presetPromptMeta {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var doc struct {
+		Prompts []map[string]json.RawMessage `json:"prompts"`
+	}
+	if err := json.Unmarshal(trimmed, &doc); err != nil || len(doc.Prompts) == 0 {
+		return nil
+	}
+	out := make(map[string]presetPromptMeta, len(doc.Prompts))
+	for _, p := range doc.Prompts {
+		ident, ok := decodeMigrateString(p["identifier"])
+		if !ok || ident == "" {
+			continue
+		}
+		var m presetPromptMeta
+		hasAny := false
+		if v, ok := decodeMigrateInt(p["injection_depth"]); ok {
+			m.InjectionDepth = &v
+			hasAny = true
+		}
+		if v, ok := decodeMigrateInt(p["injection_order"]); ok {
+			m.InjectionOrder = &v
+			hasAny = true
+		}
+		if triggers := decodeMigrateStringSlice(p["injection_trigger"]); len(triggers) > 0 {
+			m.InjectionTriggers = triggers
+			hasAny = true
+		}
+		if v, ok := decodeMigrateBool(p["forbid_overrides"]); ok && v {
+			m.ForbidOverrides = true
+			hasAny = true
+		}
+		if !hasAny {
+			continue
+		}
+		if _, exists := out[ident]; !exists {
+			out[ident] = m
+		}
+	}
+	return out
+}
+
+func decodeMigrateStringSlice(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	var vals []string
+	if err := json.Unmarshal(trimmed, &vals); err != nil || len(vals) == 0 {
+		return nil
+	}
+	return vals
+}
+
+func decodeMigrateUnixSeconds(raw json.RawMessage) (int64, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return 0, false
+	}
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err == nil {
+		if v > msTimestampThreshold {
+			v /= 1000
+		}
+		return v, true
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		iv := int64(f)
+		if iv > msTimestampThreshold {
+			iv /= 1000
+		}
+		return iv, true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if n > msTimestampThreshold {
+				n /= 1000
+			}
+			return n, true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			iv := int64(f)
+			if iv > msTimestampThreshold {
+				iv /= 1000
+			}
+			return iv, true
+		}
+	}
+	return 0, false
 }
