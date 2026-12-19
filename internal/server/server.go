@@ -114,11 +114,13 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.DELETE("/wallpapers/*path", s.deleteWallpaper)
 
 	api.GET("/characters", s.listCharacters)
+	api.POST("/characters", s.createCharacter)
 	api.GET("/characters/:id", s.getCharacter)
 	api.PATCH("/characters/:id", s.patchCharacter)
 	api.PUT("/characters/:id/avatar", s.putCharacterAvatar)
 	api.DELETE("/characters/:id", s.deleteCharacter)
 	api.GET("/characters/:id/scripts", s.listCharacterScripts)
+	api.PUT("/characters/:id/scripts", s.putCharacterScripts)
 	api.GET("/characters/:id/st-character", s.stCharacter)
 	api.GET("/characters/:id/state-template", s.getCharacterStateTemplate)
 	api.PUT("/characters/:id/state-schema", s.putCharacterStateSchema)
@@ -137,8 +139,11 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.DELETE("/lore-entries/:id", s.deleteLoreEntry)
 
 	api.GET("/presets", s.listPresets)
+	api.POST("/presets", s.createPreset)
+	api.PATCH("/presets/:id", s.patchPreset)
 	api.GET("/presets/:id/entries", s.listPresetEntries)
 	api.GET("/presets/:id/scripts", s.listPresetScripts)
+	api.PUT("/presets/:id/scripts", s.putPresetScripts)
 	api.GET("/presets/:id/st-settings", s.presetSTSettings)
 	api.POST("/presets/:id/entries", s.createPresetEntry)
 	api.PATCH("/preset-entries/:id", s.patchPresetEntry)
@@ -150,6 +155,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 
 	api.GET("/regex", s.listRegex)
 	api.POST("/regex", s.createRegex)
+	api.PUT("/regex", s.putRegex)
 	api.PATCH("/regex/:id", s.patchRegex)
 	api.DELETE("/regex/:id", s.deleteRegex)
 
@@ -194,7 +200,10 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.POST("/chats/:id/send", s.sendChatMessage)
 	api.POST("/chats/:id/regenerate", s.regenerateChat)
 	api.POST("/chats/:id/messages", s.appendChatMessage)
+	api.POST("/chats/:id/messages/splice-delete", s.spliceDeleteMessages)
+	api.POST("/chats/:id/messages/rotate", s.rotateMessages)
 	api.POST("/chats/:id/generate", s.generateChatText)
+	api.GET("/chats/:id/compat-bootstrap", s.getCompatBootstrap)
 	api.GET("/chats/:id/memory", s.getChatMemory)
 	api.GET("/chats/:id/usage", s.getChatUsage)
 	api.GET("/chats/:id/lorebooks", s.getChatLorebooks)
@@ -222,6 +231,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.PUT("/messages/:id/state/raw", s.putMessageRawState)
 	api.GET("/messages/:id/compat-vars", s.getMessageCompatVars)
 	api.PUT("/messages/:id/compat-vars", s.putMessageCompatVars)
+	api.POST("/messages/:id/mvu-commit", s.commitMessageMVU)
 }
 
 func (s *Server) health(c *gin.Context) {

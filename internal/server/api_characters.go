@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -63,6 +64,15 @@ type characterDetail struct {
 	Report                  model.ImportReport    `json:"report"`
 	StateTemplate           *stateTemplateSummary `json:"state_template"`
 	CardScripts             []cardScriptSummary   `json:"card_scripts"`
+	Nickname                string                `json:"nickname"`
+	Creator                 string                `json:"creator"`
+	CharacterVersion        string                `json:"character_version"`
+	GroupOnlyGreetings      []string              `json:"group_only_greetings"`
+	Source                  []string              `json:"source"`
+	Assets                  json.RawMessage       `json:"assets"`
+	CreationDate            *int64                `json:"creation_date,omitempty"`
+	ModificationDate        *int64                `json:"modification_date,omitempty"`
+	SpecVersion             string                `json:"spec_version"`
 }
 
 func (s *Server) listCharacters(c *gin.Context) {
@@ -153,6 +163,18 @@ func (s *Server) buildCharacterDetail(ctx context.Context, ch *model.Character) 
 	if alts == nil {
 		alts = []string{}
 	}
+	groupGreetings := ch.GroupOnlyGreetings
+	if groupGreetings == nil {
+		groupGreetings = []string{}
+	}
+	sources := ch.SourceURLs
+	if sources == nil {
+		sources = []string{}
+	}
+	assetsRaw := json.RawMessage("[]")
+	if trimmed := bytes.TrimSpace([]byte(ch.AssetsJSON)); len(trimmed) > 0 && json.Valid(trimmed) {
+		assetsRaw = json.RawMessage(trimmed)
+	}
 
 	return characterDetail{
 		ID:                      ch.ID,
@@ -176,7 +198,117 @@ func (s *Server) buildCharacterDetail(ctx context.Context, ch *model.Character) 
 		Report:                  ch.Report,
 		StateTemplate:           tplSummary,
 		CardScripts:             scriptViews,
+		Nickname:                ch.Nickname,
+		Creator:                 ch.Creator,
+		CharacterVersion:        ch.CharacterVersion,
+		GroupOnlyGreetings:      groupGreetings,
+		Source:                  sources,
+		Assets:                  assetsRaw,
+		CreationDate:            ch.CreationDate,
+		ModificationDate:        ch.ModificationDate,
+		SpecVersion:             ch.SpecVersion,
 	}, nil
+}
+
+func normalizeUnixSeconds(ts *int64) *int64 {
+	if ts == nil {
+		return nil
+	}
+	v := *ts
+	if v > 1_000_000_000_000 {
+		v /= 1000
+	}
+	return &v
+}
+
+func (s *Server) createCharacter(c *gin.Context) {
+	var req struct {
+		Name                    string          `json:"name"`
+		Description             string          `json:"description"`
+		Personality             string          `json:"personality"`
+		Scenario                string          `json:"scenario"`
+		FirstMes                string          `json:"first_mes"`
+		AltGreetings            []string        `json:"alt_greetings"`
+		MesExample              string          `json:"mes_example"`
+		SystemPrompt            string          `json:"system_prompt"`
+		PostHistoryInstructions string          `json:"post_history_instructions"`
+		CreatorNotes            string          `json:"creator_notes"`
+		Tags                    []string        `json:"tags"`
+		Nickname                string          `json:"nickname"`
+		Creator                 string          `json:"creator"`
+		CharacterVersion        string          `json:"character_version"`
+		GroupOnlyGreetings      []string        `json:"group_only_greetings"`
+		Source                  []string        `json:"source"`
+		Assets                  json.RawMessage `json:"assets"`
+		CreationDate            *int64          `json:"creation_date"`
+		ModificationDate        *int64          `json:"modification_date"`
+		SpecVersion             string          `json:"spec_version"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "角色卡名称不能为空")
+		return
+	}
+	var assetsJSON model.LongText
+	if trimmed := bytes.TrimSpace(req.Assets); len(trimmed) > 0 && string(trimmed) != "null" {
+		if !json.Valid(trimmed) {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "assets 不是合法 JSON")
+			return
+		}
+		assetsJSON = model.LongText(trimmed)
+	}
+	now := time.Now().Unix()
+	creationDate := normalizeUnixSeconds(req.CreationDate)
+	if creationDate == nil {
+		creationDate = &now
+	}
+	modDate := normalizeUnixSeconds(req.ModificationDate)
+	if modDate == nil {
+		modDate = &now
+	}
+	specVersion := strings.TrimSpace(req.SpecVersion)
+	if specVersion == "" {
+		specVersion = "3.0"
+	}
+
+	ch := &model.Character{
+		Name:                    name,
+		Description:             req.Description,
+		Personality:             req.Personality,
+		Scenario:                req.Scenario,
+		FirstMes:                req.FirstMes,
+		AltGreetings:            req.AltGreetings,
+		MesExample:              req.MesExample,
+		SystemPrompt:            req.SystemPrompt,
+		PostHistoryInstructions: req.PostHistoryInstructions,
+		CreatorNotes:            req.CreatorNotes,
+		Tags:                    req.Tags,
+		SourceFormat:            "api",
+		Nickname:                req.Nickname,
+		Creator:                 req.Creator,
+		CharacterVersion:        req.CharacterVersion,
+		GroupOnlyGreetings:      req.GroupOnlyGreetings,
+		SourceURLs:              req.Source,
+		AssetsJSON:              assetsJSON,
+		CreationDate:            creationDate,
+		ModificationDate:        modDate,
+		SpecVersion:             specVersion,
+	}
+	ctx := c.Request.Context()
+	if err := s.store.CreateCharacter(ctx, ch); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	detail, err := s.buildCharacterDetail(ctx, ch)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, detail)
 }
 
 func (s *Server) patchCharacter(c *gin.Context) {

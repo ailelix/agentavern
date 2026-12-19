@@ -62,6 +62,9 @@ type swipeSiblingDTO struct {
 	Content    string          `json:"content"`
 	CompatVars json.RawMessage `json:"compat_vars"`
 	StateData  json.RawMessage `json:"state_data"`
+	IsHidden   bool            `json:"is_hidden"`
+	Extra      json.RawMessage `json:"extra"`
+	CreatedAt  time.Time       `json:"created_at"`
 }
 
 type messageDTO struct {
@@ -72,10 +75,20 @@ type messageDTO struct {
 	Floor     int               `json:"floor"`
 	CreatedAt time.Time         `json:"created_at"`
 	Scratch   string            `json:"scratch"`
+	IsHidden  bool              `json:"is_hidden"`
+	Extra     json.RawMessage   `json:"extra"`
 	ToolSteps []toolStepDTO     `json:"tool_steps"`
 	Swipe     swipeInfo         `json:"swipe"`
 	Swipes    []swipeSiblingDTO `json:"swipes,omitempty"`
 	Metrics   *runMetricsDTO    `json:"metrics"`
+}
+
+func normalizeJSONObject(raw model.LongText) json.RawMessage {
+	trimmed := bytes.TrimSpace([]byte(raw))
+	if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed) {
+		return json.RawMessage(trimmed)
+	}
+	return json.RawMessage("{}")
 }
 
 type chatDisplayDTO struct {
@@ -377,31 +390,70 @@ func (s *Server) patchMessage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req struct {
-		Content *string `json:"content"`
+	rawBytes, err := c.GetRawData()
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "读取请求体失败")
+		return
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Content == nil {
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "必须提供 content 字段")
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(rawBytes, &rawKeys); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	var req struct {
+		Content  *string         `json:"content"`
+		IsHidden *bool           `json:"is_hidden"`
+		Extra    json.RawMessage `json:"extra"`
+		Source   string          `json:"source"`
+	}
+	if err := json.Unmarshal(rawBytes, &req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	_, hasExtra := rawKeys["extra"]
+	if req.Content == nil && req.IsHidden == nil && !hasExtra {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "至少需要提供 content、is_hidden 或 extra 字段之一")
+		return
+	}
+	source := strings.TrimSpace(req.Source)
+	if source != "" && source != "user" && source != "script" {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "source 只能为 user 或 script")
 		return
 	}
 
+	var extraPtr *model.LongText
+	if hasExtra {
+		trimmedExtra, valid := validateOptionalJSONObject(req.Extra)
+		if !valid {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "extra 必须是合法 JSON 对象")
+			return
+		}
+		if trimmedExtra == "" {
+			trimmedExtra = model.LongText("{}")
+		}
+		extraPtr = &trimmedExtra
+	}
+
+	var contentPtr *model.LongText
+	if req.Content != nil {
+		v := model.LongText(*req.Content)
+		contentPtr = &v
+	}
+
 	ctx := c.Request.Context()
-	msg, err := s.store.GetMessage(ctx, msgID)
+	prev, err := s.store.GetMessage(ctx, msgID)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	before := string(msg.Content)
-	if err := s.store.UpdateMessageContent(ctx, msg.ID, model.LongText(*req.Content)); err != nil {
+	before := string(prev.Content)
+
+	msg, err := s.store.UpdateMessageMeta(ctx, prev.ID, contentPtr, req.IsHidden, extraPtr)
+	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	msg.Content = model.LongText(*req.Content)
-	if s.chat != nil {
-		s.chat.RecordEditSignal(ctx, msg, before, *req.Content)
-	}
 
-	// Invalidate affected memory versions on the active branch and schedule compaction check.
 	ch, err := s.store.GetChat(ctx, msg.ChatID)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
@@ -423,14 +475,21 @@ func (s *Server) patchMessage(c *gin.Context) {
 			}
 		}
 	}
-	if editIdx >= 0 {
-		invalidated, invErr := s.store.InvalidateBranchMemoriesFrom(ctx, msg.ChatID, branch, editIdx)
-		if invErr != nil {
-			s.mapAndWriteErr(c, invErr)
-			return
+
+	if req.Content != nil {
+		if source != "script" && s.chat != nil {
+			s.chat.RecordEditSignal(ctx, msg, before, *req.Content)
 		}
-		if invalidated && s.chat != nil {
-			s.chat.ScheduleCompaction(msg.ChatID)
+		// Invalidate affected memory versions on the active branch and schedule compaction check.
+		if editIdx >= 0 {
+			invalidated, invErr := s.store.InvalidateBranchMemoriesFrom(ctx, msg.ChatID, branch, editIdx)
+			if invErr != nil {
+				s.mapAndWriteErr(c, invErr)
+				return
+			}
+			if invalidated && s.chat != nil {
+				s.chat.ScheduleCompaction(msg.ChatID)
+			}
 		}
 	}
 
@@ -447,6 +506,21 @@ func (s *Server) patchMessage(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, dto)
+}
+
+func validateOptionalJSONObject(raw json.RawMessage) (model.LongText, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return "", true
+	}
+	if trimmed[0] != '{' {
+		return "", false
+	}
+	var check map[string]any
+	if err := json.Unmarshal(trimmed, &check); err != nil {
+		return "", false
+	}
+	return model.LongText(trimmed), true
 }
 
 func (s *Server) deleteMessage(c *gin.Context) {
@@ -1046,6 +1120,9 @@ func (s *Server) buildChatDetailWithOptions(ctx context.Context, ch *model.Chat,
 					Content:    string(sib.Content),
 					CompatVars: compatRaw,
 					StateData:  stateRaw,
+					IsHidden:   sib.IsHidden,
+					Extra:      normalizeJSONObject(sib.Extra),
+					CreatedAt:  sib.CreatedAt,
 				}
 			}
 			dto.Swipes = swipes
@@ -1258,6 +1335,8 @@ func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Messag
 		Floor:     floor,
 		CreatedAt: m.CreatedAt,
 		Scratch:   string(m.Scratch),
+		IsHidden:  m.IsHidden,
+		Extra:     normalizeJSONObject(m.Extra),
 		ToolSteps: parseToolStepDTOs(string(m.ToolEvents), loreTitles),
 		Swipe: swipeInfo{
 			Index:    idx,
