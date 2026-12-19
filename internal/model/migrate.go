@@ -41,6 +41,8 @@ var allModels = []any{
 	&StateTemplate{},
 	&Chat{},
 	&ChatLorebook{},
+	&Skill{},
+	&ChatSkill{},
 	&Message{},
 	&StateSchema{},
 	&StateSnapshot{},

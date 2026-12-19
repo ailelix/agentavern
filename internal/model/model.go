@@ -252,6 +252,23 @@ type ChatLorebook struct {
 	Position   int
 }
 
+type Skill struct {
+	ID          uint64 `gorm:"primaryKey"`
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	Name        string   `gorm:"size:255;uniqueIndex"`
+	Description string   `gorm:"type:text"`
+	Content     LongText `gorm:"type:text"`
+	SourceURL   string   `gorm:"size:1024"`
+}
+
+type ChatSkill struct {
+	ID       uint64 `gorm:"primaryKey"`
+	ChatID   uint64 `gorm:"uniqueIndex:idx_chat_skill"`
+	SkillID  uint64 `gorm:"uniqueIndex:idx_chat_skill;index"`
+	Position int
+}
+
 type Message struct {
 	ID              uint64 `gorm:"primaryKey"`
 	CreatedAt       time.Time

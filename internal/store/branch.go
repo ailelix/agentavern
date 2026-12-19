@@ -194,6 +194,25 @@ func (s *Store) BranchChat(ctx context.Context, messageID uint64) (*model.Chat, 
 			}
 		}
 
+		// Copy ChatSkill bindings.
+		var skillBindings []model.ChatSkill
+		if err := tx.Where("chat_id = ?", origChat.ID).Order("position asc, id asc").Find(&skillBindings).Error; err != nil {
+			return err
+		}
+		if len(skillBindings) > 0 {
+			copiedSkillBindings := make([]model.ChatSkill, len(skillBindings))
+			for i, b := range skillBindings {
+				copiedSkillBindings[i] = model.ChatSkill{
+					ChatID:   newChat.ID,
+					SkillID:  b.SkillID,
+					Position: b.Position,
+				}
+			}
+			if err := tx.Create(&copiedSkillBindings).Error; err != nil {
+				return err
+			}
+		}
+
 		// Copy chat-owned ScopedVariable rows (chat, wi_effects, script) if present.
 		var vars []model.ScopedVariable
 		if err := tx.Where("scope IN ? AND owner_id = ?", []string{"chat", "wi_effects", "script"}, origChat.ID).Order("id asc").Find(&vars).Error; err != nil {
