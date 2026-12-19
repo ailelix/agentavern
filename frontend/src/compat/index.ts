@@ -54,9 +54,10 @@ export interface IframeBindingRequest {
 	initialButtons?: ScriptButton[];
 }
 
-// Compatibility versions reported to TavernHelper / SillyTavern card scripts.
-const COMPAT_TAVERN_HELPER_VERSION = '3.0.0';
-const COMPAT_TAVERN_VERSION = '1.12.14';
+// Compatibility baseline versions reported to TavernHelper / SillyTavern card scripts:
+// JS-Slash-Runner main (95e7051) / SillyTavern release (72aa6b3).
+const COMPAT_TAVERN_HELPER_VERSION = '4.13.1';
+const COMPAT_TAVERN_VERSION = '1.19.1';
 
 const PRESET_SYSTEM_PROMPT_IDS = new Set(['main', 'nsfw', 'jailbreak', 'enhanceDefinitions']);
 const PRESET_PLACEHOLDER_PROMPT_IDS = new Set([
@@ -135,6 +136,22 @@ interface TavernRegex {
 
 type TavernRegexOption =
 	{ type: 'global' } | { type: 'character'; name?: string } | { type: 'preset'; name?: string };
+
+const REGEX_SCOPE_RANK: Record<string, number> = {
+	global: 0,
+	preset: 1,
+	character: 2
+};
+
+function sortRegexScripts(list: readonly RegexScript[]): RegexScript[] {
+	return [...list].sort((a, b) => {
+		const ra = REGEX_SCOPE_RANK[a.scope] ?? 99;
+		const rb = REGEX_SCOPE_RANK[b.scope] ?? 99;
+		if (ra !== rb) return ra - rb;
+		if (a.order !== b.order) return a.order - b.order;
+		return a.id - b.id;
+	});
+}
 
 function toTavernRegex(r: RegexScript): TavernRegex {
 	const placement = Array.isArray(r.placement) ? r.placement : [];
@@ -225,7 +242,11 @@ class CompatHostRuntime implements CompatGlobal {
 
 	/** Sets the preset that top-level scripts see as SillyTavern's chat-completion preset. */
 	async setActivePreset(presetId: number | null): Promise<void> {
-		await Promise.all([this.topST.setPreset(presetId), this.cache.loadPresetVars(presetId)]);
+		await Promise.all([
+			this.topST.setPreset(presetId),
+			this.cache.loadPresetVars(presetId),
+			this.cache.loadPresetRegexes(presetId)
+		]);
 	}
 
 	async flushWrites(): Promise<void> {
@@ -463,13 +484,15 @@ class CompatHostRuntime implements CompatGlobal {
 
 	isCharacterTavernRegexesEnabled = (): boolean => true;
 
+	// Upstream types require `option`; when omitted by JS callers, return all scopes
+	// in canonical execution order (global -> preset -> character, then order, then id).
 	getTavernRegexes = (option?: TavernRegexOption): TavernRegex[] => {
-		const all = this.cache.chatDetail?.display?.regex ?? [];
+		const cached = this.cache.regexes ?? { global: [], character: [], preset: [] };
 		let filtered: RegexScript[];
 		if (!option || typeof option !== 'object') {
-			filtered = all;
+			filtered = [...cached.global, ...cached.preset, ...cached.character];
 		} else if (option.type === 'global') {
-			filtered = all.filter((r) => r.scope === 'global');
+			filtered = cached.global;
 		} else if (option.type === 'character') {
 			const name = option.name;
 			const curName = this.getCurrentCharacterName();
@@ -477,7 +500,7 @@ class CompatHostRuntime implements CompatGlobal {
 			if (name && name !== 'current' && name !== curName && name !== curId) {
 				filtered = [];
 			} else {
-				filtered = all.filter((r) => r.scope === 'character');
+				filtered = cached.character;
 			}
 		} else if (option.type === 'preset') {
 			const name = option.name;
@@ -485,12 +508,12 @@ class CompatHostRuntime implements CompatGlobal {
 			if (name && name !== 'in_use' && name !== curPreset) {
 				filtered = [];
 			} else {
-				filtered = all.filter((r) => r.scope === 'preset');
+				filtered = cached.preset;
 			}
 		} else {
 			filtered = [];
 		}
-		return [...filtered].sort((a, b) => a.order - b.order).map(toTavernRegex);
+		return sortRegexScripts(filtered).map(toTavernRegex);
 	};
 
 	stopGenerationById = (generationId: string): boolean => {
@@ -1434,6 +1457,7 @@ class CompatHostRuntime implements CompatGlobal {
 			if (typeof boundFloor === 'number') return boundFloor;
 			return this.getLastMessageId();
 		};
+		const getIframeName = (): string => ownerId;
 
 		const getVariables = (option?: VariableOption) =>
 			this.readVars(option, boundFloor, stableScriptKey);
@@ -1599,6 +1623,7 @@ class CompatHostRuntime implements CompatGlobal {
 				this.deleteChatMessages(ids, opt),
 			getLastMessageId: this.getLastMessageId,
 			getMessageId: this.getMessageId,
+			getIframeName,
 			getCurrentMessageId,
 			getTavernHelperVersion: this.getTavernHelperVersion,
 			getTavernVersion: this.getTavernVersion,

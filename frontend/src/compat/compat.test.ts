@@ -1044,16 +1044,22 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		const b = host.createIframeBindings({ iframeId: 'script-zero-cost', scriptId: 's0' });
 
 		const getMessageId = b.getMessageId as (name: string) => number;
+		const getIframeName = b.getIframeName as () => string;
+		assert.equal(getIframeName(), 'script-zero-cost');
 		assert.equal(getMessageId('at-frame-3-0-abc'), 3);
 		assert.equal(getMessageId('TH-message--12--0'), 12);
-		assert.throws(() => getMessageId('script-zero-cost'));
+		assert.throws(() => getMessageId(getIframeName()));
+
+		const msgBindings = host.createIframeBindings({ iframeId: 'at-frame-4-1-xyz', floor: 4 });
+		const msgIframeName = (msgBindings.getIframeName as () => string)();
+		assert.equal(msgIframeName, 'at-frame-4-1-xyz');
+		assert.equal((msgBindings.getMessageId as (name: string) => number)(msgIframeName), 4);
+		host.unregisterIframe('at-frame-4-1-xyz');
 
 		const getTavernHelperVersion = b.getTavernHelperVersion as () => string;
 		const getTavernVersion = b.getTavernVersion as () => string;
-		assert.equal(typeof getTavernHelperVersion(), 'string');
-		assert.ok(getTavernHelperVersion().length > 0);
-		assert.equal(typeof getTavernVersion(), 'string');
-		assert.ok(getTavernVersion().length > 0);
+		assert.equal(getTavernHelperVersion(), '4.13.1');
+		assert.equal(getTavernVersion(), '1.19.1');
 
 		const getCurrentCharacterId = b.getCurrentCharacterId as () => string | null;
 		const getCharacterNames = b.getCharacterNames as () => string[];
@@ -1327,10 +1333,51 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		host.unregisterIframe('script-legacy-lb');
 	});
 
-	it('returns read-only tavern regexes mapped to upstream TavernRegex shape', async () => {
+	it('returns read-only tavern regexes from full per-scope cache mapped to upstream TavernRegex shape', async () => {
 		const host = installCompatHost();
 		setupMockChat(host, [{ id: 101, floor: 0, role: 'assistant', content: 'hi' }]);
-		(host.cache.chatDetail!.display as unknown as Record<string, unknown>).regex = [
+
+		const globalList = [
+			{
+				id: 4,
+				scope: 'global',
+				owner_id: 0,
+				name: 'GlobalRule',
+				find_regex: '/d/g',
+				replace_string: 'D',
+				trim_strings: [],
+				placement: [2],
+				display_only: true,
+				prompt_only: true,
+				min_depth: null,
+				max_depth: null,
+				disabled: false,
+				run_on_edit: false,
+				substitute_regex: 0,
+				order: 0
+			}
+		];
+		const presetList = [
+			{
+				id: 3,
+				scope: 'preset',
+				owner_id: 5,
+				name: 'PresetPromptOnlyRule',
+				find_regex: '/c/g',
+				replace_string: 'C',
+				trim_strings: [],
+				placement: [3, 6],
+				display_only: false,
+				prompt_only: true,
+				min_depth: null,
+				max_depth: null,
+				disabled: false,
+				run_on_edit: false,
+				substitute_regex: 0,
+				order: 0
+			}
+		];
+		const charList = [
 			{
 				id: 2,
 				scope: 'character',
@@ -1353,7 +1400,7 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 				id: 1,
 				scope: 'character',
 				owner_id: 10,
-				name: 'CharRule1',
+				name: 'CharDisabledRule1',
 				find_regex: '/a/g',
 				replace_string: 'A',
 				trim_strings: [],
@@ -1366,44 +1413,49 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 				run_on_edit: false,
 				substitute_regex: 0,
 				order: 1
-			},
-			{
-				id: 3,
-				scope: 'preset',
-				owner_id: 5,
-				name: 'PresetRule',
-				find_regex: '/c/g',
-				replace_string: 'C',
-				trim_strings: [],
-				placement: [3, 6],
-				display_only: false,
-				prompt_only: true,
-				min_depth: null,
-				max_depth: null,
-				disabled: false,
-				run_on_edit: false,
-				substitute_regex: 0,
-				order: 0
-			},
-			{
-				id: 4,
-				scope: 'global',
-				owner_id: 0,
-				name: 'GlobalRule',
-				find_regex: '/d/g',
-				replace_string: 'D',
-				trim_strings: [],
-				placement: [2],
-				display_only: true,
-				prompt_only: true,
-				min_depth: null,
-				max_depth: null,
-				disabled: false,
-				run_on_edit: false,
-				substitute_regex: 0,
-				order: 0
 			}
 		];
+
+		fetchHandler = (url) => {
+			if (url === '/api/chats/1?include_swipes=1') {
+				// Simulate backend display.regex filtering out disabled & prompt-only rules.
+				return jsonResponse({
+					...makeSampleChat([{ id: 101, floor: 0, role: 'assistant', content: 'hi' }]),
+					display: {
+						char_name: 'Alice',
+						user_name: 'Bob',
+						regex: [globalList[0], charList[0]]
+					}
+				});
+			}
+			if (url === '/api/characters/10') {
+				return jsonResponse({ id: 10, name: 'Alice', avatar: '/avatar.png' });
+			}
+			if (url === '/api/regex?scope=global&owner=0') {
+				return jsonResponse(globalList);
+			}
+			if (url === '/api/regex?scope=character&owner=10') {
+				return jsonResponse(charList);
+			}
+			if (url === '/api/regex?scope=preset&owner=5') {
+				return jsonResponse(presetList);
+			}
+			if (url === '/api/presets/5/st-settings') {
+				return jsonResponse({
+					preset_settings_openai: 'MyPreset',
+					prompts: [],
+					prompt_order: []
+				});
+			}
+			if (url.startsWith('/api/chats/1/lorebooks') || url === '/api/lorebooks') {
+				return jsonResponse([]);
+			}
+			return jsonResponse({});
+		};
+
+		host.cache.activePresetId = null;
+		await host.cache.load(1);
+		await host.setActivePreset(5);
 
 		const b = host.createIframeBindings({ iframeId: 'script-regex-test', scriptId: 'srx' });
 		assert.equal((b.isCharacterTavernRegexesEnabled as () => boolean)(), true);
@@ -1416,7 +1468,7 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		const charRules = getTavernRegexes({ type: 'character', name: 'current' });
 		assert.deepEqual(
 			charRules.map((r) => r.script_name),
-			['CharRule1', 'CharRule2']
+			['CharDisabledRule1', 'CharRule2']
 		);
 		assert.equal(charRules[0].id, '1');
 		assert.equal(charRules[0].enabled, false);
@@ -1445,6 +1497,7 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 
 		const presetRules = getTavernRegexes({ type: 'preset', name: 'in_use' });
 		assert.equal(presetRules.length, 1);
+		assert.equal(presetRules[0].script_name, 'PresetPromptOnlyRule');
 		assert.deepEqual(presetRules[0].destination, { display: false, prompt: true });
 		assert.deepEqual(presetRules[0].source, {
 			user_input: false,
@@ -1457,6 +1510,12 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		const globalRules = getTavernRegexes({ type: 'global' });
 		assert.equal(globalRules.length, 1);
 		assert.deepEqual(globalRules[0].destination, { display: true, prompt: true });
+
+		// No option -> all scopes in canonical order: global -> preset -> character, then order, then id.
+		assert.deepEqual(
+			getTavernRegexes().map((r) => r.script_name),
+			['GlobalRule', 'PresetPromptOnlyRule', 'CharDisabledRule1', 'CharRule2']
+		);
 
 		host.unregisterIframe('script-regex-test');
 	});

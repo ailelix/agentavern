@@ -6,7 +6,8 @@ import type {
 	ChatDetail,
 	ChatLorebook,
 	ChatMessage,
-	LorebookItem
+	LorebookItem,
+	RegexScript
 } from '../lib/types.ts';
 import type { CompatChatMessage } from './types.ts';
 
@@ -208,6 +209,16 @@ export class CompatSyncCache {
 	stCharacter: Record<string, unknown> | null = null;
 	chatLorebooks: ChatLorebook[] = [];
 	lorebooks: LorebookItem[] = [];
+	/** Unfiltered regex scripts per scope (includes disabled and prompt-only rules). */
+	regexes: {
+		global: RegexScript[];
+		character: RegexScript[];
+		preset: RegexScript[];
+	} = {
+		global: [],
+		character: [],
+		preset: []
+	};
 	floors: CachedFloor[] = [];
 	variables: {
 		global: Record<string, unknown>;
@@ -303,6 +314,9 @@ export class CompatSyncCache {
 			presetRes,
 			chatLorebooks,
 			lorebooks,
+			globalRegexes,
+			charRegexes,
+			presetRegexes,
 			fallbackRawStates,
 			fallbackCompatVars
 		] = await Promise.all([
@@ -319,6 +333,11 @@ export class CompatSyncCache {
 				: Promise.resolve(null),
 			api.getChatLorebooks(chat.id),
 			api.listLorebooks(),
+			api.listRegex('global', 0).catch(() => []),
+			api.listRegex('character', chat.character_id).catch(() => []),
+			this.activePresetId
+				? api.listRegex('preset', this.activePresetId).catch(() => [])
+				: Promise.resolve([]),
 			needsFallbackMsgVars
 				? Promise.all(
 						chat.messages.map((m) =>
@@ -343,6 +362,11 @@ export class CompatSyncCache {
 		this.stCharacter = stCharacter;
 		this.chatLorebooks = chatLorebooks;
 		this.lorebooks = lorebooks;
+		this.regexes = {
+			global: Array.isArray(globalRegexes) ? globalRegexes : [],
+			character: Array.isArray(charRegexes) ? charRegexes : [],
+			preset: Array.isArray(presetRegexes) ? presetRegexes : []
+		};
 
 		if (globalRes.revision !== undefined) {
 			this.revisions.set(this.varBucketKey('global', 0), globalRes.revision);
@@ -461,6 +485,22 @@ export class CompatSyncCache {
 				`getVariables(preset:${presetId})`,
 				err instanceof ApiError ? err.message : String(err)
 			);
+		}
+	}
+
+	async loadPresetRegexes(presetId: number | null): Promise<void> {
+		if (!this.regexes) {
+			this.regexes = { global: [], character: [], preset: [] };
+		}
+		if (!presetId) {
+			this.regexes.preset = [];
+			return;
+		}
+		try {
+			const list = await api.listRegex('preset', presetId);
+			this.regexes.preset = Array.isArray(list) ? list : [];
+		} catch {
+			this.regexes.preset = [];
 		}
 	}
 
