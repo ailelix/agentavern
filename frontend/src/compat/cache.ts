@@ -1,6 +1,7 @@
 import { api, ApiError } from '../lib/api.ts';
 import { compatReport } from '../lib/compatReport.ts';
 import type {
+	BackendVariableScope,
 	CharacterDetail,
 	ChatDetail,
 	ChatLorebook,
@@ -13,6 +14,8 @@ export interface CachedFloor extends CompatChatMessage {
 	dbId: number;
 	swipeTotal: number;
 	siblingIds: number[];
+	compatVars?: Record<string, unknown>;
+	hasStatData?: boolean;
 }
 
 export function deepClone<T>(val: T): T {
@@ -155,9 +158,50 @@ export function mergeDeep(
 	return target;
 }
 
+export function combineMessageVars(
+	compatVars: Record<string, unknown> | null | undefined,
+	statData: Record<string, unknown> | null | undefined,
+	hasStatData = false
+): Record<string, unknown> {
+	const out: Record<string, unknown> =
+		compatVars && typeof compatVars === 'object' && !Array.isArray(compatVars)
+			? deepClone(compatVars)
+			: {};
+	const statObj =
+		statData && typeof statData === 'object' && !Array.isArray(statData) ? statData : null;
+	if (statObj && (hasStatData || Object.keys(statObj).length > 0)) {
+		out.stat_data = deepClone(statObj);
+	}
+	return out;
+}
+
+export function buildFloorSwipes(
+	content: string,
+	statData: Record<string, unknown>,
+	swipeId: number,
+	swipeTotal: number,
+	compatVars: Record<string, unknown> = {}
+): { swipes: string[]; swipes_data: Record<string, unknown>[] } {
+	const len = Math.max(1, swipeTotal, swipeId + 1);
+	const swipes = Array<string>(len).fill('');
+	swipes[swipeId] = content;
+	const swipes_data: Record<string, unknown>[] = Array.from({ length: len }, () => ({}));
+	swipes_data[swipeId] = combineMessageVars(compatVars, statData, true);
+	return { swipes, swipes_data };
+}
+
+function stableJson(val: unknown): string {
+	try {
+		return JSON.stringify(val);
+	} catch {
+		return '';
+	}
+}
+
 export class CompatSyncCache {
 	chatId = 0;
 	characterId = 0;
+	activePresetId: number | null = null;
 	chatDetail: ChatDetail | null = null;
 	characterDetail: CharacterDetail | null = null;
 	/** The card as SillyTavern stores it, for getContext().characters; null if unavailable. */
@@ -169,55 +213,215 @@ export class CompatSyncCache {
 		global: Record<string, unknown>;
 		character: Record<string, unknown>;
 		chat: Record<string, unknown>;
+		preset: Record<string, unknown>;
+		extensions: Record<string, Record<string, unknown>>;
+		scripts: Record<string, Record<string, unknown>>;
 	} = {
 		global: {},
 		character: {},
-		chat: {}
+		chat: {},
+		preset: {},
+		extensions: {},
+		scripts: {}
 	};
 
+	onVariablesChanged?: (scope: string, data: Record<string, unknown>, key?: string) => void;
+	onStateChanged?: (floor: number, statData: Record<string, unknown>) => void;
+
+	private writeQueues = new Map<string, Promise<void>>();
+	private revisions = new Map<string, number>();
+
+	private varBucketKey(scope: BackendVariableScope, owner: number, key = ''): string {
+		return `${scope}:${owner}:${key}`;
+	}
+
+	private resolveScopeOwner(scope: BackendVariableScope): number {
+		switch (scope) {
+			case 'global':
+			case 'extension':
+				return 0;
+			case 'character':
+				return this.characterId;
+			case 'chat':
+			case 'script':
+				return this.chatId;
+			case 'preset':
+				return this.activePresetId ?? 0;
+		}
+	}
+
+	private enqueueWrite(bucketKey: string, label: string, task: () => Promise<void>): Promise<void> {
+		const prev = this.writeQueues.get(bucketKey) ?? Promise.resolve();
+		const next = prev
+			.catch(() => {})
+			.then(async () => {
+				try {
+					await task();
+				} catch (err) {
+					if (err instanceof ApiError && err.variableRevision !== undefined) {
+						this.revisions.set(bucketKey, err.variableRevision);
+					}
+					const msg = err instanceof ApiError ? err.message : String(err);
+					compatReport.recordWriteFailure(label, msg);
+				}
+			});
+		this.writeQueues.set(bucketKey, next);
+		void next.finally(() => {
+			if (this.writeQueues.get(bucketKey) === next) {
+				this.writeQueues.delete(bucketKey);
+			}
+		});
+		return next;
+	}
+
+	async flushWrites(): Promise<void> {
+		while (this.writeQueues.size > 0) {
+			await Promise.allSettled([...this.writeQueues.values()]);
+		}
+	}
+
 	async load(chatId: number): Promise<void> {
+		const prevChatId = this.chatId;
 		this.chatId = chatId;
-		const chat = await api.getChat(chatId);
+		if (prevChatId !== chatId) {
+			this.variables.scripts = {};
+		}
+		const chat = await api.getChat(chatId, { includeSwipes: true });
 		this.chatDetail = chat;
 		this.characterId = chat.character_id;
+
+		const needsFallbackMsgVars = chat.messages.some(
+			(m) => !Array.isArray(m.swipes) || m.swipes.length === 0
+		);
 
 		const [
 			charDetail,
 			stCharacter,
-			globalVars,
-			charVars,
-			chatVars,
+			globalRes,
+			charRes,
+			chatRes,
+			presetRes,
 			chatLorebooks,
 			lorebooks,
-			rawStates
+			fallbackRawStates,
+			fallbackCompatVars
 		] = await Promise.all([
 			api.getCharacter(chat.character_id),
 			api.getSTCharacter(chat.character_id).catch(() => null),
-			api.getVariables('global', 0),
-			api.getVariables('character', chat.character_id),
-			api.getVariables('chat', chat.id),
+			api.getVariablesWithRevision('global', 0),
+			api.getVariablesWithRevision('character', chat.character_id),
+			api.getVariablesWithRevision('chat', chat.id),
+			this.activePresetId
+				? api.getVariablesWithRevision('preset', this.activePresetId).catch(() => ({
+						data: {},
+						revision: undefined
+					}))
+				: Promise.resolve(null),
 			api.getChatLorebooks(chat.id),
 			api.listLorebooks(),
-			Promise.all(
-				chat.messages.map((m) =>
-					api.getMessageRawState(m.id).catch(() => ({ data: {}, schema: null }))
-				)
-			)
+			needsFallbackMsgVars
+				? Promise.all(
+						chat.messages.map((m) =>
+							Array.isArray(m.swipes) && m.swipes.length > 0
+								? Promise.resolve(null)
+								: api.getMessageRawState(m.id).catch(() => ({ data: {}, schema: null }))
+						)
+					)
+				: Promise.resolve([]),
+			needsFallbackMsgVars
+				? Promise.all(
+						chat.messages.map((m) =>
+							Array.isArray(m.swipes) && m.swipes.length > 0
+								? Promise.resolve(null)
+								: api.getMessageCompatVars(m.id).catch(() => ({}))
+						)
+					)
+				: Promise.resolve([])
 		]);
 
 		this.characterDetail = charDetail;
 		this.stCharacter = stCharacter;
 		this.chatLorebooks = chatLorebooks;
 		this.lorebooks = lorebooks;
+
+		if (globalRes.revision !== undefined) {
+			this.revisions.set(this.varBucketKey('global', 0), globalRes.revision);
+		}
+		if (charRes.revision !== undefined) {
+			this.revisions.set(this.varBucketKey('character', chat.character_id), charRes.revision);
+		}
+		if (chatRes.revision !== undefined) {
+			this.revisions.set(this.varBucketKey('chat', chat.id), chatRes.revision);
+		}
+		if (presetRes && this.activePresetId && presetRes.revision !== undefined) {
+			this.revisions.set(this.varBucketKey('preset', this.activePresetId), presetRes.revision);
+		}
+
 		this.variables = {
-			global: globalVars ?? {},
-			character: charVars ?? {},
-			chat: chatVars ?? {}
+			global: globalRes.data ?? {},
+			character: charRes.data ?? {},
+			chat: chatRes.data ?? {},
+			preset: presetRes ? (presetRes.data ?? {}) : (this.variables.preset ?? {}),
+			extensions: this.variables.extensions ?? {},
+			scripts: this.variables.scripts ?? {}
 		};
 
 		this.floors = chat.messages.map((m: ChatMessage, idx: number) => {
-			const statData = (rawStates[idx]?.data ?? {}) as Record<string, unknown>;
 			const name = m.role === 'user' ? chat.persona_name || 'User' : chat.character_name;
+			const swipeId = Math.max(0, (m.swipe?.index ?? 1) - 1);
+			const swipeTotal = m.swipe?.total ?? 1;
+
+			if (Array.isArray(m.swipes) && m.swipes.length > 0) {
+				const swipes = m.swipes.map((s) => s.content);
+				const swipes_data = m.swipes.map((s) =>
+					combineMessageVars(
+						s.compat_vars,
+						s.state_data,
+						s.state_data !== null && s.state_data !== undefined
+					)
+				);
+				const activeIdx = Math.max(
+					0,
+					m.swipes.findIndex((s) => s.id === m.id)
+				);
+				const activeSwipe = m.swipes[activeIdx] ?? m.swipes[Math.min(swipeId, m.swipes.length - 1)];
+				const compatVars = deepClone(activeSwipe?.compat_vars ?? {});
+				const hasStatData =
+					activeSwipe?.state_data !== null && activeSwipe?.state_data !== undefined;
+				const statData =
+					activeSwipe?.state_data && typeof activeSwipe.state_data === 'object'
+						? deepClone(activeSwipe.state_data)
+						: {};
+				const combined = combineMessageVars(compatVars, statData, hasStatData);
+				return {
+					dbId: m.id,
+					message_id: m.floor,
+					name,
+					role: m.role,
+					is_hidden: false,
+					message: m.content,
+					data: combined,
+					compatVars,
+					hasStatData,
+					extra: {},
+					swipe_id: activeIdx,
+					swipes,
+					swipes_data,
+					swipeTotal: Math.max(swipeTotal, m.swipes.length),
+					siblingIds: m.swipe?.siblings ?? m.swipes.map((s) => s.id)
+				};
+			}
+
+			const rawData = (fallbackRawStates[idx]?.data ?? {}) as Record<string, unknown>;
+			const compatVars = deepClone((fallbackCompatVars[idx] ?? {}) as Record<string, unknown>);
+			const hasStatData = Object.keys(rawData).length > 0;
+			const { swipes, swipes_data } = buildFloorSwipes(
+				m.content,
+				rawData,
+				swipeId,
+				swipeTotal,
+				compatVars
+			);
 			return {
 				dbId: m.id,
 				message_id: m.floor,
@@ -225,59 +429,286 @@ export class CompatSyncCache {
 				role: m.role,
 				is_hidden: false,
 				message: m.content,
-				data: { stat_data: statData },
+				data: combineMessageVars(compatVars, rawData, hasStatData),
+				compatVars,
+				hasStatData,
 				extra: {},
-				swipe_id: Math.max(0, (m.swipe?.index ?? 1) - 1),
-				swipes: [m.content],
-				swipes_data: [{ stat_data: deepClone(statData) }],
-				swipeTotal: m.swipe?.total ?? 1,
+				swipe_id: swipeId,
+				swipes,
+				swipes_data,
+				swipeTotal,
 				siblingIds: m.swipe?.siblings ?? [m.id]
 			};
 		});
 	}
 
-	resolveFloorIndex(idOrDepth?: number | 'latest'): number {
+	async loadPresetVars(presetId: number | null): Promise<void> {
+		this.activePresetId = presetId;
+		if (!this.variables.preset) this.variables.preset = {};
+		if (!presetId) {
+			this.variables.preset = {};
+			return;
+		}
+		try {
+			const res = await api.getVariablesWithRevision('preset', presetId);
+			this.variables.preset = res.data ?? {};
+			if (res.revision !== undefined) {
+				this.revisions.set(this.varBucketKey('preset', presetId), res.revision);
+			}
+		} catch (err) {
+			this.variables.preset = {};
+			compatReport.recordWriteFailure(
+				`getVariables(preset:${presetId})`,
+				err instanceof ApiError ? err.message : String(err)
+			);
+		}
+	}
+
+	async ensureExtensionVars(extId: string): Promise<Record<string, unknown>> {
+		if (!extId) throw new Error('extension_id is required for extension variable scope');
+		if (!this.variables.extensions) this.variables.extensions = {};
+		const res = await api.getVariablesWithRevision('extension', 0, extId);
+		this.variables.extensions[extId] = res.data ?? {};
+		if (res.revision !== undefined) {
+			this.revisions.set(this.varBucketKey('extension', 0, extId), res.revision);
+		}
+		return deepClone(this.variables.extensions[extId]);
+	}
+
+	async ensureScriptVars(
+		scriptId: string,
+		ownerChatId = this.chatId
+	): Promise<Record<string, unknown>> {
+		if (!scriptId) throw new Error('script_id is required for script variable scope');
+		if (!this.variables.scripts) this.variables.scripts = {};
+		const res = await api.getVariablesWithRevision('script', ownerChatId, scriptId);
+		this.variables.scripts[scriptId] = res.data ?? {};
+		if (res.revision !== undefined) {
+			this.revisions.set(this.varBucketKey('script', ownerChatId, scriptId), res.revision);
+		}
+		return deepClone(this.variables.scripts[scriptId]);
+	}
+
+	resolveLatestNonSystemIndex(): number {
+		for (let i = this.floors.length - 1; i >= 0; i--) {
+			if (this.floors[i].role !== 'system') return i;
+		}
+		return -1;
+	}
+
+	resolveFloorIndex(idOrDepth?: number | 'latest', options?: { skipSystem?: boolean }): number {
 		const n = this.floors.length;
 		if (n === 0) return -1;
-		if (idOrDepth === undefined || idOrDepth === 'latest') return n - 1;
+		if (idOrDepth === undefined || idOrDepth === 'latest') {
+			return options?.skipSystem ? this.resolveLatestNonSystemIndex() : n - 1;
+		}
+		if (!Number.isInteger(idOrDepth)) return -1;
 		const idx = idOrDepth < 0 ? n + idOrDepth : idOrDepth;
 		if (idx < 0 || idx >= n) return -1;
 		return idx;
 	}
 
 	getScopeVars(scope: 'global' | 'character' | 'chat'): Record<string, unknown> {
-		return deepClone(this.variables[scope]);
+		return this.getScopedVars(scope);
 	}
 
 	setScopeVars(scope: 'global' | 'character' | 'chat', next: Record<string, unknown>): void {
-		const copy = deepClone(next);
-		this.variables[scope] = copy;
-		const owner = scope === 'global' ? 0 : scope === 'character' ? this.characterId : this.chatId;
-		void api.putVariables(scope, owner, copy).catch((err) => {
-			const msg = err instanceof ApiError ? err.message : String(err);
-			compatReport.recordWriteFailure(`putVariables(${scope})`, msg);
+		void this.setScopedVars(scope, next);
+	}
+
+	getScopedVars(scope: BackendVariableScope, key?: string): Record<string, unknown> {
+		switch (scope) {
+			case 'global':
+			case 'character':
+			case 'chat':
+				return deepClone(this.variables[scope] ?? {});
+			case 'preset':
+				if (!this.activePresetId) {
+					throw new Error('No active preset for preset variable scope');
+				}
+				return deepClone(this.variables.preset ?? {});
+			case 'extension':
+				if (!key) throw new Error('extension_id is required for extension variable scope');
+				return deepClone(this.variables.extensions?.[key] ?? {});
+			case 'script':
+				if (!key) throw new Error('script_id is required for script variable scope');
+				return deepClone(this.variables.scripts?.[key] ?? {});
+		}
+	}
+
+	setScopedVars(
+		scope: BackendVariableScope,
+		next: Record<string, unknown>,
+		key?: string
+	): Promise<void> {
+		const copy = deepClone(next ?? {});
+		if (scope === 'preset' && !this.activePresetId) {
+			throw new Error('No active preset for preset variable scope');
+		}
+		if (scope === 'extension' && !key) {
+			throw new Error('extension_id is required for extension variable scope');
+		}
+		if (scope === 'script' && !key) {
+			throw new Error('script_id is required for script variable scope');
+		}
+
+		if (scope === 'global' || scope === 'character' || scope === 'chat' || scope === 'preset') {
+			this.variables[scope] = copy;
+		} else if (scope === 'extension') {
+			if (!this.variables.extensions) this.variables.extensions = {};
+			this.variables.extensions[key!] = copy;
+		} else {
+			if (!this.variables.scripts) this.variables.scripts = {};
+			this.variables.scripts[key!] = copy;
+		}
+
+		const owner = this.resolveScopeOwner(scope);
+		const normalizedKey = scope === 'extension' || scope === 'script' ? key! : '';
+		const bucketKey = this.varBucketKey(scope, owner, normalizedKey);
+		const label = normalizedKey
+			? `putVariables(${scope}:${normalizedKey})`
+			: `putVariables(${scope})`;
+
+		this.onVariablesChanged?.(scope, deepClone(copy), normalizedKey || undefined);
+
+		return this.enqueueWrite(bucketKey, label, async () => {
+			const expectedRev = this.revisions.get(bucketKey);
+			const res = await api.putVariablesWithRevision(
+				scope,
+				owner,
+				copy,
+				normalizedKey || undefined,
+				expectedRev
+			);
+			if (res.revision !== undefined) {
+				this.revisions.set(bucketKey, res.revision);
+			}
 		});
 	}
 
-	getMessageStateData(idOrDepth?: number | 'latest'): Record<string, unknown> {
-		const idx = this.resolveFloorIndex(idOrDepth);
+	getMessageStateData(
+		idOrDepth?: number | 'latest',
+		options?: { skipSystem?: boolean }
+	): Record<string, unknown> {
+		const idx = this.resolveFloorIndex(idOrDepth, options);
 		if (idx === -1) return {};
 		return deepClone((this.floors[idx].data?.stat_data as Record<string, unknown>) ?? {});
 	}
 
-	setMessageStateData(
+	getMessageVars(
+		idOrDepth?: number | 'latest',
+		options?: { skipSystem?: boolean }
+	): Record<string, unknown> {
+		const idx = this.resolveFloorIndex(idOrDepth, options);
+		if (idx === -1) return {};
+		const floor = this.floors[idx];
+		const rawStat =
+			floor.data?.stat_data && typeof floor.data.stat_data === 'object'
+				? (floor.data.stat_data as Record<string, unknown>)
+				: null;
+		const hasStat = Boolean(floor.hasStatData || (rawStat && Object.keys(rawStat).length > 0));
+		return combineMessageVars(floor.compatVars, rawStat, hasStat);
+	}
+
+	setMessageVars(
 		idOrDepth: number | 'latest' | undefined,
-		statData: Record<string, unknown>
+		vars: Record<string, unknown>,
+		options?: { skipSystem?: boolean }
 	): number {
-		const idx = this.resolveFloorIndex(idOrDepth);
+		const idx = this.resolveFloorIndex(idOrDepth, options);
 		if (idx === -1) return -1;
 		const floor = this.floors[idx];
-		const copy = deepClone(statData);
-		floor.data = { ...(floor.data ?? {}), stat_data: copy };
-		void api.putMessageRawState(floor.dbId, copy).catch((err) => {
-			const msg = err instanceof ApiError ? err.message : String(err);
-			compatReport.recordWriteFailure(`putMessageRawState(#${floor.message_id})`, msg);
-		});
+		const input = vars && typeof vars === 'object' && !Array.isArray(vars) ? vars : {};
+
+		const prevCompat = floor.compatVars ?? {};
+		const nextCompat: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(input)) {
+			if (k !== 'stat_data') nextCompat[k] = deepClone(v);
+		}
+		const compatChanged = stableJson(prevCompat) !== stableJson(nextCompat);
+		floor.compatVars = nextCompat;
+		if (compatChanged) {
+			const compatCopy = deepClone(nextCompat);
+			void this.enqueueWrite(
+				`msg:${floor.dbId}:compat`,
+				`putMessageCompatVars(#${floor.message_id})`,
+				async () => {
+					await api.putMessageCompatVars(floor.dbId, compatCopy);
+				}
+			);
+		}
+
+		const hasStatKey = Object.prototype.hasOwnProperty.call(input, 'stat_data');
+		if (hasStatKey) {
+			const prevStat =
+				floor.data?.stat_data && typeof floor.data.stat_data === 'object'
+					? (floor.data.stat_data as Record<string, unknown>)
+					: {};
+			const nextStat =
+				input.stat_data && typeof input.stat_data === 'object' && !Array.isArray(input.stat_data)
+					? deepClone(input.stat_data as Record<string, unknown>)
+					: {};
+			const statChanged = !floor.hasStatData || stableJson(prevStat) !== stableJson(nextStat);
+			floor.hasStatData = true;
+			if (statChanged) {
+				floor.data = combineMessageVars(floor.compatVars, nextStat, true);
+				const statCopy = deepClone(nextStat);
+				void this.enqueueWrite(
+					`msg:${floor.dbId}:state`,
+					`putMessageRawState(#${floor.message_id})`,
+					async () => {
+						await api.putMessageRawState(floor.dbId, statCopy);
+					}
+				);
+				this.onStateChanged?.(floor.message_id, deepClone(statCopy));
+			} else {
+				floor.data = combineMessageVars(floor.compatVars, prevStat, true);
+			}
+		} else {
+			const existingStat =
+				floor.data?.stat_data && typeof floor.data.stat_data === 'object'
+					? (floor.data.stat_data as Record<string, unknown>)
+					: null;
+			const hasExistingStat = Boolean(
+				floor.hasStatData || (existingStat && Object.keys(existingStat).length > 0)
+			);
+			floor.data = combineMessageVars(floor.compatVars, existingStat, hasExistingStat);
+		}
+
+		if (Array.isArray(floor.swipes_data)) {
+			const sid = floor.swipe_id ?? 0;
+			if (sid >= 0 && sid < floor.swipes_data.length) {
+				floor.swipes_data[sid] = deepClone(floor.data);
+			}
+		}
+		return floor.message_id;
+	}
+
+	setMessageStateData(
+		idOrDepth: number | 'latest' | undefined,
+		statData: Record<string, unknown>,
+		options?: { skipSystem?: boolean }
+	): number {
+		const idx = this.resolveFloorIndex(idOrDepth, options);
+		if (idx === -1) return -1;
+		const floor = this.floors[idx];
+		const copy = deepClone(statData ?? {});
+		floor.hasStatData = true;
+		floor.data = combineMessageVars(floor.compatVars, copy, true);
+		if (Array.isArray(floor.swipes_data)) {
+			const sid = floor.swipe_id ?? 0;
+			if (sid >= 0 && sid < floor.swipes_data.length) {
+				floor.swipes_data[sid] = deepClone(floor.data);
+			}
+		}
+		this.onStateChanged?.(floor.message_id, deepClone(copy));
+		void this.enqueueWrite(
+			`msg:${floor.dbId}:state`,
+			`putMessageRawState(#${floor.message_id})`,
+			async () => {
+				await api.putMessageRawState(floor.dbId, copy);
+			}
+		);
 		return floor.message_id;
 	}
 }

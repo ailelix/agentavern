@@ -15,14 +15,15 @@ import { createMvuGlobal, MVU_EVENTS, type MvuData } from './mvu.ts';
 import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 import { wrapWithCompatProxy } from './proxy.ts';
 import { executeSlashCommand, type SlashExecContext } from './slash.ts';
-import { TopSillyTavern } from './stContext.ts';
+import { st_event_types, TopSillyTavern } from './stContext.ts';
 import {
 	diffLoreEntryPatch,
-	fromSTWorldbookEntry,
+	fromWorldbookEntry,
 	resolveCharWorldbookNames,
-	toSTWorldbookEntry,
+	toWorldbookEntry,
 	type CharWorldbookNames,
-	type STWorldbookEntry
+	type WorldbookEntry,
+	type WorldbookEntryInput
 } from './worldbook.ts';
 import type {
 	CallGenerateOptions,
@@ -61,10 +62,12 @@ class CompatHostRuntime implements CompatGlobal {
 			position: string;
 			depth: number;
 			once: boolean;
+			inFlight?: boolean;
 		}
 	>();
 	private initPromise: Promise<void> | null = null;
 	private loadedChatId = 0;
+	readonly topMvu = createMvuGlobal(this.cache, this.bus, () => undefined);
 	readonly topST = new TopSillyTavern(this.bus, this.cache, {
 		generateRaw: (prompts) => this.runGenerateRaw({ ordered_prompts: prompts }),
 		runSlash: (text) => executeSlashCommand(text, this.buildSlashContext(undefined)),
@@ -79,11 +82,13 @@ class CompatHostRuntime implements CompatGlobal {
 
 	setHooks(hooks: CompatHostHooks) {
 		this.hooks = hooks;
+		this.cache.onVariablesChanged = hooks.onVariablesChanged;
+		this.cache.onStateChanged = hooks.onStateChanged;
 	}
 
 	async initChat(chatId: number, hooks?: CompatHostHooks): Promise<void> {
 		if (hooks) {
-			this.hooks = hooks;
+			this.setHooks(hooks);
 		}
 		if (this.loadedChatId === chatId && this.initPromise) {
 			return this.initPromise;
@@ -92,21 +97,36 @@ class CompatHostRuntime implements CompatGlobal {
 			this.injectedPrompts.clear();
 		}
 		this.loadedChatId = chatId;
-		void this.topST.setChat(chatId);
-		this.initPromise = this.cache.load(chatId).catch((err) => {
-			compatReport.recordWriteFailure('initChat', err instanceof Error ? err.message : String(err));
-		});
+		this.initPromise = Promise.all([this.topST.setChat(chatId), this.cache.load(chatId)])
+			.then(() => undefined)
+			.catch((err) => {
+				compatReport.recordWriteFailure(
+					'initChat',
+					err instanceof Error ? err.message : String(err)
+				);
+			});
 		return this.initPromise;
 	}
 
 	/** Sets the preset that top-level scripts see as SillyTavern's chat-completion preset. */
 	async setActivePreset(presetId: number | null): Promise<void> {
-		await this.topST.setPreset(presetId);
+		await Promise.all([this.topST.setPreset(presetId), this.cache.loadPresetVars(presetId)]);
+	}
+
+	async flushWrites(): Promise<void> {
+		await this.cache.flushWrites();
+	}
+
+	async preloadScriptVars(scriptIds: string[]): Promise<void> {
+		await Promise.allSettled(
+			scriptIds.filter(Boolean).map((sid) => this.cache.ensureScriptVars(sid))
+		);
 	}
 
 	async refreshCache(chatId?: number): Promise<void> {
 		const id = chatId ?? this.cache.chatId;
 		if (!id) return;
+		await this.cache.flushWrites();
 		this.loadedChatId = id;
 		this.initPromise = this.cache.load(id).catch((err) => {
 			compatReport.recordWriteFailure(
@@ -140,30 +160,41 @@ class CompatHostRuntime implements CompatGlobal {
 		await this.bus.emit(event, ...args);
 	}
 
-	injectPrompts = (prompts: ScriptPromptInjection[], options?: InjectPromptsOptions): void => {
-		if (!Array.isArray(prompts)) return;
-		const once = Boolean(options?.once);
-		for (const item of prompts) {
-			if (!item || typeof item !== 'object') continue;
-			const id = item.id !== undefined && item.id !== null ? String(item.id) : '';
-			if (!id) continue;
-			const role = item.role ?? 'system';
-			if (role !== 'system' && role !== 'user' && role !== 'assistant') continue;
-			const content = typeof item.content === 'string' ? item.content : String(item.content ?? '');
-			if (!content.trim()) {
-				this.injectedPrompts.delete(id);
-				continue;
+	injectPrompts = (
+		prompts: ScriptPromptInjection[],
+		options?: InjectPromptsOptions
+	): { uninject: () => void } => {
+		const addedIds: string[] = [];
+		if (Array.isArray(prompts)) {
+			const once = Boolean(options?.once);
+			for (const item of prompts) {
+				if (!item || typeof item !== 'object') continue;
+				const id = item.id !== undefined && item.id !== null ? String(item.id) : '';
+				if (!id) continue;
+				const role = item.role ?? 'system';
+				if (role !== 'system' && role !== 'user' && role !== 'assistant') continue;
+				const content =
+					typeof item.content === 'string' ? item.content : String(item.content ?? '');
+				if (!content.trim()) {
+					this.injectedPrompts.delete(id);
+					continue;
+				}
+				// should_scan (re-scanning injected content for lorebook keywords) is intentionally not implemented.
+				this.injectedPrompts.set(id, {
+					id,
+					role,
+					content,
+					position: typeof item.position === 'string' && item.position ? item.position : 'in_chat',
+					depth: typeof item.depth === 'number' && Number.isFinite(item.depth) ? item.depth : 0,
+					once: once || Boolean(item.once),
+					inFlight: false
+				});
+				addedIds.push(id);
 			}
-			// should_scan (re-scanning injected content for lorebook keywords) is intentionally not implemented.
-			this.injectedPrompts.set(id, {
-				id,
-				role,
-				content,
-				position: typeof item.position === 'string' && item.position ? item.position : 'in_chat',
-				depth: typeof item.depth === 'number' && Number.isFinite(item.depth) ? item.depth : 0,
-				once: once || Boolean(item.once)
-			});
 		}
+		return {
+			uninject: () => this.uninjectPrompts(addedIds)
+		};
 	};
 
 	uninjectPrompts = (ids: string[] | string): void => {
@@ -181,9 +212,9 @@ class CompatHostRuntime implements CompatGlobal {
 
 	consumeInjectedPrompts = (): CompatInjectPrompt[] => {
 		const out: CompatInjectPrompt[] = [];
-		for (const [id, entry] of this.injectedPrompts.entries()) {
+		for (const entry of this.injectedPrompts.values()) {
 			if (entry.once) {
-				this.injectedPrompts.delete(id);
+				entry.inFlight = true;
 			}
 			// position 'none' only feeds lorebook scanning in ST, which we don't do, so it never reaches the prompt.
 			if (entry.position === 'none') continue;
@@ -200,6 +231,14 @@ class CompatHostRuntime implements CompatGlobal {
 			}
 		}
 		return out;
+	};
+
+	finishGenerationInjects = (): void => {
+		for (const [id, entry] of this.injectedPrompts.entries()) {
+			if (entry.once && entry.inFlight) {
+				this.injectedPrompts.delete(id);
+			}
+		}
 	};
 
 	private mvuDataAtFloor(floor: number): MvuData {
@@ -277,6 +316,10 @@ class CompatHostRuntime implements CompatGlobal {
 		return Math.max(0, this.cache.floors.length - 1);
 	};
 
+	getCurrentCharacterName = (): string | null => {
+		return this.cache.characterDetail?.name || this.cache.chatDetail?.character_name || null;
+	};
+
 	getCharData = () => {
 		const ch = this.cache.characterDetail;
 		if (!ch) return null;
@@ -306,8 +349,21 @@ class CompatHostRuntime implements CompatGlobal {
 		);
 	};
 
+	private async refreshLorebooksCache(): Promise<void> {
+		const [books, bound] = await Promise.all([
+			api.listLorebooks(),
+			this.cache.chatId ? api.getChatLorebooks(this.cache.chatId) : Promise.resolve([])
+		]);
+		this.cache.lorebooks = books;
+		if (this.cache.chatId) {
+			this.cache.chatLorebooks = bound;
+			this.hooks.onLorebooksChange?.(bound);
+		}
+	}
+
 	private async findLorebookByName(name: string) {
 		const books = await api.listLorebooks();
+		this.cache.lorebooks = books;
 		const book = books.find((b) => b.name === name);
 		if (!book) {
 			throw new Error(`Worldbook "${name}" not found`);
@@ -315,41 +371,66 @@ class CompatHostRuntime implements CompatGlobal {
 		return book;
 	}
 
-	getWorldbook = async (name: string): Promise<STWorldbookEntry[]> => {
-		const book = await this.findLorebookByName(name);
-		const entries = await api.listLoreEntries(book.id);
-		return entries.map(toSTWorldbookEntry);
+	getWorldbookNames = (): string[] => {
+		return this.cache.lorebooks.map((b) => b.name);
 	};
 
-	replaceWorldbook = async (
+	getChatWorldbookName = (): string | null => {
+		return resolveCharWorldbookNames(
+			this.cache.chatLorebooks,
+			this.cache.lorebooks,
+			this.cache.characterDetail?.lorebook_id ?? null
+		).primary;
+	};
+
+	rebindChatWorldbook = async (name: string | null): Promise<void> => {
+		const chatId = this.cache.chatId;
+		if (!chatId) throw new Error('no active chat');
+		let nextIds: number[] = [];
+		if (name !== null && name !== '') {
+			const book = await this.findLorebookByName(name);
+			nextIds = [book.id];
+		}
+		const bound = await api.setChatLorebooks(chatId, nextIds);
+		this.cache.chatLorebooks = bound;
+		this.hooks.onLorebooksChange?.(bound);
+	};
+
+	getWorldbook = async (name: string): Promise<WorldbookEntry[]> => {
+		const book = await this.findLorebookByName(name);
+		const entries = await api.listLoreEntries(book.id);
+		return entries.map(toWorldbookEntry);
+	};
+
+	private async replaceWorldbookInternal(
 		name: string,
-		entries: Array<Partial<STWorldbookEntry>>
-	): Promise<STWorldbookEntry[]> => {
+		entries: WorldbookEntryInput[]
+	): Promise<WorldbookEntry[]> {
 		const book = await this.findLorebookByName(name);
 		const existing = await api.listLoreEntries(book.id);
 		const existingById = new Map(existing.map((e) => [e.id, e]));
 		const seenIds = new Set<number>();
-		const result: STWorldbookEntry[] = [];
+		const result: WorldbookEntry[] = [];
 
-		for (const stEntry of Array.isArray(entries) ? entries : []) {
-			if (!stEntry || typeof stEntry !== 'object') continue;
+		for (const wbEntry of Array.isArray(entries) ? entries : []) {
+			if (!wbEntry || typeof wbEntry !== 'object') continue;
 			const uid =
-				typeof stEntry.uid === 'number' && Number.isFinite(stEntry.uid) ? stEntry.uid : null;
+				typeof wbEntry.uid === 'number' && Number.isFinite(wbEntry.uid) ? wbEntry.uid : null;
 			if (uid !== null && existingById.has(uid)) {
 				seenIds.add(uid);
 				const orig = existingById.get(uid)!;
-				const mapped = fromSTWorldbookEntry(stEntry, orig);
+				const mapped = fromWorldbookEntry(wbEntry, orig);
 				const patch = diffLoreEntryPatch(orig, mapped);
 				if (patch) {
 					const updated = await api.patchLoreEntry(orig.id, patch);
-					result.push(toSTWorldbookEntry(updated));
+					result.push(toWorldbookEntry(updated));
 				} else {
-					result.push(toSTWorldbookEntry(orig));
+					result.push(toWorldbookEntry(orig));
 				}
 			} else {
-				const mapped = fromSTWorldbookEntry(stEntry);
+				const mapped = fromWorldbookEntry(wbEntry);
 				const created = await api.createLoreEntry(book.id, mapped);
-				result.push(toSTWorldbookEntry(created));
+				result.push(toWorldbookEntry(created));
 			}
 		}
 
@@ -360,18 +441,112 @@ class CompatHostRuntime implements CompatGlobal {
 		}
 
 		return result;
+	}
+
+	replaceWorldbook = async (name: string, entries: WorldbookEntryInput[]): Promise<void> => {
+		await this.replaceWorldbookInternal(name, entries);
 	};
 
 	updateWorldbookWith = async (
 		name: string,
-		updater: (
-			entries: STWorldbookEntry[]
-		) => Array<Partial<STWorldbookEntry>> | Promise<Array<Partial<STWorldbookEntry>>>,
+		updater: (entries: WorldbookEntry[]) => WorldbookEntryInput[] | Promise<WorldbookEntryInput[]>,
 		_options?: { render?: boolean }
-	): Promise<STWorldbookEntry[]> => {
+	): Promise<WorldbookEntry[]> => {
 		const current = await this.getWorldbook(name);
 		const next = await updater(current);
-		return this.replaceWorldbook(name, next);
+		return this.replaceWorldbookInternal(name, next);
+	};
+
+	createWorldbook = async (name: string, entries?: WorldbookEntryInput[]): Promise<boolean> => {
+		const books = await api.listLorebooks();
+		if (books.some((b) => b.name === name)) {
+			this.cache.lorebooks = books;
+			return false;
+		}
+		const created = await api.createLorebook(name);
+		if (Array.isArray(entries)) {
+			for (const entry of entries) {
+				if (!entry || typeof entry !== 'object') continue;
+				const mapped = fromWorldbookEntry(entry);
+				await api.createLoreEntry(created.id, mapped);
+			}
+		}
+		await this.refreshLorebooksCache();
+		return true;
+	};
+
+	createOrReplaceWorldbook = async (
+		name: string,
+		entries?: WorldbookEntryInput[]
+	): Promise<boolean> => {
+		const books = await api.listLorebooks();
+		this.cache.lorebooks = books;
+		if (books.some((b) => b.name === name)) {
+			await this.replaceWorldbookInternal(name, entries ?? []);
+			await this.refreshLorebooksCache();
+			return false;
+		}
+		await this.createWorldbook(name, entries);
+		return true;
+	};
+
+	deleteWorldbook = async (name: string): Promise<boolean> => {
+		const books = await api.listLorebooks();
+		const book = books.find((b) => b.name === name);
+		if (!book) {
+			this.cache.lorebooks = books;
+			return false;
+		}
+		await api.deleteLorebook(book.id);
+		this.cache.lorebooks = books.filter((b) => b.id !== book.id);
+		const nextBound = this.cache.chatLorebooks.filter((b) => b.id !== book.id);
+		if (nextBound.length !== this.cache.chatLorebooks.length) {
+			this.cache.chatLorebooks = nextBound;
+			this.hooks.onLorebooksChange?.(nextBound);
+		}
+		return true;
+	};
+
+	createWorldbookEntries = async (
+		name: string,
+		entries: WorldbookEntryInput[]
+	): Promise<{ worldbook: WorldbookEntry[]; new_entries: WorldbookEntry[] }> => {
+		const book = await this.findLorebookByName(name);
+		const newEntries: WorldbookEntry[] = [];
+		for (const entry of Array.isArray(entries) ? entries : []) {
+			if (!entry || typeof entry !== 'object') continue;
+			const mapped = fromWorldbookEntry(entry);
+			const created = await api.createLoreEntry(book.id, mapped);
+			newEntries.push(toWorldbookEntry(created));
+		}
+		const all = await api.listLoreEntries(book.id);
+		return {
+			worldbook: all.map(toWorldbookEntry),
+			new_entries: newEntries
+		};
+	};
+
+	deleteWorldbookEntries = async (
+		name: string,
+		predicate: (entry: WorldbookEntry) => boolean
+	): Promise<{ worldbook: WorldbookEntry[]; deleted_entries: WorldbookEntry[] }> => {
+		const book = await this.findLorebookByName(name);
+		const existing = await api.listLoreEntries(book.id);
+		const remaining: WorldbookEntry[] = [];
+		const deleted: WorldbookEntry[] = [];
+		for (const orig of existing) {
+			const wb = toWorldbookEntry(orig);
+			if (predicate(wb)) {
+				await api.deleteLoreEntry(orig.id);
+				deleted.push(wb);
+			} else {
+				remaining.push(wb);
+			}
+		}
+		return {
+			worldbook: remaining,
+			deleted_entries: deleted
+		};
 	};
 
 	errorCatched = <T extends (...args: unknown[]) => unknown>(fn: T): T => {
@@ -385,6 +560,7 @@ class CompatHostRuntime implements CompatGlobal {
 							message: err instanceof Error ? err.message : String(err),
 							stack: err instanceof Error ? err.stack : undefined
 						});
+						throw err;
 					});
 				}
 				return res;
@@ -394,7 +570,7 @@ class CompatHostRuntime implements CompatGlobal {
 					message: err instanceof Error ? err.message : String(err),
 					stack: err instanceof Error ? err.stack : undefined
 				});
-				return undefined;
+				throw err;
 			}
 		}) as T;
 	};
@@ -404,27 +580,48 @@ class CompatHostRuntime implements CompatGlobal {
 		boundFloor: number | undefined,
 		scriptKey: string
 	):
-		| { kind: 'scope'; scope: 'global' | 'character' | 'chat' }
-		| { kind: 'message'; floor: number | 'latest' }
-		| { kind: 'script'; key: string } {
+		| { kind: 'scope'; scope: 'global' | 'character' | 'chat' | 'preset' }
+		| { kind: 'extension'; key: string }
+		| { kind: 'script'; key: string }
+		| { kind: 'message'; floor: number | 'latest'; skipSystem: boolean } {
 		const t = option?.type ?? 'chat';
 		if (t === 'global' || t === 'character' || t === 'chat') {
 			return { kind: 'scope', scope: t };
 		}
-		if (t === 'message') {
-			const msgId =
-				option?.message_id !== undefined
-					? option.message_id
-					: boundFloor !== undefined
-						? boundFloor
-						: 'latest';
-			return { kind: 'message', floor: msgId };
+		if (t === 'preset') {
+			if (!this.cache.activePresetId) {
+				throw new Error('No active preset for preset variable scope');
+			}
+			return { kind: 'scope', scope: 'preset' };
+		}
+		if (t === 'extension') {
+			const extId = typeof option?.extension_id === 'string' ? option.extension_id.trim() : '';
+			if (!extId) {
+				throw new Error('extension_id is required for extension variable scope');
+			}
+			return { kind: 'extension', key: extId };
 		}
 		if (t === 'script') {
-			const sKey = option?.script_id || scriptKey || 'default';
-			return { kind: 'script', key: `__script__.${sKey}` };
+			const optId = typeof option?.script_id === 'string' ? option.script_id.trim() : '';
+			const sKey = optId || scriptKey || 'default';
+			return { kind: 'script', key: sKey };
 		}
-		return { kind: 'scope', scope: 'chat' };
+		if (t === 'message') {
+			if (option?.message_id !== undefined && option.message_id !== 'latest') {
+				const rawId = option.message_id;
+				const n = this.cache.floors.length;
+				if (typeof rawId !== 'number' || !Number.isInteger(rawId) || rawId < -n || rawId >= n) {
+					throw new Error(`Message ID ${String(rawId)} is out of range (valid: [${-n}, ${n - 1}])`);
+				}
+				return { kind: 'message', floor: rawId, skipSystem: false };
+			}
+			if (option?.message_id === 'latest' || boundFloor === undefined) {
+				return { kind: 'message', floor: 'latest', skipSystem: true };
+			}
+			return { kind: 'message', floor: boundFloor, skipSystem: false };
+		}
+		compatReport.recordUnimplemented(this.getCardName(), `variables(${String(t)})`);
+		throw new Error(`Unsupported variable scope "${String(t)}"`);
 	}
 
 	private readVars(
@@ -434,14 +631,15 @@ class CompatHostRuntime implements CompatGlobal {
 	): Record<string, unknown> {
 		const target = this.resolveVarTarget(option, boundFloor, scriptKey);
 		if (target.kind === 'scope') {
-			return this.cache.getScopeVars(target.scope);
+			return this.cache.getScopedVars(target.scope);
 		}
-		if (target.kind === 'message') {
-			return { stat_data: this.cache.getMessageStateData(target.floor) };
+		if (target.kind === 'extension') {
+			return this.cache.getScopedVars('extension', target.key);
 		}
-		const chatVars = this.cache.getScopeVars('chat');
-		const bag = chatVars[target.key];
-		return bag && typeof bag === 'object' ? deepClone(bag as Record<string, unknown>) : {};
+		if (target.kind === 'script') {
+			return this.cache.getScopedVars('script', target.key);
+		}
+		return this.cache.getMessageVars(target.floor, { skipSystem: target.skipSystem });
 	}
 
 	private writeVars(
@@ -452,20 +650,18 @@ class CompatHostRuntime implements CompatGlobal {
 	): void {
 		const target = this.resolveVarTarget(option, boundFloor, scriptKey);
 		if (target.kind === 'scope') {
-			this.cache.setScopeVars(target.scope, vars);
+			void this.cache.setScopedVars(target.scope, vars);
 			return;
 		}
-		if (target.kind === 'message') {
-			const stat =
-				vars && typeof vars === 'object' && 'stat_data' in vars
-					? ((vars.stat_data as Record<string, unknown>) ?? {})
-					: vars;
-			this.cache.setMessageStateData(target.floor, stat);
+		if (target.kind === 'extension') {
+			void this.cache.setScopedVars('extension', vars, target.key);
 			return;
 		}
-		const chatVars = this.cache.getScopeVars('chat');
-		chatVars[target.key] = deepClone(vars);
-		this.cache.setScopeVars('chat', chatVars);
+		if (target.kind === 'script') {
+			void this.cache.setScopedVars('script', vars, target.key);
+			return;
+		}
+		this.cache.setMessageVars(target.floor, vars, { skipSystem: target.skipSystem });
 	}
 
 	private getChatMessages(
@@ -556,6 +752,8 @@ class CompatHostRuntime implements CompatGlobal {
 		const refresh = option.refresh ?? 'affected';
 		const affected: number[] = [];
 
+		let swipeChanged = false;
+
 		for (const upd of updates) {
 			const idx = this.cache.resolveFloorIndex(upd.message_id);
 			if (idx === -1) continue;
@@ -563,6 +761,10 @@ class CompatHostRuntime implements CompatGlobal {
 
 			if (upd.message !== undefined && upd.message !== floor.message) {
 				floor.message = upd.message;
+				const swipeIdx = floor.swipe_id ?? 0;
+				if (Array.isArray(floor.swipes) && swipeIdx >= 0 && swipeIdx < floor.swipes.length) {
+					floor.swipes[swipeIdx] = upd.message;
+				}
 				try {
 					await api.patchMessage(floor.dbId, upd.message);
 				} catch (err) {
@@ -572,11 +774,8 @@ class CompatHostRuntime implements CompatGlobal {
 					);
 				}
 			}
-			if (upd.data?.stat_data !== undefined) {
-				this.cache.setMessageStateData(
-					floor.message_id,
-					upd.data.stat_data as Record<string, unknown>
-				);
+			if (upd.data && typeof upd.data === 'object' && !Array.isArray(upd.data)) {
+				this.cache.setMessageVars(floor.message_id, upd.data as Record<string, unknown>);
 			}
 			if (
 				typeof upd.swipe_id === 'number' &&
@@ -585,6 +784,7 @@ class CompatHostRuntime implements CompatGlobal {
 			) {
 				try {
 					await api.selectMessage(floor.siblingIds[upd.swipe_id]);
+					swipeChanged = true;
 				} catch (err) {
 					compatReport.recordWriteFailure(
 						`selectMessage(#${floor.message_id})`,
@@ -595,10 +795,23 @@ class CompatHostRuntime implements CompatGlobal {
 			affected.push(floor.message_id);
 		}
 
+		if (swipeChanged) {
+			await this.refreshCache();
+		}
+
 		if (refresh !== 'none') {
 			await this.hooks.onRefreshChat?.();
 			for (const id of affected) {
 				await this.bus.emit(tavern_events.MESSAGE_UPDATED, id);
+				if (refresh === 'affected') {
+					const idx = this.cache.resolveFloorIndex(id);
+					const role = idx !== -1 ? this.cache.floors[idx].role : undefined;
+					if (role === 'user') {
+						await this.bus.emit(tavern_events.USER_MESSAGE_RENDERED, id);
+					} else if (role === 'assistant') {
+						await this.bus.emit(tavern_events.CHARACTER_MESSAGE_RENDERED, id, 'normal');
+					}
+				}
 			}
 			if (refresh === 'all') {
 				await this.bus.emit(tavern_events.CHAT_CHANGED, String(this.cache.chatId));
@@ -607,7 +820,11 @@ class CompatHostRuntime implements CompatGlobal {
 	}
 
 	private async createChatMessages(
-		items: Array<{ role: 'system' | 'assistant' | 'user'; message: string }>,
+		items: Array<{
+			role: 'system' | 'assistant' | 'user';
+			message: string;
+			data?: Record<string, unknown>;
+		}>,
 		option: CreateChatMessagesOption = {}
 	): Promise<void> {
 		const chatId = this.cache.chatId;
@@ -617,7 +834,15 @@ class CompatHostRuntime implements CompatGlobal {
 
 		for (const item of items) {
 			try {
-				const msg = await api.appendChatMessage(chatId, item.role, item.message ?? '');
+				let compatVars: Record<string, unknown> | undefined;
+				if (item.data && typeof item.data === 'object' && !Array.isArray(item.data)) {
+					const filtered: Record<string, unknown> = {};
+					for (const [k, v] of Object.entries(item.data)) {
+						if (k !== 'stat_data') filtered[k] = v;
+					}
+					if (Object.keys(filtered).length > 0) compatVars = filtered;
+				}
+				const msg = await api.appendChatMessage(chatId, item.role, item.message ?? '', compatVars);
 				createdIds.push(msg.floor);
 			} catch (err) {
 				compatReport.recordWriteFailure(
@@ -634,7 +859,7 @@ class CompatHostRuntime implements CompatGlobal {
 		for (const id of createdIds) {
 			const f = this.cache.floors[id];
 			if (f?.role === 'user') {
-				await this.bus.emit(tavern_events.MESSAGE_SENT, id);
+				await this.bus.emit(tavern_events.MESSAGE_SENT, id, 'extension');
 			} else {
 				await this.bus.emit(tavern_events.MESSAGE_RECEIVED, id, 'extension');
 			}
@@ -655,10 +880,12 @@ class CompatHostRuntime implements CompatGlobal {
 		}
 		// Delete highest floors first so earlier IDs aren't removed as descendants prematurely
 		dbIds.sort((a, b) => b.floor - a.floor);
+		const deletedFloors: number[] = [];
 		for (const item of dbIds) {
 			if (item.floor === 0) continue;
 			try {
 				await api.deleteMessage(item.dbId);
+				deletedFloors.push(item.floor);
 			} catch (err) {
 				compatReport.recordWriteFailure(
 					`deleteMessage(#${item.floor})`,
@@ -670,8 +897,8 @@ class CompatHostRuntime implements CompatGlobal {
 		if (refresh !== 'none') {
 			await this.hooks.onRefreshChat?.();
 		}
-		for (const item of dbIds) {
-			await this.bus.emit(tavern_events.MESSAGE_DELETED, item.floor);
+		for (const floor of deletedFloors) {
+			await this.bus.emit(tavern_events.MESSAGE_DELETED, floor);
 		}
 	}
 
@@ -828,6 +1055,11 @@ class CompatHostRuntime implements CompatGlobal {
 		const ownerId =
 			req.iframeId || req.scriptId || `anon-${Math.random().toString(36).slice(2, 8)}`;
 		const boundFloor = req.floor;
+		const stableScriptKey =
+			req.scriptId?.trim() ||
+			(req.scriptName?.trim() ? `name:${req.scriptName.trim()}` : '') ||
+			req.iframeId?.trim() ||
+			'default';
 		const scriptKey = req.scriptName || req.scriptId || ownerId;
 
 		if (req.scriptId && req.initialButtons) {
@@ -841,21 +1073,23 @@ class CompatHostRuntime implements CompatGlobal {
 			return this.getLastMessageId();
 		};
 
-		const getVariables = (option?: VariableOption) => this.readVars(option, boundFloor, scriptKey);
+		const getVariables = (option?: VariableOption) =>
+			this.readVars(option, boundFloor, stableScriptKey);
 
 		// TavernHelper's getAllVariables: global < character < chat < message
-		// (this iframe's floor, or the latest floor for scripts), later wins.
+		// (this iframe's floor, or the latest non-system floor for scripts), later wins.
 		const getAllVariables = (): Record<string, unknown> => {
 			let merged: Record<string, unknown> = {};
 			for (const scope of ['global', 'character', 'chat'] as const) {
 				merged = deepMergeVars(merged, this.cache.getScopeVars(scope));
 			}
 			const floor = boundFloor !== undefined ? boundFloor : 'latest';
-			return deepMergeVars(merged, { stat_data: this.cache.getMessageStateData(floor) });
+			const msgVars = this.cache.getMessageVars(floor, { skipSystem: boundFloor === undefined });
+			return deepMergeVars(merged, msgVars);
 		};
 
 		const replaceVariables = (vars: Record<string, unknown>, option?: VariableOption) =>
-			this.writeVars(vars, option, boundFloor, scriptKey);
+			this.writeVars(vars, option, boundFloor, stableScriptKey);
 
 		const updateVariablesWith = (
 			updater: (
@@ -901,7 +1135,8 @@ class CompatHostRuntime implements CompatGlobal {
 		const eventMakeFirst = (ev: string, fn: EventListenerFn) => this.bus.makeFirst(ownerId, ev, fn);
 		const eventMakeLast = (ev: string, fn: EventListenerFn) => this.bus.makeLast(ownerId, ev, fn);
 		const eventEmit = (ev: string, ...args: unknown[]) => this.bus.emit(ev, ...args);
-		const eventEmitAndWait = (ev: string, ...args: unknown[]) => this.bus.emit(ev, ...args);
+		const eventEmitAndWait = (ev: string, ...args: unknown[]): void =>
+			this.bus.emitSync(ev, ...args);
 		const eventRemoveListener = (ev: string, fn: EventListenerFn) =>
 			this.bus.remove(ownerId, ev, fn);
 		const eventClearEvent = (ev: string) => this.bus.clearEvent(ownerId, ev);
@@ -955,7 +1190,7 @@ class CompatHostRuntime implements CompatGlobal {
 					mes: f.message,
 					swipe_id: f.swipe_id ?? 0,
 					swipes: f.swipes ?? [f.message],
-					variables: [deepClone(f.data)]
+					variables: f.swipes_data?.length ? deepClone(f.swipes_data) : [deepClone(f.data)]
 				})),
 				name1:
 					this.cache.chatDetail?.display?.user_name ??
@@ -963,15 +1198,19 @@ class CompatHostRuntime implements CompatGlobal {
 					'User',
 				name2:
 					this.cache.chatDetail?.display?.char_name ?? this.cache.chatDetail?.character_name ?? '',
-				characterId: this.cache.characterId,
+				characters: this.cache.stCharacter ? [this.cache.stCharacter] : [],
+				characterId: this.cache.stCharacter ? '0' : undefined,
 				chatId: String(this.cache.chatId),
 				eventSource: {
 					on: eventOn,
 					once: eventOnce,
+					off: eventRemoveListener,
+					removeListener: eventRemoveListener,
 					emit: eventEmit,
-					removeListener: eventRemoveListener
+					emitAndWait: eventEmitAndWait
 				},
-				event_types: tavern_events,
+				eventTypes: st_event_types,
+				event_types: st_event_types,
 				substituteParams: this.substitudeMacros
 			})
 		};
@@ -1017,12 +1256,21 @@ class CompatHostRuntime implements CompatGlobal {
 			triggerSlash,
 			STscript,
 			stscript: STscript,
+			getCurrentCharacterName: this.getCurrentCharacterName,
 			getCharData: this.getCharData,
 			getCharAvatarPath: this.getCharAvatarPath,
 			getCharWorldbookNames: this.getCharWorldbookNames,
+			getWorldbookNames: this.getWorldbookNames,
+			getChatWorldbookName: this.getChatWorldbookName,
+			rebindChatWorldbook: this.rebindChatWorldbook,
 			getWorldbook: this.getWorldbook,
 			replaceWorldbook: this.replaceWorldbook,
 			updateWorldbookWith: this.updateWorldbookWith,
+			createWorldbook: this.createWorldbook,
+			createOrReplaceWorldbook: this.createOrReplaceWorldbook,
+			deleteWorldbook: this.deleteWorldbook,
+			createWorldbookEntries: this.createWorldbookEntries,
+			deleteWorldbookEntries: this.deleteWorldbookEntries,
 			substitudeMacros: this.substitudeMacros,
 			errorCatched: this.errorCatched,
 			injectPrompts: this.injectPrompts,
@@ -1033,7 +1281,7 @@ class CompatHostRuntime implements CompatGlobal {
 			replaceScriptButtons,
 			appendInexistentScriptButtons,
 			getScriptName: () => scriptKey,
-			getScriptId: () => ownerId,
+			getScriptId: () => req.scriptId || ownerId,
 			SillyTavern,
 			Mvu,
 			waitGlobalInitialized
@@ -1062,12 +1310,18 @@ class CompatHostRuntime implements CompatGlobal {
 let singleton: CompatHostRuntime | null = null;
 
 export function installCompatHost(): CompatHostRuntime {
-	const w = window as unknown as { AgenTavernCompat?: CompatHostRuntime };
+	const w = window as unknown as {
+		AgenTavernCompat?: CompatHostRuntime;
+		Mvu?: ReturnType<typeof createMvuGlobal>;
+	};
 	if (!singleton) {
 		singleton = new CompatHostRuntime();
 		singleton.topST.install();
 	}
 	w.AgenTavernCompat = singleton;
+	if (!w.Mvu) {
+		w.Mvu = singleton.topMvu;
+	}
 	return singleton;
 }
 

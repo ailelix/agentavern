@@ -1,4 +1,5 @@
-export type VariableScope = 'global' | 'character' | 'chat' | 'message' | 'script' | 'preset' | 'extension';
+export type VariableScope =
+	'global' | 'character' | 'chat' | 'message' | 'script' | 'preset' | 'extension';
 
 export interface VariableOption {
 	type?: VariableScope;
@@ -70,6 +71,9 @@ export interface CompatHostHooks {
 	/** Runs a turn and resolves once the reply is saved; rejects with the reason otherwise. */
 	onGenerate?: (type: GenerateTurnType) => Promise<void>;
 	onScriptButtonsChange?: (scriptId: string, buttons: ScriptButton[]) => void;
+	onVariablesChanged?: (scope: string, data: Record<string, unknown>, key?: string) => void;
+	onStateChanged?: (floor: number, statData: Record<string, unknown>) => void;
+	onLorebooksChange?: (chatLorebooks: import('../lib/types.ts').ChatLorebook[]) => void;
 }
 
 export interface ScriptPromptInjection {

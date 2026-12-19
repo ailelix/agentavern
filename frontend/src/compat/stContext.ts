@@ -1,4 +1,5 @@
-import { api } from '../lib/api.ts';
+import { api, ApiError } from '../lib/api.ts';
+import { compatReport } from '../lib/compatReport.ts';
 import type { STChatCompletionSettings } from '../lib/types.ts';
 import type { CompatSyncCache } from './cache.ts';
 import { deepClone } from './cache.ts';
@@ -22,6 +23,21 @@ import { t } from '../i18n/index.ts';
 const OWNER = 'host-top';
 const EXT_SETTINGS_KEY = 'at_st_extension_settings';
 const CHAT_METADATA_PREFIX = 'at_st_chat_metadata_';
+const BACKEND_EXT_SETTINGS_KEY = '__st_extension_settings__';
+const BACKEND_CHAT_METADATA_KEY = '__st_chat_metadata__';
+
+function replaceInPlace(target: Record<string, unknown>, source: Record<string, unknown>) {
+	for (const k of Object.keys(target)) {
+		if (!(k in source)) delete target[k];
+	}
+	Object.assign(target, deepClone(source));
+}
+
+function isNonEmptyObject(val: unknown): val is Record<string, unknown> {
+	return Boolean(
+		val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0
+	);
+}
 
 /** SillyTavern event names beyond the ones card iframes use, keyed like `event_types`. */
 export const st_event_types = {
@@ -76,14 +92,6 @@ function readJson(key: string): Record<string, unknown> | null {
 	}
 }
 
-function writeJson(key: string, value: unknown) {
-	try {
-		localStorage.setItem(key, JSON.stringify(value));
-	} catch {
-		// storage full or unavailable: settings stay in memory for this session
-	}
-}
-
 /** Rough token estimate (CJK = 1 token per rune, other text = 1 per 4 runes), like the backend. */
 export function estimateTokens(text: string): number {
 	let cjk = 0;
@@ -100,17 +108,25 @@ export class TopSillyTavern {
 	/** identifier -> enabled as last saved, to find what a script toggled. */
 	private savedEnabled = new Map<string, boolean>();
 	private presetId: number | null = null;
-	private extensionSettings: Record<string, unknown> = readJson(EXT_SETTINGS_KEY) ?? {};
+	private extensionSettings: Record<string, unknown> = {};
+	private extSettingsLoaded = false;
+	private extSettingsPromise: Promise<void> | null = null;
+	private extSettingsDirty = false;
 	private chatMetadata: Record<string, unknown> = {};
+	private chatMetadataDirty = false;
 	private chatId = 0;
 	private settingsTimer: ReturnType<typeof setTimeout> | null = null;
 	private metadataTimer: ReturnType<typeof setTimeout> | null = null;
 
-	constructor(
-		private bus: CompatEventBus,
-		private cache: CompatSyncCache,
-		private host: TopSillyTavernHost
-	) {}
+	private bus: CompatEventBus;
+	private cache: CompatSyncCache;
+	private host: TopSillyTavernHost;
+
+	constructor(bus: CompatEventBus, cache: CompatSyncCache, host: TopSillyTavernHost) {
+		this.bus = bus;
+		this.cache = cache;
+		this.host = host;
+	}
 
 	private async executeSlash(text: string): Promise<SlashCommandResult> {
 		const result: SlashCommandResult = {
@@ -140,12 +156,90 @@ export class TopSillyTavern {
 		};
 	}
 
-	/** Switches the active chat: loads its metadata and tells scripts. */
+	/** Loads SillyTavern extensionSettings from backend (with one-time localStorage migration). */
+	async loadExtensionSettings(force = false): Promise<void> {
+		if (this.extSettingsLoaded && !force) return;
+		if (this.extSettingsPromise && !force) return this.extSettingsPromise;
+		const run = (async () => {
+			try {
+				const remote = await api.getVariables('extension', 0, BACKEND_EXT_SETTINGS_KEY);
+				if (isNonEmptyObject(remote)) {
+					replaceInPlace(this.extensionSettings, remote);
+					try {
+						localStorage.removeItem(EXT_SETTINGS_KEY);
+					} catch {
+						// ignore storage errors
+					}
+					this.extSettingsLoaded = true;
+					return;
+				}
+				const legacy = readJson(EXT_SETTINGS_KEY);
+				if (isNonEmptyObject(legacy)) {
+					replaceInPlace(this.extensionSettings, legacy);
+					await api.putVariables('extension', 0, deepClone(legacy), BACKEND_EXT_SETTINGS_KEY);
+					try {
+						localStorage.removeItem(EXT_SETTINGS_KEY);
+					} catch {
+						// ignore storage errors
+					}
+					this.extSettingsLoaded = true;
+					return;
+				}
+				replaceInPlace(this.extensionSettings, {});
+				this.extSettingsLoaded = true;
+			} catch {
+				const legacy = readJson(EXT_SETTINGS_KEY);
+				if (isNonEmptyObject(legacy) && !isNonEmptyObject(this.extensionSettings)) {
+					replaceInPlace(this.extensionSettings, legacy);
+				}
+			}
+		})();
+		this.extSettingsPromise = run;
+		void run.finally(() => {
+			if (this.extSettingsPromise === run) {
+				this.extSettingsPromise = null;
+			}
+		});
+		return run;
+	}
+
+	/** Switches the active chat: loads its metadata from backend (with one-time localStorage migration). */
 	async setChat(chatId: number) {
-		if (chatId === this.chatId) return;
-		this.flushMetadata();
+		if (chatId === this.chatId && this.extSettingsLoaded) return;
+		await this.flushMetadata();
 		this.chatId = chatId;
-		this.chatMetadata = chatId ? (readJson(CHAT_METADATA_PREFIX + chatId) ?? {}) : {};
+		replaceInPlace(this.chatMetadata, {});
+		await this.loadExtensionSettings();
+		if (!chatId) return;
+		try {
+			const remote = await api.getVariables('chat', chatId, BACKEND_CHAT_METADATA_KEY);
+			if (this.chatId !== chatId) return;
+			if (isNonEmptyObject(remote)) {
+				replaceInPlace(this.chatMetadata, remote);
+				try {
+					localStorage.removeItem(CHAT_METADATA_PREFIX + chatId);
+				} catch {
+					// ignore storage errors
+				}
+				return;
+			}
+			const legacy = readJson(CHAT_METADATA_PREFIX + chatId);
+			if (isNonEmptyObject(legacy)) {
+				replaceInPlace(this.chatMetadata, legacy);
+				await api.putVariables('chat', chatId, deepClone(legacy), BACKEND_CHAT_METADATA_KEY);
+				try {
+					localStorage.removeItem(CHAT_METADATA_PREFIX + chatId);
+				} catch {
+					// ignore storage errors
+				}
+			}
+		} catch {
+			if (this.chatId !== chatId) return;
+			const legacy = readJson(CHAT_METADATA_PREFIX + chatId);
+			if (isNonEmptyObject(legacy)) {
+				replaceInPlace(this.chatMetadata, legacy);
+			}
+		}
 	}
 
 	/** Loads the chat's preset (null = none, e.g. after leaving the chat page) and tells scripts. */
@@ -171,17 +265,31 @@ export class TopSillyTavern {
 	}
 
 	private saveSettingsDebounced() {
-		writeJson(EXT_SETTINGS_KEY, this.extensionSettings);
+		this.extSettingsDirty = true;
 		if (this.settingsTimer) clearTimeout(this.settingsTimer);
 		this.settingsTimer = setTimeout(() => this.flushSettings(), 400);
 	}
 
-	/** Saves prompt toggles made by scripts to our preset entries. */
+	private flushExtensionSettings() {
+		if (!this.extSettingsDirty) return;
+		this.extSettingsDirty = false;
+		const snapshot = deepClone(this.extensionSettings);
+		void api.putVariables('extension', 0, snapshot, BACKEND_EXT_SETTINGS_KEY).catch((err) => {
+			this.extSettingsDirty = true;
+			compatReport.recordWriteFailure(
+				'putVariables(extension:__st_extension_settings__)',
+				err instanceof ApiError ? err.message : String(err)
+			);
+		});
+	}
+
+	/** Saves extensionSettings and prompt toggles made by scripts. */
 	private flushSettings() {
 		if (this.settingsTimer) {
 			clearTimeout(this.settingsTimer);
 			this.settingsTimer = null;
 		}
+		this.flushExtensionSettings();
 		if (!this.presetId) return;
 		const entryIds = new Map(this.settings.prompts.map((p) => [p.identifier, p.at_entry_id]));
 		let changed = false;
@@ -199,16 +307,29 @@ export class TopSillyTavern {
 	}
 
 	private saveMetadataDebounced() {
+		this.chatMetadataDirty = true;
 		if (this.metadataTimer) clearTimeout(this.metadataTimer);
 		this.metadataTimer = setTimeout(() => this.flushMetadata(), 400);
 	}
 
-	private flushMetadata() {
+	private async flushMetadata(force = false): Promise<void> {
 		if (this.metadataTimer) {
 			clearTimeout(this.metadataTimer);
 			this.metadataTimer = null;
 		}
-		if (this.chatId) writeJson(CHAT_METADATA_PREFIX + this.chatId, this.chatMetadata);
+		if (!this.chatId || (!this.chatMetadataDirty && !force)) return;
+		this.chatMetadataDirty = false;
+		const targetChatId = this.chatId;
+		const snapshot = deepClone(this.chatMetadata);
+		try {
+			await api.putVariables('chat', targetChatId, snapshot, BACKEND_CHAT_METADATA_KEY);
+		} catch (err) {
+			if (this.chatId === targetChatId) this.chatMetadataDirty = true;
+			compatReport.recordWriteFailure(
+				`putVariables(chat:${targetChatId}:__st_chat_metadata__)`,
+				err instanceof ApiError ? err.message : String(err)
+			);
+		}
 	}
 
 	private context() {
@@ -225,7 +346,7 @@ export class TopSillyTavern {
 				mes: f.message,
 				swipe_id: f.swipe_id ?? 0,
 				swipes: f.swipes ?? [f.message],
-				variables: [deepClone(f.data)]
+				variables: f.swipes_data?.length ? deepClone(f.swipes_data) : [deepClone(f.data)]
 			})),
 			name1: cache.chatDetail?.display?.user_name ?? cache.chatDetail?.persona_name ?? 'User',
 			name2: cache.chatDetail?.display?.char_name ?? cache.chatDetail?.character_name ?? '',
@@ -238,7 +359,7 @@ export class TopSillyTavern {
 			mainApi: 'openai',
 			chatCompletionSettings: this.settings,
 			chatMetadata: this.chatMetadata,
-			saveMetadata: async () => this.flushMetadata(),
+			saveMetadata: async () => this.flushMetadata(true),
 			saveMetadataDebounced: () => this.saveMetadataDebounced(),
 			extensionSettings: this.extensionSettings,
 			saveSettingsDebounced: () => this.saveSettingsDebounced(),
@@ -269,7 +390,8 @@ export class TopSillyTavern {
 				once: (ev: string, fn: EventListenerFn) => bus.once(OWNER, ev, fn),
 				off,
 				removeListener: off,
-				emit: (ev: string, ...args: unknown[]) => bus.emit(ev, ...args)
+				emit: (ev: string, ...args: unknown[]) => bus.emit(ev, ...args),
+				emitAndWait: (ev: string, ...args: unknown[]) => bus.emitSync(ev, ...args)
 			},
 			eventTypes: st_event_types,
 			event_types: st_event_types

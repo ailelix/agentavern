@@ -23,7 +23,10 @@ export interface CompatGlobal {
 	triggerScriptButton?: (ownerId: string, buttonName: string) => Promise<void>;
 	unregisterIframe?: (iframeId: string) => void;
 	setActivePreset?: (presetId: number | null) => Promise<void>;
+	preloadScriptVars?: (scriptIds: string[]) => Promise<void>;
+	flushWrites?: () => Promise<void>;
 	consumeInjectedPrompts?: () => CompatInjectPrompt[];
+	finishGenerationInjects?: () => void;
 	reportIframeError?: (info: {
 		iframeId: string;
 		floor?: number;

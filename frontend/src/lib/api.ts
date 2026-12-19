@@ -2,6 +2,7 @@ import { navigate } from '../router.svelte.ts';
 import type {
 	AgentRun,
 	AuthStatus,
+	BackendVariableScope,
 	CardScriptFull,
 	CardScriptSummary,
 	CatalogModel,
@@ -19,6 +20,7 @@ import type {
 	JobInfo,
 	LorebookItem,
 	LoreEntry,
+	LoreSTConfig,
 	MessageStatePayload,
 	ModelProfile,
 	Persona,
@@ -46,12 +48,45 @@ import type { CharacterStateTemplate } from './types.ts';
 export class ApiError extends Error {
 	status: number;
 	code: string;
+	variableRevision?: number;
 
-	constructor(status: number, code: string, message: string) {
+	constructor(status: number, code: string, message: string, variableRevision?: number) {
 		super(message);
 		this.status = status;
 		this.code = code;
+		this.variableRevision = variableRevision;
 	}
+}
+
+const variableRevisions = new Map<string, number>();
+
+function variableRevKey(scope: BackendVariableScope, owner: number, key = ''): string {
+	return `${scope}:${owner}:${key}`;
+}
+
+function parseRevisionHeader(res: Response): number | undefined {
+	const raw = res.headers?.get?.('X-Variable-Revision');
+	if (!raw) return undefined;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function buildVariablesUrl(
+	scope: BackendVariableScope,
+	owner = 0,
+	key?: string,
+	expectedRevision?: number
+): string {
+	const q = new URLSearchParams();
+	q.set('scope', scope);
+	q.set('owner', String(owner));
+	if (key) {
+		q.set('key', key);
+	}
+	if (expectedRevision !== undefined && expectedRevision !== null) {
+		q.set('expected_revision', String(expectedRevision));
+	}
+	return `/api/variables?${q.toString()}`;
 }
 
 async function parseErrorResponse(res: Response): Promise<ApiError> {
@@ -71,7 +106,32 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
 	) {
 		navigate('/login');
 	}
-	return new ApiError(res.status, code, msg);
+	return new ApiError(res.status, code, msg, parseRevisionHeader(res));
+}
+
+async function fetchVariablesWithRev(
+	scope: BackendVariableScope,
+	owner: number,
+	key: string | undefined,
+	init: RequestInit = {},
+	expectedRevision?: number
+): Promise<{ data: Record<string, unknown>; revision: number | undefined }> {
+	const headers = new Headers(init.headers);
+	if (typeof init.body === 'string' && !headers.has('Content-Type')) {
+		headers.set('Content-Type', 'application/json');
+	}
+	const url = buildVariablesUrl(scope, owner, key, expectedRevision);
+	const res = await fetch(url, { ...init, headers });
+	const rev = parseRevisionHeader(res);
+	if (rev !== undefined) {
+		variableRevisions.set(variableRevKey(scope, owner, key ?? ''), rev);
+	}
+	if (!res.ok) {
+		throw await parseErrorResponse(res);
+	}
+	const text = await res.text();
+	const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+	return { data, revision: rev };
 }
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -277,7 +337,10 @@ export const api = {
 			constant?: boolean;
 			zone?: 'prefix' | 'tail' | 'search';
 			mvu_role?: '' | 'initvar' | 'rule' | 'output_format';
+			position?: number;
+			source_uid?: number;
 			order?: number;
+			st_config?: LoreSTConfig | null;
 		}
 	) =>
 		apiFetch<LoreEntry>(`/api/lorebooks/${lorebookId}/entries`, {
@@ -296,8 +359,11 @@ export const api = {
 				| 'enabled'
 				| 'constant'
 				| 'zone'
+				| 'position'
+				| 'source_uid'
 				| 'order'
 				| 'mvu_role'
+				| 'st_config'
 			>
 		>
 	) =>
@@ -490,7 +556,10 @@ export const api = {
 			method: 'POST',
 			body: JSON.stringify(data)
 		}),
-	getChat: (chatId: number) => apiFetch<ChatDetail>(`/api/chats/${chatId}`),
+	getChat: (chatId: number, options?: { includeSwipes?: boolean }) =>
+		apiFetch<ChatDetail>(
+			`/api/chats/${chatId}${options?.includeSwipes ? '?include_swipes=1' : ''}`
+		),
 	patchChat: (
 		chatId: number,
 		patch: { title?: string; persona_id?: number | null; profile_id?: number | null }
@@ -544,23 +613,64 @@ export const api = {
 			method: 'PUT',
 			body: JSON.stringify({ data })
 		}),
-
-	getVariables: (scope: 'global' | 'character' | 'chat', owner = 0) =>
-		apiFetch<Record<string, unknown>>(`/api/variables?scope=${scope}&owner=${owner}`),
-	putVariables: (
-		scope: 'global' | 'character' | 'chat',
-		owner: number,
-		data: Record<string, unknown>
-	) =>
-		apiFetch<Record<string, unknown>>(`/api/variables?scope=${scope}&owner=${owner}`, {
+	getMessageCompatVars: (msgId: number) =>
+		apiFetch<Record<string, unknown>>(`/api/messages/${msgId}/compat-vars`),
+	putMessageCompatVars: (msgId: number, data: Record<string, unknown>) =>
+		apiFetch<Record<string, unknown>>(`/api/messages/${msgId}/compat-vars`, {
 			method: 'PUT',
 			body: JSON.stringify(data)
 		}),
 
-	appendChatMessage: (chatId: number, role: 'user' | 'assistant' | 'system', content: string) =>
+	getVariableRevision: (scope: BackendVariableScope, owner = 0, key = '') =>
+		variableRevisions.get(variableRevKey(scope, owner, key)),
+	getVariablesWithRevision: (scope: BackendVariableScope, owner = 0, key?: string) =>
+		fetchVariablesWithRev(scope, owner, key),
+	putVariablesWithRevision: (
+		scope: BackendVariableScope,
+		owner: number,
+		data: Record<string, unknown>,
+		key?: string,
+		expectedRevision?: number
+	) =>
+		fetchVariablesWithRev(
+			scope,
+			owner,
+			key,
+			{ method: 'PUT', body: JSON.stringify(data) },
+			expectedRevision
+		),
+	getVariables: async (scope: BackendVariableScope, owner = 0, key?: string) =>
+		(await fetchVariablesWithRev(scope, owner, key)).data,
+	putVariables: async (
+		scope: BackendVariableScope,
+		owner: number,
+		data: Record<string, unknown>,
+		key?: string,
+		expectedRevision?: number
+	) =>
+		(
+			await fetchVariablesWithRev(
+				scope,
+				owner,
+				key,
+				{ method: 'PUT', body: JSON.stringify(data) },
+				expectedRevision
+			)
+		).data,
+
+	appendChatMessage: (
+		chatId: number,
+		role: 'user' | 'assistant' | 'system',
+		content: string,
+		compatVars?: Record<string, unknown>
+	) =>
 		apiFetch<ChatMessage>(`/api/chats/${chatId}/messages`, {
 			method: 'POST',
-			body: JSON.stringify({ role, content })
+			body: JSON.stringify(
+				compatVars && Object.keys(compatVars).length > 0
+					? { role, content, compat_vars: compatVars }
+					: { role, content }
+			)
 		}),
 
 	generateCompatText: (

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { ensureCompatLoaded } from './compatLoader.ts';
+	import { emitIfCompatLoaded, ensureCompatLoaded } from './compatLoader.ts';
 	import type { ExtractedFrame } from './split.ts';
 
 	interface Props {
@@ -25,6 +25,8 @@
 
 	let forceRender = $state(false);
 	let compatReady = $state(false);
+	let renderStartedEmitted = false;
+	let renderEndedEmitted = false;
 	let iframeEl: HTMLIFrameElement | undefined = $state();
 	let heightPx = $state(50);
 
@@ -164,6 +166,29 @@ window.addEventListener('unhandledrejection', function(e) {
 		}
 	}
 
+	function handleFrameLoad() {
+		attachResizeObserver();
+		if (!renderEndedEmitted) {
+			renderEndedEmitted = true;
+			void emitIfCompatLoaded('message_iframe_render_ended', iframeId, floor);
+		}
+	}
+
+	let lastEmittedSrcdoc = '';
+
+	$effect(() => {
+		const cur = srcdocValue;
+		if (cur !== lastEmittedSrcdoc) {
+			lastEmittedSrcdoc = cur;
+			renderStartedEmitted = false;
+			renderEndedEmitted = false;
+		}
+		if (frame.kind === 'html' && shouldRender && compatReady && !renderStartedEmitted) {
+			renderStartedEmitted = true;
+			void emitIfCompatLoaded('message_iframe_render_started', iframeId, floor);
+		}
+	});
+
 	$effect(() => {
 		if (!iframeEl || !srcdocValue) return;
 		const started = Date.now();
@@ -181,7 +206,11 @@ window.addEventListener('unhandledrejection', function(e) {
 
 	onMount(() => {
 		if (frame.kind === 'html') {
-			void ensureCompatLoaded(chatId).then(() => {
+			void ensureCompatLoaded(chatId).then(async () => {
+				if (shouldRender && !renderStartedEmitted) {
+					renderStartedEmitted = true;
+					await emitIfCompatLoaded('message_iframe_render_started', iframeId, floor);
+				}
 				compatReady = true;
 			});
 		}
@@ -229,7 +258,7 @@ window.addEventListener('unhandledrejection', function(e) {
 		title={`楼层 #${floor} 前端卡片`}
 		class="card-frame"
 		style={`height: ${heightPx}px; color-scheme: ${frameScheme};`}
-		onload={attachResizeObserver}
+		onload={handleFrameLoad}
 	></iframe>
 {:else}
 	<div class="collapsed-frame muted">正在初始化兼容环境…</div>

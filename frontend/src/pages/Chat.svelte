@@ -301,17 +301,39 @@
 			},
 			onScriptButtonsChange: () => {
 				syncScriptButtons();
+			},
+			onVariablesChanged: (scope: string, data: Record<string, unknown>) => {
+				if (scope === 'chat') chatVars = data;
+				else if (scope === 'character') charVars = data;
+				else if (scope === 'global') globalVars = data;
+			},
+			onStateChanged: (floor: number, statData: Record<string, unknown>) => {
+				if (!chat || chat.messages.length === 0) return;
+				const leafFloor = chat.messages[chat.messages.length - 1]?.floor;
+				if (floor === leafFloor) {
+					stateData = stateData
+						? { ...stateData, data: statData }
+						: { view: '', data: statData, schema: null };
+				}
+			},
+			onLorebooksChange: (next: ChatLorebook[]) => {
+				chatLorebooks = next;
 			}
 		});
 	}
 
+	function stableScriptIdOf(sc: RunnableScript): string {
+		return sc.id.startsWith('script-') ? sc.id : `script-${sc.id}`;
+	}
+
 	function buildHiddenScriptSrcdoc(sc: RunnableScript): string {
 		const endScript = '</scr' + 'ipt>';
-		const iframeId = `script-${sc.id}`;
+		const stableScriptId = stableScriptIdOf(sc);
+		const iframeId = stableScriptId;
 		const safeContent = (sc.content ?? '').replace(/<\/script/gi, '<\\/scr' + 'ipt');
 		const safeIframeId = JSON.stringify(iframeId).replace(/</g, '\\u003c');
-		const safeScriptId = JSON.stringify(String(sc.id)).replace(/</g, '\\u003c');
-		const safeScriptName = JSON.stringify(sc.name || `script-${sc.id}`).replace(/</g, '\\u003c');
+		const safeScriptId = JSON.stringify(stableScriptId).replace(/</g, '\\u003c');
+		const safeScriptName = JSON.stringify(sc.name || stableScriptId).replace(/</g, '\\u003c');
 		const safeButtons = JSON.stringify(sc.buttons ?? []).replace(/</g, '\\u003c');
 		return [
 			'<!doctype html><html><head><meta charset="utf-8">',
@@ -366,11 +388,56 @@
 		}
 	}
 
+	let pendingScriptLoads = new Map<string, () => void>();
+
+	function resetScriptLoadWaiters() {
+		for (const resolve of pendingScriptLoads.values()) resolve();
+		pendingScriptLoads.clear();
+	}
+
+	function markScriptLoaded(scriptId: string) {
+		const resolve = pendingScriptLoads.get(scriptId);
+		if (resolve) {
+			pendingScriptLoads.delete(scriptId);
+			resolve();
+		}
+	}
+
+	function waitForActiveScriptsLoaded(scripts: RunnableScript[], timeoutMs = 1500): Promise<void> {
+		if (scripts.length === 0) return Promise.resolve();
+		const waiters = scripts.map(
+			(sc) =>
+				new Promise<void>((resolve) => {
+					pendingScriptLoads.set(sc.id, resolve);
+				})
+		);
+		return new Promise<void>((resolve) => {
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				for (const sc of scripts) {
+					pendingScriptLoads.delete(sc.id);
+				}
+				resolve();
+			};
+			const timer = setTimeout(finish, timeoutMs);
+			void Promise.all(waiters).then(finish);
+		});
+	}
+
+	function finishGenerationInjectsIfLoaded() {
+		const fn = getLoadedCompat()?.finishGenerationInjects;
+		if (typeof fn === 'function') fn();
+	}
+
 	function cleanupScripts() {
+		resetScriptLoadWaiters();
 		const compat = getLoadedCompat();
 		if (compat?.unregisterIframe) {
 			for (const sc of activeScripts) {
-				compat.unregisterIframe(`script-${sc.id}`);
+				compat.unregisterIframe(stableScriptIdOf(sc));
 			}
 		}
 	}
@@ -409,7 +476,10 @@
 		activeScripts = runnable;
 		if (runnable.length > 0 || getLoadedCompat()) {
 			const compat = await ensureCompatLoaded(target.id);
-			await compat.setActivePreset?.(presetId);
+			await Promise.all([
+				compat.setActivePreset?.(presetId),
+				compat.preloadScriptVars?.(runnable.map(stableScriptIdOf))
+			]);
 			compatReady = true;
 			syncScriptButtons();
 		}
@@ -455,9 +525,15 @@
 			});
 
 			await loadScripts(detail);
-			await emitIfCompatLoaded('chat_id_changed', String(detail.id));
+			const scriptsLoaded =
+				compatReady && activeScripts.length > 0
+					? waitForActiveScriptsLoaded([...activeScripts], 1500)
+					: Promise.resolve();
 			loading = false;
 			await scrollToBottom();
+			await scriptsLoaded;
+			if (chat?.id !== targetChatId) return;
+			await emitIfCompatLoaded('chat_id_changed', String(detail.id));
 		} catch (err) {
 			if (err instanceof ApiError && err.status === 404) {
 				notFound = true;
@@ -467,7 +543,7 @@
 		} finally {
 			loading = false;
 		}
-		if (chat?.id === targetChatId) {
+		if (chat?.id === targetChatId && !notFound) {
 			await emitMessagesRendered(chat.messages);
 		}
 	}
@@ -522,6 +598,7 @@
 		editPlayer.clear();
 		cleanupScripts();
 		// Top-level scripts (e.g. a preset's floating console) only belong on the chat page.
+		getLoadedCompat()?.setHooks?.({});
 		void getLoadedCompat()?.setActivePreset?.(null);
 	});
 
@@ -670,13 +747,16 @@
 		abortCtrl = new AbortController();
 		// Sending shows the user's own message; other modes leave the view where the user put it.
 		if (mode === 'send') await scrollToBottom();
+		const compatGenType =
+			mode === 'send' ? 'normal' : mode === 'regenerate' ? 'regenerate' : 'polish';
 		if (optimisticUserFloor !== null) {
-			await emitIfCompatLoaded('message_sent', optimisticUserFloor);
+			await emitIfCompatLoaded('message_sent', optimisticUserFloor, compatRenderType);
 			const optimisticUser = chat.messages[optimisticUserFloor];
 			if (optimisticUser) await emitMessagesRendered([optimisticUser]);
 		}
-		await emitIfCompatLoaded('generation_after_commands', compatRenderType, {}, false);
-		await emitIfCompatLoaded('generation_started', mode);
+		await emitIfCompatLoaded('generation_started', compatGenType, {}, false);
+		await emitIfCompatLoaded('GENERATION_AFTER_COMMANDS', compatGenType, {}, false);
+		await getLoadedCompat()?.flushWrites?.();
 
 		let requestBody = body;
 		if (mode === 'send' || mode === 'regenerate') {
@@ -694,6 +774,8 @@
 						stepOrder = [...stepOrder, step];
 					}
 					stepTexts = { ...stepTexts, [step]: (stepTexts[step] ?? '') + txt };
+					const accumulated = stepOrder.map((s) => stepTexts[s] ?? '').join('');
+					void emitIfCompatLoaded('stream_token_received', accumulated);
 				},
 				onScratch: (step, txt) => {
 					const moved = txt || stepTexts[step] || '';
@@ -728,10 +810,12 @@
 					await refreshSidePanels(fresh);
 					await refreshCompatIfLoaded(fresh.id);
 					await emitMvuVariableUpdatesIfLoaded(oldMvuData);
-					await emitIfCompatLoaded('generation_ended', saved?.content ?? '');
+					finishGenerationInjectsIfLoaded();
+					await emitIfCompatLoaded('generation_ended', fresh.messages.length);
 					await emitIfCompatLoaded(
 						'message_received',
-						saved?.floor ?? Math.max(0, fresh.messages.length - 1)
+						saved?.floor ?? Math.max(0, fresh.messages.length - 1),
+						compatRenderType
 					);
 					resetStreamState();
 					regenInPlaceId = null;
@@ -759,6 +843,8 @@
 						}
 					}
 					streamError = msg;
+					finishGenerationInjectsIfLoaded();
+					await emitIfCompatLoaded('generation_stopped');
 				},
 				onAbort: async (receivedAnyEvent) => {
 					failure = t('chat.generationAborted');
@@ -772,6 +858,8 @@
 					}
 					resetStreamState();
 					regenInPlaceId = null;
+					finishGenerationInjectsIfLoaded();
+					await emitIfCompatLoaded('generation_stopped');
 				}
 			});
 		} finally {
@@ -1210,6 +1298,8 @@
 						title={sc.name || `Card script ${sc.id}`}
 						style="display:none;width:0;height:0;border:0;"
 						srcdoc={buildHiddenScriptSrcdoc(sc)}
+						onload={() => markScriptLoaded(sc.id)}
+						onerror={() => markScriptLoaded(sc.id)}
 					></iframe>
 				{/each}
 			</div>

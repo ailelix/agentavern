@@ -20,7 +20,7 @@ export interface MVUReport {
 
 export interface PTFeature {
 	feature: string;
-	handling: string; // 兼容 | 已转换 | 暂不显示
+	handling: string; // 部分支持 | 已转换 | 仅识别（未转换） | 未支持 | 暂不显示
 	entries?: string[];
 }
 
@@ -192,6 +192,36 @@ export interface ChatLorebook {
 	updated_at: string;
 }
 
+export type BackendVariableScope =
+	'global' | 'character' | 'chat' | 'preset' | 'extension' | 'script';
+
+export interface LoreSTConfig {
+	depth?: number;
+	role?: number;
+	selective?: boolean;
+	selective_logic?: number;
+	probability?: number;
+	use_probability?: boolean;
+	group?: string;
+	group_override?: boolean;
+	group_weight?: number;
+	scan_depth?: number;
+	case_sensitive?: boolean;
+	match_whole_words?: boolean;
+	use_regex?: boolean;
+	exclude_recursion?: boolean;
+	prevent_recursion?: boolean;
+	delay_until_recursion?: number;
+	sticky?: number;
+	cooldown?: number;
+	delay?: number;
+	triggers?: string[];
+	outlet_name?: string;
+	ignore_budget?: boolean;
+	vectorized?: boolean;
+	extra?: Record<string, unknown>;
+}
+
 export interface LoreEntry {
 	id: number;
 	lorebook_id: number;
@@ -207,6 +237,7 @@ export interface LoreEntry {
 	order: number;
 	has_ejs: boolean;
 	mvu_role: '' | 'initvar' | 'rule' | 'output_format';
+	st_config?: LoreSTConfig | null;
 }
 
 export interface PresetItem {
@@ -560,6 +591,13 @@ export interface ChatUsage {
 	review_usage: TokenUsage;
 }
 
+export interface ChatMessageSwipe {
+	id: number;
+	content: string;
+	compat_vars: Record<string, unknown>;
+	state_data: Record<string, unknown> | null;
+}
+
 export interface ChatMessage {
 	id: number;
 	role: 'user' | 'assistant' | 'system';
@@ -571,6 +609,7 @@ export interface ChatMessage {
 	tool_steps: ToolStep[];
 	swipe: SwipeInfo;
 	metrics: MessageMetrics | null;
+	swipes?: ChatMessageSwipe[];
 }
 
 export interface ChatDisplayInfo {

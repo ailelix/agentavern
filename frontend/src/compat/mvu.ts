@@ -4,7 +4,7 @@ import type { CompatEventBus } from './events.ts';
 import type { VariableOption } from './types.ts';
 
 export const MVU_EVENTS = {
-	VARIABLE_INITIALIZED: 'mag_variable_initiailized',
+	VARIABLE_INITIALIZED: 'mag_variable_initialized',
 	VARIABLE_UPDATE_STARTED: 'mag_variable_update_started',
 	COMMAND_PARSED: 'mag_command_parsed',
 	VARIABLE_UPDATE_ENDED: 'mag_variable_update_ended',
@@ -17,6 +17,17 @@ export interface MvuData {
 	display_data: Record<string, unknown>;
 	delta_data: Record<string, unknown>;
 	[key: string]: unknown;
+}
+
+function resolveMvuScope(type: string, cache: CompatSyncCache): 'global' | 'character' | 'chat' {
+	if (type === 'global' || type === 'character' || type === 'chat') {
+		return type;
+	}
+	compatReport.recordUnimplemented(
+		cache.characterDetail?.name ?? 'card',
+		`Mvu.variables(${String(type)})`
+	);
+	throw new Error(`Unsupported MVU variable scope "${String(type)}"`);
 }
 
 export function createMvuGlobal(
@@ -44,7 +55,7 @@ export function createMvuGlobal(
 					delta_data: {}
 				};
 			}
-			const scope = type === 'global' || type === 'character' ? type : 'chat';
+			const scope = resolveMvuScope(type, cache);
 			const vars = cache.getScopeVars(scope);
 			const stat = (vars.stat_data as Record<string, unknown>) ?? vars;
 			return {
@@ -60,15 +71,14 @@ export function createMvuGlobal(
 			options: VariableOption = { type: 'message' }
 		): Promise<void> {
 			const type = options?.type ?? 'message';
-			const nextStat = deepClone(
-				(mvuData?.stat_data as Record<string, unknown>) ?? mvuData ?? {}
-			);
+			const nextStat = deepClone((mvuData?.stat_data as Record<string, unknown>) ?? mvuData ?? {});
 			if (type === 'message') {
 				const target = resolveOptFloor(options);
-				const prev = {
+				const prevStat = cache.getMessageStateData(target);
+				const prev: MvuData = {
 					initialized_lorebooks: {},
-					stat_data: cache.getMessageStateData(target),
-					display_data: {},
+					stat_data: prevStat,
+					display_data: deepClone(prevStat),
 					delta_data: {}
 				};
 				cache.setMessageStateData(target, nextStat);
@@ -81,23 +91,27 @@ export function createMvuGlobal(
 				await bus.emit(MVU_EVENTS.VARIABLE_UPDATE_ENDED, updated, prev);
 				return;
 			}
-			const scope = type === 'global' || type === 'character' ? type : 'chat';
+			const scope = resolveMvuScope(type, cache);
 			const cur = cache.getScopeVars(scope);
+			const prevStat = (cur.stat_data as Record<string, unknown>) ?? cur;
 			cache.setScopeVars(scope, { ...cur, stat_data: nextStat });
+			const prev: MvuData = {
+				initialized_lorebooks: {},
+				stat_data: deepClone(prevStat),
+				display_data: deepClone(prevStat),
+				delta_data: {}
+			};
 			const updated: MvuData = {
 				initialized_lorebooks: {},
 				stat_data: nextStat,
 				display_data: deepClone(nextStat),
 				delta_data: {}
 			};
-			await bus.emit(MVU_EVENTS.VARIABLE_UPDATE_ENDED, updated, { stat_data: cur });
+			await bus.emit(MVU_EVENTS.VARIABLE_UPDATE_ENDED, updated, prev);
 		},
 
 		async parseMessage(_msg: string, oldData: MvuData): Promise<MvuData> {
-			compatReport.recordUnimplemented(
-				cache.characterDetail?.name ?? 'card',
-				'Mvu.parseMessage'
-			);
+			compatReport.recordUnimplemented(cache.characterDetail?.name ?? 'card', 'Mvu.parseMessage');
 			return oldData;
 		}
 	};

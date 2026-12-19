@@ -8,7 +8,7 @@ export const tavern_events = {
 	MESSAGE_UPDATED: 'message_updated',
 	CHAT_CHANGED: 'chat_id_changed',
 	GENERATION_STARTED: 'generation_started',
-	GENERATION_AFTER_COMMANDS: 'generation_after_commands',
+	GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
 	GENERATION_STOPPED: 'generation_stopped',
 	GENERATION_ENDED: 'generation_ended',
 	USER_MESSAGE_RENDERED: 'user_message_rendered',
@@ -115,6 +115,24 @@ export class CompatEventBus {
 			const next = list.filter((e) => e.ownerId !== ownerId);
 			if (next.length === 0) this.listeners.delete(ev);
 			else this.listeners.set(ev, next);
+		}
+	}
+
+	emitSync(event: string, ...args: unknown[]): void {
+		const list = this.listeners.get(event);
+		if (!list || list.length === 0) return;
+
+		const snapshot = [...list];
+		const remaining = list.filter((e) => !e.once);
+		if (remaining.length === 0) this.listeners.delete(event);
+		else this.listeners.set(event, remaining);
+
+		for (const entry of snapshot) {
+			try {
+				entry.fn(...args);
+			} catch (err) {
+				console.warn('[AgenTavernCompat] event listener error:', event, err);
+			}
 		}
 	}
 
