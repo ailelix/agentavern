@@ -52,6 +52,7 @@ type Input struct {
 	PT            *PTRuntime
 	MacroEnv      *macro.Env
 	ScriptInjects []ScriptInject
+	Skills        []model.Skill
 }
 
 type dynamicSegment struct {
@@ -229,6 +230,14 @@ func Build(in Input) (Built, error) {
 
 	exactBefore, exactAfter, flatInjects := resolveInjections(in, rt, loreBuckets.injects, len(sysParts) > 0, convMsgs, lastUserConvIdx, eng, syncLocalVars)
 	tail := buildTail(in, rt, loreBuckets, dynamicFromPrefix, flatInjects, eng, syncLocalVars, sections)
+	if sk := FormatSkills(in.Skills); sk != "" {
+		if tail == "" {
+			tail = sk
+		} else {
+			tail = tail + "\n\n" + sk
+		}
+		sections.add("system", sk)
+	}
 	syncLocalVars()
 
 	if lastUserConvIdx >= 0 && (len(exactBefore) > 0 || len(exactAfter) > 0) {
