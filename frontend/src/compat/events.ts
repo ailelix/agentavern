@@ -1,4 +1,5 @@
 export const tavern_events = {
+	APP_INITIALIZED: 'app_initialized',
 	APP_READY: 'app_ready',
 	MESSAGE_SWIPED: 'message_swiped',
 	MESSAGE_SENT: 'message_sent',
@@ -24,8 +25,24 @@ export const iframe_events = {
 	GENERATION_STARTED: 'js_generation_started',
 	STREAM_TOKEN_RECEIVED_FULLY: 'js_stream_token_received_fully',
 	STREAM_TOKEN_RECEIVED_INCREMENTALLY: 'js_stream_token_received_incrementally',
+	STREAM_REASONING_RECEIVED_FULLY: 'js_stream_reasoning_received_fully',
+	STREAM_REASONING_RECEIVED_INCREMENTALLY: 'js_stream_reasoning_received_incrementally',
 	GENERATION_ENDED: 'js_generation_ended'
 } as const;
+
+const STICKY_GLOBAL_RE = /^global_.+_initialized$/;
+
+/**
+ * Only `APP_INITIALIZED`, `APP_READY`, and `global_*_initialized` events are
+ * replayed asynchronously to late-registering listeners (C3).
+ */
+export function isStickyEvent(event: string): boolean {
+	return (
+		event === tavern_events.APP_INITIALIZED ||
+		event === tavern_events.APP_READY ||
+		STICKY_GLOBAL_RE.test(event)
+	);
+}
 
 export type EventListenerFn = (...args: unknown[]) => unknown;
 
@@ -37,6 +54,36 @@ interface ListenerEntry {
 
 export class CompatEventBus {
 	private listeners = new Map<string, ListenerEntry[]>();
+	private stickyPayloads = new Map<string, unknown[]>();
+
+	private scheduleStickyReplay(event: string, entry: ListenerEntry): void {
+		if (!isStickyEvent(event) || !this.stickyPayloads.has(event)) {
+			return;
+		}
+		const args = [...(this.stickyPayloads.get(event) ?? [])];
+		void Promise.resolve().then(async () => {
+			const current = this.listeners.get(event);
+			if (!current || !current.includes(entry)) {
+				return;
+			}
+			if (entry.once) {
+				const next = current.filter((e) => e !== entry);
+				if (next.length === 0) this.listeners.delete(event);
+				else this.listeners.set(event, next);
+			}
+			try {
+				await entry.fn(...args);
+			} catch (err) {
+				console.warn('[AgenTavernCompat] sticky replay listener error:', event, err);
+			}
+		});
+	}
+
+	private recordSticky(event: string, args: unknown[]): void {
+		if (isStickyEvent(event)) {
+			this.stickyPayloads.set(event, [...args]);
+		}
+	}
 
 	private add(
 		ownerId: string,
@@ -67,6 +114,7 @@ export class CompatEventBus {
 			list.push(entry);
 		}
 		this.listeners.set(event, list);
+		this.scheduleStickyReplay(event, entry);
 		return { stop: () => this.remove(ownerId, event, fn) };
 	}
 
@@ -119,6 +167,7 @@ export class CompatEventBus {
 	}
 
 	emitSync(event: string, ...args: unknown[]): void {
+		this.recordSticky(event, args);
 		const list = this.listeners.get(event);
 		if (!list || list.length === 0) return;
 
@@ -137,6 +186,7 @@ export class CompatEventBus {
 	}
 
 	async emit(event: string, ...args: unknown[]): Promise<void> {
+		this.recordSticky(event, args);
 		const list = this.listeners.get(event);
 		if (!list || list.length === 0) return;
 
@@ -152,5 +202,13 @@ export class CompatEventBus {
 				console.warn('[AgenTavernCompat] event listener error:', event, err);
 			}
 		}
+	}
+
+	/**
+	 * Emits a sticky event (only `app_initialized`, `app_ready`, and
+	 * `/^global_.+_initialized$/` are actually retained for replay).
+	 */
+	async emitSticky(event: string, ...args: unknown[]): Promise<void> {
+		return this.emit(event, ...args);
 	}
 }

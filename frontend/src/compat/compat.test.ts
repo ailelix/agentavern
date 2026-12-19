@@ -482,18 +482,20 @@ describe('A3: injectPrompts, SillyTavern context parity, and Mvu', () => {
 			emitted.push({ updated, prev });
 		});
 
-		// Default scope is 'chat' and replaceMvuData does not emit MVU events (matching upstream)
+		// Default scope is 'chat' and replaceMvuData is synchronous void without emitting MVU events (matching upstream)
 		assert.deepEqual(mvu.getMvuData().stat_data, { gold: 10 });
-		await mvu.replaceMvuData(
+		const msgReplaceRet = mvu.replaceMvuData(
 			{ initialized_lorebooks: {}, stat_data: { hp: 50 }, display_data: {}, delta_data: {} },
 			{ type: 'message', message_id: 0 }
 		);
-		await mvu.replaceMvuData({
+		const chatReplaceRet = mvu.replaceMvuData({
 			initialized_lorebooks: {},
 			stat_data: { gold: 25 },
 			display_data: {},
 			delta_data: {}
 		});
+		assert.equal(msgReplaceRet, undefined);
+		assert.equal(chatReplaceRet, undefined);
 		assert.equal(emitted.length, 0);
 		assert.deepEqual(mvu.getMvuData({ type: 'message', message_id: 0 }).stat_data, { hp: 50 });
 		assert.deepEqual(mvu.getMvuData({ type: 'chat' }).stat_data, { gold: 25 });
@@ -502,7 +504,7 @@ describe('A3: injectPrompts, SillyTavern context parity, and Mvu', () => {
 
 		// Scope validation delegates to the same rules as getVariables/replaceVariables
 		assert.throws(() => mvu.getMvuData({ type: 'preset' }), /No active preset/);
-		await assert.rejects(
+		assert.throws(
 			() => mvu.replaceMvuData({ initialized_lorebooks: {}, stat_data: {} }, { type: 'extension' }),
 			/extension_id is required/
 		);
