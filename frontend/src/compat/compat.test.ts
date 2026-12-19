@@ -1083,4 +1083,248 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		host.unregisterIframe('script-zero-cost');
 	});
 
+
+	it('delegates legacy lorebook APIs and remaining worldbook helpers cleanly', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 101, floor: 0, role: 'assistant', content: 'hi' }]);
+
+		let nextBookId = 1;
+		let nextEntryId = 10;
+		let books: Array<Record<string, unknown>> = [];
+		const entriesByBook = new Map<number, Array<Record<string, unknown>>>();
+		let boundBookIds: number[] = [];
+
+		fetchHandler = (url, init) => {
+			const method = init?.method ?? 'GET';
+			if (url === '/api/lorebooks' && method === 'GET') {
+				return jsonResponse(books);
+			}
+			if (url === '/api/lorebooks' && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}')) as { name: string };
+				const created = {
+					id: nextBookId++,
+					created_at: '',
+					updated_at: '',
+					name: body.name,
+					character_id: null,
+					entry_count: 0,
+					chat_count: 0,
+					report: {}
+				};
+				books.push(created);
+				entriesByBook.set(created.id as number, []);
+				return jsonResponse(created);
+			}
+			const listMatch = /^\/api\/lorebooks\/(\d+)\/entries$/.exec(url);
+			if (listMatch) {
+				const bid = Number(listMatch[1]);
+				if (method === 'GET') {
+					return jsonResponse(entriesByBook.get(bid) ?? []);
+				}
+				if (method === 'POST') {
+					const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+					const row = {
+						id: nextEntryId++,
+						lorebook_id: bid,
+						source_uid: 0,
+						title: '',
+						content: '',
+						keys: [],
+						secondary_keys: [],
+						constant: false,
+						enabled: true,
+						zone: 'search',
+						position: 0,
+						order: 100,
+						has_ejs: false,
+						mvu_role: '',
+						st_config: null,
+						...body
+					};
+					const list = entriesByBook.get(bid) ?? [];
+					list.push(row);
+					entriesByBook.set(bid, list);
+					return jsonResponse(row);
+				}
+			}
+			const entryMatch = /^\/api\/lore-entries\/(\d+)$/.exec(url);
+			if (entryMatch) {
+				const eid = Number(entryMatch[1]);
+				if (method === 'DELETE') {
+					for (const [bid, list] of entriesByBook.entries()) {
+						const idx = list.findIndex((e) => e.id === eid);
+						if (idx !== -1) {
+							list.splice(idx, 1);
+							entriesByBook.set(bid, list);
+							return jsonResponse({ ok: true });
+						}
+					}
+				}
+				if (method === 'PATCH') {
+					const patch = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+					for (const list of entriesByBook.values()) {
+						const row = list.find((e) => e.id === eid);
+						if (row) {
+							Object.assign(row, patch);
+							return jsonResponse(row);
+						}
+					}
+				}
+			}
+			if (url === '/api/chats/1/lorebooks') {
+				if (method === 'PUT') {
+					const body = JSON.parse(String(init?.body ?? '{}')) as { ids: number[] };
+					boundBookIds = [...(body.ids ?? [])];
+				}
+				return jsonResponse(
+					boundBookIds.map((id, i) => ({
+						id,
+						name: String(books.find((b) => b.id === id)?.name ?? ''),
+						position: i,
+						created_at: '',
+						updated_at: ''
+					}))
+				);
+			}
+			return jsonResponse({});
+		};
+
+		host.cache.lorebooks = [];
+		host.cache.chatLorebooks = [];
+		const b = host.createIframeBindings({ iframeId: 'script-legacy-lb', scriptId: 'slb' });
+
+		assert.deepEqual((b.getGlobalWorldbookNames as () => string[])(), []);
+
+		const getOrCreateChatLorebook = b.getOrCreateChatLorebook as (name?: string) => Promise<string>;
+		const chatBookName = await getOrCreateChatLorebook('ChatLB');
+		assert.equal(chatBookName, 'ChatLB');
+		assert.equal(
+			await (b.getOrCreateChatWorldbook as (c: 'current') => Promise<string>)('current'),
+			'ChatLB'
+		);
+		assert.deepEqual((b.getLorebooks as () => string[])(), ['ChatLB']);
+		assert.equal((b.getChatLorebook as () => string | null)(), 'ChatLB');
+		assert.equal((b.getCurrentCharPrimaryLorebook as () => string | null)(), 'ChatLB');
+
+		const getCharLorebooks = b.getCharLorebooks as (opt?: {
+			type?: 'all' | 'primary' | 'additional';
+		}) => { primary: string | null; additional: string[] };
+		assert.deepEqual(getCharLorebooks({ type: 'primary' }), { primary: 'ChatLB', additional: [] });
+		assert.deepEqual(getCharLorebooks({ type: 'additional' }), { primary: null, additional: [] });
+
+		// Create entries (legacy shape)
+		const created = await (
+			b.createLorebookEntries as (
+				lb: string,
+				entries: Array<Record<string, unknown>>
+			) => Promise<{ entries: Array<Record<string, unknown>>; new_uids: number[] }>
+		)('ChatLB', [
+			{
+				comment: 'Hero',
+				content: 'Brave',
+				keys: ['hero'],
+				position: 'at_depth_as_user',
+				depth: 2,
+				group: 'g1',
+				case_sensitive: true
+			},
+			{ comment: 'Villain', content: 'Evil', keys: ['villain'] }
+		]);
+		assert.equal(created.new_uids.length, 2);
+		assert.equal(created.entries.length, 2);
+		const [heroUid, villainUid] = created.new_uids;
+
+		// Read back and verify legacy fields
+		const listed = await (
+			b.getLorebookEntries as (lb: string) => Promise<Array<Record<string, unknown>>>
+		)('ChatLB');
+		assert.equal(listed[0].comment, 'Hero');
+		assert.equal(listed[0].position, 'at_depth_as_user');
+		assert.equal(listed[0].depth, 2);
+		assert.equal(listed[0].group, 'g1');
+		assert.equal(listed[0].case_sensitive, true);
+		assert.equal(listed[0].display_index, 0);
+
+		// setLorebookEntries patches matching uids and leaves others untouched
+		const patched = await (
+			b.setLorebookEntries as (
+				lb: string,
+				entries: Array<Record<string, unknown>>
+			) => Promise<Array<Record<string, unknown>>>
+		)('ChatLB', [
+			{ uid: heroUid, content: 'Very brave' },
+			{ uid: 99999, content: 'Ignored' }
+		]);
+		assert.equal(patched.length, 2);
+		assert.equal(patched[0].content, 'Very brave');
+		assert.equal(patched[0].group, 'g1');
+		assert.equal(patched[1].comment, 'Villain');
+
+		// updateLorebookEntriesWith preserves unrelated st_config fields
+		const updated = await (
+			b.updateLorebookEntriesWith as (
+				lb: string,
+				fn: (e: Array<Record<string, unknown>>) => Array<Record<string, unknown>>
+			) => Promise<Array<Record<string, unknown>>>
+		)('ChatLB', (entries) => entries.map((e) => ({ ...e, enabled: e.uid === heroUid })));
+		assert.equal(updated[0].enabled, true);
+		assert.equal(updated[1].enabled, false);
+
+		// replaceLorebookEntries replaces all entries
+		await (
+			b.replaceLorebookEntries as (
+				lb: string,
+				entries: Array<Record<string, unknown>>
+			) => Promise<void>
+		)('ChatLB', [{ uid: heroUid, comment: 'Hero', content: 'Replaced', keys: ['hero'] }]);
+		const afterReplace = await (
+			b.getLorebookEntries as (lb: string) => Promise<Array<Record<string, unknown>>>
+		)('ChatLB');
+		assert.equal(afterReplace.length, 1);
+		assert.equal(afterReplace[0].content, 'Replaced');
+
+		// deleteLorebookEntries
+		const delNone = await (
+			b.deleteLorebookEntries as (
+				lb: string,
+				uids: number[]
+			) => Promise<{ entries: Array<Record<string, unknown>>; delete_occurred: boolean }>
+		)('ChatLB', [villainUid]);
+		assert.equal(delNone.delete_occurred, false);
+		const delHit = await (
+			b.deleteLorebookEntries as (
+				lb: string,
+				uids: number[]
+			) => Promise<{ entries: Array<Record<string, unknown>>; delete_occurred: boolean }>
+		)('ChatLB', [heroUid]);
+		assert.equal(delHit.delete_occurred, true);
+		assert.equal(delHit.entries.length, 0);
+
+		// setChatLorebook(null)
+		await (b.setChatLorebook as (lb: string | null) => Promise<void>)(null);
+		assert.equal((b.getChatLorebook as () => string | null)(), null);
+
+		// Settings defaults & unimplemented write/rebind stubs
+		const settings = (b.getLorebookSettings as () => Record<string, unknown>)();
+		assert.deepEqual(settings.selected_global_lorebooks, []);
+		assert.equal(compatReport.snapshot().unimplemented.length, 0);
+
+		(b.setLorebookSettings as (s: Record<string, unknown>) => void)({ scan_depth: 5 });
+		await (b.rebindCharWorldbooks as (c: string, w: Record<string, unknown>) => Promise<void>)(
+			'current',
+			{
+				primary: 'ChatLB',
+				additional: []
+			}
+		);
+		await (b.setCurrentCharLorebooks as (w: Record<string, unknown>) => Promise<void>)({
+			primary: 'ChatLB'
+		});
+		const unimpl = compatReport.snapshot().unimplemented.map((u) => u.api);
+		assert.ok(unimpl.includes('setLorebookSettings'));
+		assert.ok(unimpl.includes('rebindCharWorldbooks'));
+		assert.ok(unimpl.includes('setCurrentCharLorebooks'));
+
+		host.unregisterIframe('script-legacy-lb');
+	});
 });

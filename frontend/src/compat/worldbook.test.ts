@@ -2,10 +2,13 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChatLorebook, LorebookItem, LoreEntry } from '../lib/types.ts';
 import {
+	DEFAULT_LOREBOOK_SETTINGS,
 	diffLoreEntryPatch,
+	fromLegacyLorebookEntry,
 	fromSTWorldbookEntry,
 	fromWorldbookEntry,
 	resolveCharWorldbookNames,
+	toLegacyLorebookEntry,
 	toSTWorldbookEntry,
 	toWorldbookEntry
 } from './worldbook.ts';
@@ -291,5 +294,121 @@ describe('resolveCharWorldbookNames', () => {
 			primary: null,
 			additional: []
 		});
+	});
+});
+
+describe('legacy LorebookEntry mapping', () => {
+	it('maps modern WorldbookEntry to flat legacy LorebookEntry and back without fabricating defaults', () => {
+		const orig = sampleEntry({
+			position: 4,
+			order: 77,
+			st_config: {
+				depth: 3,
+				role: 2,
+				selective_logic: 3,
+				probability: 80,
+				scan_depth: 5,
+				case_sensitive: true,
+				match_whole_words: false,
+				exclude_recursion: true,
+				prevent_recursion: true,
+				delay_until_recursion: 2,
+				sticky: 4,
+				cooldown: 2,
+				delay: 1,
+				group: 'alpha',
+				group_override: true,
+				group_weight: 250
+			}
+		});
+		const modern = toWorldbookEntry(orig);
+		const legacy = toLegacyLorebookEntry(modern, 3);
+
+		assert.equal(legacy.uid, 42);
+		assert.equal(legacy.display_index, 3);
+		assert.equal(legacy.comment, '{{user}}设定：测试');
+		assert.equal(legacy.enabled, true);
+		assert.equal(legacy.type, 'selective');
+		assert.equal(legacy.position, 'at_depth_as_assistant');
+		assert.equal(legacy.depth, 3);
+		assert.equal(legacy.order, 77);
+		assert.equal(legacy.probability, 80);
+		assert.deepEqual(legacy.keys, ['主角', '用户']);
+		assert.equal(legacy.logic, 'and_all');
+		assert.deepEqual(legacy.filters, ['次要']);
+		assert.equal(legacy.scan_depth, 5);
+		assert.equal(legacy.case_sensitive, true);
+		assert.equal(legacy.match_whole_words, false);
+		assert.equal(legacy.use_group_scoring, 'same_as_global');
+		assert.equal(legacy.automation_id, null);
+		assert.equal(legacy.exclude_recursion, true);
+		assert.equal(legacy.prevent_recursion, true);
+		assert.equal(legacy.delay_until_recursion, 2);
+		assert.equal(legacy.group, 'alpha');
+		assert.equal(legacy.group_prioritized, true);
+		assert.equal(legacy.group_weight, 250);
+		assert.equal(legacy.sticky, 4);
+		assert.equal(legacy.cooldown, 2);
+		assert.equal(legacy.delay, 1);
+
+		const backModern = fromLegacyLorebookEntry(legacy, modern);
+		const backLore = fromWorldbookEntry(backModern, orig);
+		assert.equal(diffLoreEntryPatch(orig, backLore), null);
+	});
+
+	it('does not fabricate st_config or non-round-trippable fields for plain entries', () => {
+		const orig = sampleEntry({ position: 0, st_config: null });
+		const modern = toWorldbookEntry(orig);
+		const legacy = toLegacyLorebookEntry(modern, 0);
+		assert.equal(legacy.depth, null);
+		assert.equal(legacy.case_sensitive, 'same_as_global');
+		assert.equal(legacy.match_whole_words, 'same_as_global');
+		assert.equal(legacy.use_group_scoring, 'same_as_global');
+		assert.equal(legacy.automation_id, null);
+		assert.equal(legacy.delay_until_recursion, false);
+
+		const backModern = fromLegacyLorebookEntry(legacy);
+		assert.equal(backModern.extra, undefined);
+		const backLore = fromWorldbookEntry(backModern, orig);
+		assert.equal(diffLoreEntryPatch(orig, backLore), null);
+	});
+
+	it('preserves unrelated extra fields when patching from legacy input with base entry', () => {
+		const orig = sampleEntry({
+			st_config: {
+				use_regex: true,
+				group: 'g1',
+				extra: { custom_key: 'keep' }
+			}
+		});
+		const modern = toWorldbookEntry(orig);
+		const patched = fromLegacyLorebookEntry(
+			{
+				uid: orig.id,
+				comment: '改名',
+				case_sensitive: true,
+				delay_until_recursion: true,
+				position: 'at_depth_as_user',
+				depth: 1
+			},
+			modern
+		);
+		const nextLore = fromWorldbookEntry(patched, orig);
+		assert.equal(nextLore.title, '改名');
+		assert.equal(nextLore.position, 4);
+		assert.equal(nextLore.st_config?.role, 1);
+		assert.equal(nextLore.st_config?.depth, 1);
+		assert.equal(nextLore.st_config?.case_sensitive, true);
+		assert.equal(nextLore.st_config?.delay_until_recursion, 1);
+		assert.equal(nextLore.st_config?.use_regex, true);
+		assert.equal(nextLore.st_config?.group, 'g1');
+		assert.deepEqual(nextLore.st_config?.extra, { custom_key: 'keep' });
+	});
+
+	it('maps outlet position to a valid legacy position without throwing', () => {
+		const orig = sampleEntry({ position: 7, st_config: { outlet_name: 'status' } });
+		const legacy = toLegacyLorebookEntry(toWorldbookEntry(orig), 0);
+		assert.equal(legacy.position, 'before_character_definition');
+		assert.equal(DEFAULT_LOREBOOK_SETTINGS.insertion_strategy, 'character_first');
 	});
 });

@@ -763,3 +763,296 @@ export function resolveCharWorldbookNames(
 	}
 	return { primary, additional };
 }
+
+export type LegacyLorebookEntryPosition =
+	| 'before_character_definition'
+	| 'after_character_definition'
+	| 'before_example_messages'
+	| 'after_example_messages'
+	| 'before_author_note'
+	| 'after_author_note'
+	| 'at_depth_as_system'
+	| 'at_depth_as_assistant'
+	| 'at_depth_as_user';
+
+export interface LegacyLorebookEntry {
+	uid: number;
+	display_index: number;
+	comment: string;
+	enabled: boolean;
+	type: 'constant' | 'selective' | 'vectorized';
+	position: LegacyLorebookEntryPosition;
+	depth: number | null;
+	order: number;
+	probability: number;
+	keys: string[];
+	logic: WorldbookSelectiveLogic;
+	filters: string[];
+	scan_depth: 'same_as_global' | number;
+	case_sensitive: 'same_as_global' | boolean;
+	match_whole_words: 'same_as_global' | boolean;
+	use_group_scoring: 'same_as_global' | boolean;
+	automation_id: string | null;
+	exclude_recursion: boolean;
+	prevent_recursion: boolean;
+	delay_until_recursion: boolean | number;
+	content: string;
+	group: string;
+	group_prioritized: boolean;
+	group_weight: number;
+	sticky: number | null;
+	cooldown: number | null;
+	delay: number | null;
+}
+
+export interface LorebookSettings {
+	selected_global_lorebooks: string[];
+	scan_depth: number;
+	context_percentage: number;
+	budget_cap: number;
+	min_activations: number;
+	max_depth: number;
+	max_recursion_steps: number;
+	insertion_strategy: 'evenly' | 'character_first' | 'global_first';
+	include_names: boolean;
+	recursive: boolean;
+	case_sensitive: boolean;
+	match_whole_words: boolean;
+	use_group_scoring: boolean;
+	overflow_alert: boolean;
+}
+
+export const DEFAULT_LOREBOOK_SETTINGS: Readonly<LorebookSettings> = {
+	selected_global_lorebooks: [],
+	scan_depth: 2,
+	context_percentage: 25,
+	budget_cap: 0,
+	min_activations: 0,
+	max_depth: 0,
+	max_recursion_steps: 0,
+	insertion_strategy: 'character_first',
+	include_names: false,
+	recursive: true,
+	case_sensitive: false,
+	match_whole_words: false,
+	use_group_scoring: false,
+	overflow_alert: false
+};
+
+function toLegacyPosition(pos: WorldbookEntry['position']): LegacyLorebookEntryPosition {
+	if (pos.type === 'at_depth') {
+		if (pos.role === 'assistant') return 'at_depth_as_assistant';
+		if (pos.role === 'user') return 'at_depth_as_user';
+		return 'at_depth_as_system';
+	}
+	// Legacy LorebookEntry has no 'outlet' position value.
+	if (pos.type === 'outlet') {
+		return 'before_character_definition';
+	}
+	return pos.type;
+}
+
+function fromLegacyPosition(pos: LegacyLorebookEntryPosition): {
+	type: WorldbookPositionType;
+	role?: WorldbookRole;
+} {
+	if (pos === 'at_depth_as_system') return { type: 'at_depth', role: 'system' };
+	if (pos === 'at_depth_as_assistant') return { type: 'at_depth', role: 'assistant' };
+	if (pos === 'at_depth_as_user') return { type: 'at_depth', role: 'user' };
+	return { type: pos };
+}
+
+/**
+ * Converts a modern nested WorldbookEntry into the deprecated flat TavernHelper
+ * LorebookEntry shape. Fields without backend storage (`display_index`,
+ * `use_group_scoring`, `automation_id`) return neutral defaults and are not
+ * persisted on write-back.
+ */
+export function toLegacyLorebookEntry(
+	entry: WorldbookEntry,
+	displayIndex: number
+): LegacyLorebookEntry {
+	const extra = entry.extra ?? {};
+	return {
+		uid: entry.uid,
+		display_index: displayIndex,
+		comment: entry.name,
+		enabled: entry.enabled,
+		type: entry.strategy.type,
+		position: toLegacyPosition(entry.position),
+		depth: entry.position.type === 'at_depth' ? entry.position.depth : null,
+		order: entry.position.order,
+		probability: entry.probability,
+		keys: entry.strategy.keys.map((k) => (k instanceof RegExp ? k.toString() : String(k))),
+		logic: entry.strategy.keys_secondary.logic,
+		filters: entry.strategy.keys_secondary.keys.map((k) =>
+			k instanceof RegExp ? k.toString() : String(k)
+		),
+		scan_depth: entry.strategy.scan_depth,
+		case_sensitive:
+			typeof extra.case_sensitive === 'boolean' ? extra.case_sensitive : 'same_as_global',
+		match_whole_words:
+			typeof extra.match_whole_words === 'boolean' ? extra.match_whole_words : 'same_as_global',
+		use_group_scoring: 'same_as_global',
+		automation_id: null,
+		exclude_recursion: entry.recursion.prevent_incoming,
+		prevent_recursion: entry.recursion.prevent_outgoing,
+		delay_until_recursion: entry.recursion.delay_until ?? false,
+		content: entry.content,
+		group: typeof extra.group === 'string' ? extra.group : '',
+		group_prioritized: Boolean(extra.group_override),
+		group_weight: typeof extra.group_weight === 'number' ? extra.group_weight : 100,
+		sticky: entry.effect.sticky,
+		cooldown: entry.effect.cooldown,
+		delay: entry.effect.delay
+	};
+}
+
+/**
+ * Converts a deprecated flat LorebookEntry (or partial patch) into a modern
+ * WorldbookEntryInput suitable for the existing worldbook write path.
+ * Fields not present on `input` are left unset (or preserved from `base`).
+ */
+export function fromLegacyLorebookEntry(
+	input: Partial<LegacyLorebookEntry>,
+	base?: WorldbookEntry
+): WorldbookEntryInput {
+	const out: Partial<WorldbookEntry> = {};
+
+	if (typeof input.uid === 'number' && Number.isFinite(input.uid)) {
+		out.uid = input.uid;
+	} else if (base) {
+		out.uid = base.uid;
+	}
+	if (typeof input.comment === 'string') out.name = input.comment;
+	else if (base) out.name = base.name;
+
+	if (typeof input.enabled === 'boolean') out.enabled = input.enabled;
+	else if (base) out.enabled = base.enabled;
+
+	if (typeof input.content === 'string') out.content = input.content;
+	else if (base) out.content = base.content;
+
+	if (typeof input.probability === 'number' && Number.isFinite(input.probability)) {
+		out.probability = input.probability;
+	} else if (base) {
+		out.probability = base.probability;
+	}
+
+	const hasStrategyChange =
+		input.type !== undefined ||
+		input.keys !== undefined ||
+		input.logic !== undefined ||
+		input.filters !== undefined ||
+		input.scan_depth !== undefined;
+	if (hasStrategyChange || base) {
+		const strat: Partial<WorldbookEntry['strategy']> = base ? cloneValue(base.strategy) : {};
+		if (input.type !== undefined) strat.type = input.type;
+		if (Array.isArray(input.keys)) strat.keys = input.keys.map(String);
+		if (input.logic !== undefined || Array.isArray(input.filters)) {
+			const prevSec = strat.keys_secondary ?? { logic: 'and_any' as const, keys: [] };
+			strat.keys_secondary = {
+				logic: input.logic ?? prevSec.logic,
+				keys: Array.isArray(input.filters) ? input.filters.map(String) : [...prevSec.keys]
+			};
+		}
+		if (input.scan_depth !== undefined) strat.scan_depth = input.scan_depth;
+		out.strategy = strat as WorldbookEntry['strategy'];
+	}
+
+	const hasPositionChange =
+		input.position !== undefined || input.depth !== undefined || input.order !== undefined;
+	if (hasPositionChange || base) {
+		const pos: Partial<WorldbookEntry['position']> = base ? cloneValue(base.position) : {};
+		if (input.position !== undefined) {
+			const mapped = fromLegacyPosition(input.position);
+			pos.type = mapped.type;
+			if (mapped.role !== undefined) pos.role = mapped.role;
+		}
+		if (typeof input.depth === 'number' && Number.isFinite(input.depth)) {
+			pos.depth = input.depth;
+		}
+		if (typeof input.order === 'number' && Number.isFinite(input.order)) {
+			pos.order = input.order;
+		}
+		out.position = pos as WorldbookEntry['position'];
+	}
+
+	const hasRecursionChange =
+		input.exclude_recursion !== undefined ||
+		input.prevent_recursion !== undefined ||
+		input.delay_until_recursion !== undefined;
+	if (hasRecursionChange || base) {
+		const rec: Partial<WorldbookEntry['recursion']> = base ? cloneValue(base.recursion) : {};
+		if (typeof input.exclude_recursion === 'boolean') {
+			rec.prevent_incoming = input.exclude_recursion;
+		}
+		if (typeof input.prevent_recursion === 'boolean') {
+			rec.prevent_outgoing = input.prevent_recursion;
+		}
+		if (input.delay_until_recursion !== undefined) {
+			if (input.delay_until_recursion === true) {
+				rec.delay_until = 1;
+			} else if (
+				typeof input.delay_until_recursion === 'number' &&
+				Number.isFinite(input.delay_until_recursion) &&
+				input.delay_until_recursion > 0
+			) {
+				rec.delay_until = input.delay_until_recursion;
+			} else {
+				rec.delay_until = null;
+			}
+		}
+		out.recursion = rec as WorldbookEntry['recursion'];
+	}
+
+	const hasEffectChange =
+		input.sticky !== undefined || input.cooldown !== undefined || input.delay !== undefined;
+	if (hasEffectChange || base) {
+		const eff: Partial<WorldbookEntry['effect']> = base ? cloneValue(base.effect) : {};
+		if (input.sticky !== undefined) eff.sticky = input.sticky;
+		if (input.cooldown !== undefined) eff.cooldown = input.cooldown;
+		if (input.delay !== undefined) eff.delay = input.delay;
+		out.effect = eff as WorldbookEntry['effect'];
+	}
+
+	const hasExtraChange =
+		input.case_sensitive !== undefined ||
+		input.match_whole_words !== undefined ||
+		input.group !== undefined ||
+		input.group_prioritized !== undefined ||
+		input.group_weight !== undefined;
+	if (hasExtraChange || base?.extra) {
+		const baseExtra = base?.extra ? cloneValue(base.extra) : {};
+		const nextExtra: Record<string, unknown> = { ...baseExtra };
+
+		if (input.case_sensitive !== undefined) {
+			if (input.case_sensitive === 'same_as_global') delete nextExtra.case_sensitive;
+			else nextExtra.case_sensitive = input.case_sensitive;
+		}
+		if (input.match_whole_words !== undefined) {
+			if (input.match_whole_words === 'same_as_global') delete nextExtra.match_whole_words;
+			else nextExtra.match_whole_words = input.match_whole_words;
+		}
+		if (input.group !== undefined) {
+			if (input.group === '') delete nextExtra.group;
+			else nextExtra.group = input.group;
+		}
+		if (input.group_prioritized !== undefined) {
+			if (input.group_prioritized || 'group_override' in baseExtra) {
+				nextExtra.group_override = input.group_prioritized;
+			}
+		}
+		if (typeof input.group_weight === 'number' && Number.isFinite(input.group_weight)) {
+			if (input.group_weight !== 100 || 'group_weight' in baseExtra) {
+				nextExtra.group_weight = input.group_weight;
+			}
+		}
+
+		if (Object.keys(nextExtra).length > 0 || base?.extra) {
+			out.extra = nextExtra;
+		}
+	}
+
+	return out;
+}

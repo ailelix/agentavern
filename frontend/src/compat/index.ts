@@ -17,11 +17,16 @@ import { wrapWithCompatProxy } from './proxy.ts';
 import { executeSlashCommand, type SlashExecContext } from './slash.ts';
 import { st_event_types, TopSillyTavern } from './stContext.ts';
 import {
+	DEFAULT_LOREBOOK_SETTINGS,
 	diffLoreEntryPatch,
+	fromLegacyLorebookEntry,
 	fromWorldbookEntry,
 	resolveCharWorldbookNames,
+	toLegacyLorebookEntry,
 	toWorldbookEntry,
 	type CharWorldbookNames,
+	type LegacyLorebookEntry,
+	type LorebookSettings,
 	type WorldbookEntry,
 	type WorldbookEntryInput
 } from './worldbook.ts';
@@ -628,6 +633,148 @@ class CompatHostRuntime implements CompatGlobal {
 		return {
 			worldbook: remaining,
 			deleted_entries: deleted
+		};
+	};
+
+	getGlobalWorldbookNames = (): string[] => [];
+
+	rebindCharWorldbooks = async (
+		_charName: string,
+		_worldbooks: Partial<CharWorldbookNames>
+	): Promise<void> => {
+		compatReport.recordUnimplemented(this.getCardName(), 'rebindCharWorldbooks');
+	};
+
+	getOrCreateChatWorldbook = async (
+		_chatName: 'current',
+		worldbookName?: string
+	): Promise<string> => {
+		const existing = this.getChatWorldbookName();
+		if (existing) return existing;
+		const targetName =
+			typeof worldbookName === 'string' && worldbookName.trim()
+				? worldbookName.trim()
+				: `${this.getCardName()} - chat ${this.cache.chatId || Date.now()}`;
+		await this.createWorldbook(targetName);
+		await this.rebindChatWorldbook(targetName);
+		return targetName;
+	};
+
+	getLorebooks = (): string[] => this.getWorldbookNames();
+
+	getLorebookSettings = (): LorebookSettings => ({
+		...DEFAULT_LOREBOOK_SETTINGS,
+		selected_global_lorebooks: []
+	});
+
+	setLorebookSettings = (_settings: Partial<LorebookSettings>): void => {
+		compatReport.recordUnimplemented(this.getCardName(), 'setLorebookSettings');
+	};
+
+	getCharLorebooks = (option?: {
+		name?: string;
+		type?: 'all' | 'primary' | 'additional';
+	}): CharWorldbookNames => {
+		const res = this.getCharWorldbookNames(option?.name);
+		const type = option?.type ?? 'all';
+		return {
+			primary: type === 'additional' ? null : res.primary,
+			additional: type === 'primary' ? [] : res.additional
+		};
+	};
+
+	getCurrentCharPrimaryLorebook = (): string | null => this.getCharWorldbookNames().primary;
+
+	setCurrentCharLorebooks = async (_lorebooks: Partial<CharWorldbookNames>): Promise<void> => {
+		compatReport.recordUnimplemented(this.getCardName(), 'setCurrentCharLorebooks');
+	};
+
+	getChatLorebook = (): string | null => this.getChatWorldbookName();
+
+	setChatLorebook = (lorebook: string | null): Promise<void> => this.rebindChatWorldbook(lorebook);
+
+	getOrCreateChatLorebook = (lorebook?: string): Promise<string> =>
+		this.getOrCreateChatWorldbook('current', lorebook);
+
+	getLorebookEntries = async (lorebook: string): Promise<LegacyLorebookEntry[]> => {
+		const entries = await this.getWorldbook(lorebook);
+		return entries.map((entry, idx) => toLegacyLorebookEntry(entry, idx));
+	};
+
+	replaceLorebookEntries = async (
+		lorebook: string,
+		entries: Partial<LegacyLorebookEntry>[]
+	): Promise<void> => {
+		const mapped = (Array.isArray(entries) ? entries : [])
+			.filter((e): e is Partial<LegacyLorebookEntry> => Boolean(e && typeof e === 'object'))
+			.map((e) => fromLegacyLorebookEntry(e));
+		await this.replaceWorldbook(lorebook, mapped);
+	};
+
+	updateLorebookEntriesWith = async (
+		lorebook: string,
+		updater: (
+			entries: LegacyLorebookEntry[]
+		) => Partial<LegacyLorebookEntry>[] | Promise<Partial<LegacyLorebookEntry>[]>
+	): Promise<LegacyLorebookEntry[]> => {
+		const updated = await this.updateWorldbookWith(lorebook, async (current) => {
+			const baseByUid = new Map(current.map((entry) => [entry.uid, entry]));
+			const legacy = current.map((entry, idx) => toLegacyLorebookEntry(entry, idx));
+			const nextLegacy = await updater(legacy);
+			return (Array.isArray(nextLegacy) ? nextLegacy : [])
+				.filter((e): e is Partial<LegacyLorebookEntry> => Boolean(e && typeof e === 'object'))
+				.map((e) => {
+					const base =
+						typeof e.uid === 'number' && Number.isFinite(e.uid) ? baseByUid.get(e.uid) : undefined;
+					return fromLegacyLorebookEntry(e, base);
+				});
+		});
+		return updated.map((entry, idx) => toLegacyLorebookEntry(entry, idx));
+	};
+
+	setLorebookEntries = async (
+		lorebook: string,
+		entries: Array<Pick<LegacyLorebookEntry, 'uid'> & Partial<LegacyLorebookEntry>>
+	): Promise<LegacyLorebookEntry[]> => {
+		const patchByUid = new Map<number, Partial<LegacyLorebookEntry>>();
+		for (const item of Array.isArray(entries) ? entries : []) {
+			if (!item || typeof item !== 'object') continue;
+			if (typeof item.uid === 'number' && Number.isFinite(item.uid)) {
+				patchByUid.set(item.uid, item);
+			}
+		}
+		const updated = await this.updateWorldbookWith(lorebook, (current) =>
+			current.map((entry) => {
+				const patch = patchByUid.get(entry.uid);
+				return patch ? fromLegacyLorebookEntry(patch, entry) : entry;
+			})
+		);
+		return updated.map((entry, idx) => toLegacyLorebookEntry(entry, idx));
+	};
+
+	createLorebookEntries = async (
+		lorebook: string,
+		entries: Partial<LegacyLorebookEntry>[]
+	): Promise<{ entries: LegacyLorebookEntry[]; new_uids: number[] }> => {
+		const mapped = (Array.isArray(entries) ? entries : [])
+			.filter((e): e is Partial<LegacyLorebookEntry> => Boolean(e && typeof e === 'object'))
+			.map((e) => fromLegacyLorebookEntry(e));
+		const res = await this.createWorldbookEntries(lorebook, mapped);
+		return {
+			entries: res.worldbook.map((entry, idx) => toLegacyLorebookEntry(entry, idx)),
+			new_uids: res.new_entries.map((entry) => entry.uid)
+		};
+	};
+
+	deleteLorebookEntries = async (
+		lorebook: string,
+		uids: number[]
+	): Promise<{ entries: LegacyLorebookEntry[]; delete_occurred: boolean }> => {
+		const uidSet = new Set(Array.isArray(uids) ? uids : []);
+		const res = await this.deleteWorldbookEntries(lorebook, (entry) => uidSet.has(entry.uid));
+		return {
+			entries: res.worldbook.map((entry, idx) => toLegacyLorebookEntry(entry, idx)),
+			delete_occurred: res.deleted_entries.length > 0
 		};
 	};
 
@@ -1352,9 +1499,12 @@ class CompatHostRuntime implements CompatGlobal {
 			getCharData: this.getCharData,
 			getCharAvatarPath: this.getCharAvatarPath,
 			getCharWorldbookNames: this.getCharWorldbookNames,
+			getGlobalWorldbookNames: this.getGlobalWorldbookNames,
+			rebindCharWorldbooks: this.rebindCharWorldbooks,
 			getWorldbookNames: this.getWorldbookNames,
 			getChatWorldbookName: this.getChatWorldbookName,
 			rebindChatWorldbook: this.rebindChatWorldbook,
+			getOrCreateChatWorldbook: this.getOrCreateChatWorldbook,
 			getWorldbook: this.getWorldbook,
 			replaceWorldbook: this.replaceWorldbook,
 			updateWorldbookWith: this.updateWorldbookWith,
@@ -1363,6 +1513,21 @@ class CompatHostRuntime implements CompatGlobal {
 			deleteWorldbook: this.deleteWorldbook,
 			createWorldbookEntries: this.createWorldbookEntries,
 			deleteWorldbookEntries: this.deleteWorldbookEntries,
+			getLorebooks: this.getLorebooks,
+			getLorebookSettings: this.getLorebookSettings,
+			setLorebookSettings: this.setLorebookSettings,
+			getCharLorebooks: this.getCharLorebooks,
+			getCurrentCharPrimaryLorebook: this.getCurrentCharPrimaryLorebook,
+			setCurrentCharLorebooks: this.setCurrentCharLorebooks,
+			getChatLorebook: this.getChatLorebook,
+			setChatLorebook: this.setChatLorebook,
+			getOrCreateChatLorebook: this.getOrCreateChatLorebook,
+			getLorebookEntries: this.getLorebookEntries,
+			replaceLorebookEntries: this.replaceLorebookEntries,
+			updateLorebookEntriesWith: this.updateLorebookEntriesWith,
+			setLorebookEntries: this.setLorebookEntries,
+			createLorebookEntries: this.createLorebookEntries,
+			deleteLorebookEntries: this.deleteLorebookEntries,
 			substitudeMacros: this.substitudeMacros,
 			errorCatched: this.errorCatched,
 			injectPrompts: this.injectPrompts,
