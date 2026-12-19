@@ -104,7 +104,11 @@ func detectKind(data []byte) (Kind, error) {
 		return "", ErrUnknownFormat
 	}
 
-	if _, ok := obj["spec"]; ok {
+	if rawSpec, ok := obj["spec"]; ok {
+		var spec string
+		if err := json.Unmarshal(rawSpec, &spec); err == nil && spec == "lorebook_v3" {
+			return KindLorebook, nil
+		}
 		return KindCard, nil
 	}
 	if _, hasName := obj["name"]; hasName {
@@ -122,12 +126,32 @@ func detectKind(data []byte) (Kind, error) {
 		if len(et) > 0 && et[0] == '{' {
 			return KindLorebook, nil
 		}
+		if len(et) > 0 && et[0] == '[' && isLorebookEntriesArray(et) {
+			return KindLorebook, nil
+		}
 	}
 	if _, ok := obj["findRegex"]; ok {
 		return KindRegex, nil
 	}
 
 	return "", ErrUnknownFormat
+}
+
+func isLorebookEntriesArray(et []byte) bool {
+	var arr []json.RawMessage
+	if err := json.Unmarshal(et, &arr); err != nil || len(arr) == 0 {
+		return false
+	}
+	var first map[string]json.RawMessage
+	if err := json.Unmarshal(arr[0], &first); err != nil {
+		return false
+	}
+	for _, k := range []string{"content", "key", "keys", "comment", "uid", "keysecondary", "secondary_keys", "insertion_order"} {
+		if _, ok := first[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (im *Importer) importCard(ctx context.Context, filename string, data []byte) (*Result, error) {
@@ -163,6 +187,7 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 				Zone:          zone,
 				Position:      e.Position,
 				Order:         e.Order,
+				STConfig:      e.STConfig,
 			})
 		}
 	}
@@ -212,10 +237,17 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 	}
 
 	// PT [InitialVariables] / @@initial_variables for non-MVU cards.
+	initialMode := initialVarNotConverted
+	if mvuRes.MVUReport != nil {
+		initialMode = initialVarSkippedMVU
+	}
 	if ptTpl, ptWarns := processPTInitialVariables(loreEntries, mvuRes.MVUReport != nil); len(ptWarns) > 0 || ptTpl != nil {
 		rb.addWarnings(ptWarns...)
-		if ptTpl != nil && mvuRes.StateTemplate == nil {
-			mvuRes.StateTemplate = ptTpl
+		if ptTpl != nil {
+			initialMode = initialVarConverted
+			if mvuRes.StateTemplate == nil {
+				mvuRes.StateTemplate = ptTpl
+			}
 		}
 	}
 
@@ -255,7 +287,7 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 		}
 	}
 
-	if ptRep, ptWarns := buildPTReport(loreEntries, nil); ptRep != nil {
+	if ptRep, ptWarns := buildPTReport(loreEntries, nil, initialMode); ptRep != nil {
 		rb.report.PromptTemplate = ptRep
 		rb.addWarnings(ptWarns...)
 	}
@@ -342,7 +374,7 @@ func (im *Importer) importPreset(ctx context.Context, filename string, data []by
 	}
 
 	regexModels := toModelRegexScripts("preset", 0, p.RegexScripts)
-	if ptRep, ptWarns := buildPTReport(nil, entryModels); ptRep != nil {
+	if ptRep, ptWarns := buildPTReport(nil, entryModels, initialVarNotConverted); ptRep != nil {
 		rb.report.PromptTemplate = ptRep
 		rb.addWarnings(ptWarns...)
 	}
@@ -397,10 +429,11 @@ func (im *Importer) importLorebook(ctx context.Context, filename string, data []
 			Position:      e.Position,
 			Order:         e.Order,
 			HasEJS:        hasEJS,
+			STConfig:      e.STConfig,
 		}
 	}
 
-	if ptRep, ptWarns := buildPTReport(entryModels, nil); ptRep != nil {
+	if ptRep, ptWarns := buildPTReport(entryModels, nil, initialVarStandalone); ptRep != nil {
 		rb.report.PromptTemplate = ptRep
 		rb.addWarnings(ptWarns...)
 	}
@@ -504,7 +537,16 @@ func processPTInitialVariables(entries []model.LoreEntry, isMVU bool) (*model.St
 	}, warnings
 }
 
-func buildPTReport(lore []model.LoreEntry, preset []model.PresetEntry) (*model.PTReport, []string) {
+type initialVarStatus int
+
+const (
+	initialVarNotConverted initialVarStatus = iota
+	initialVarConverted
+	initialVarSkippedMVU
+	initialVarStandalone
+)
+
+func buildPTReport(lore []model.LoreEntry, preset []model.PresetEntry, initialStatus initialVarStatus) (*model.PTReport, []string) {
 	type bucket struct {
 		feature  string
 		handling string
@@ -526,55 +568,61 @@ func buildPTReport(lore []model.LoreEntry, preset []model.PresetEntry) (*model.P
 	}
 
 	hiddenRender := 0
+	var initialUnconvertedEntries []string
 	for _, e := range lore {
 		pt := prompt.ParsePT(e.Title, e.Content)
 		if e.HasEJS || strings.Contains(pt.Body, "<%") {
-			add("EJS 模板", "兼容", e.Title)
+			add("EJS 模板", "部分支持", e.Title)
 		}
 		if pt.Activate {
-			add("@@activate", "兼容", e.Title)
+			add("@@activate", "部分支持", e.Title)
 		}
 		if pt.DontActivate {
-			add("@@dont_activate", "兼容", e.Title)
+			add("@@dont_activate", "部分支持", e.Title)
 		}
 		if pt.AlwaysEnabled {
-			add("@@always_enabled", "兼容", e.Title)
+			add("@@always_enabled", "部分支持", e.Title)
 		}
 		if pt.IfExpr != "" {
-			add("@@if", "兼容", e.Title)
+			add("@@if", "部分支持", e.Title)
 		}
 		if pt.Preprocess {
-			add("@@preprocessing / [Preprocessing]", "兼容", e.Title)
+			add("@@preprocessing / [Preprocessing]", "部分支持", e.Title)
 		}
 		if pt.GenerateBefore {
-			add("@@generate_before / [GENERATE:BEFORE]", "兼容", e.Title)
+			add("@@generate_before / [GENERATE:BEFORE]", "部分支持", e.Title)
 		}
 		if pt.GenerateAfter {
-			add("@@generate_after / [GENERATE:AFTER]", "兼容", e.Title)
+			add("@@generate_after / [GENERATE:AFTER]", "部分支持", e.Title)
 		}
 		if pt.Preload {
-			add("@@preload", "兼容", e.Title)
+			add("@@preload", "部分支持", e.Title)
 		}
 		if pt.OnlyPreload {
-			add("@@only_preload", "兼容", e.Title)
+			add("@@only_preload", "部分支持", e.Title)
 		}
 		if pt.DontPreload {
-			add("@@dont_preload", "兼容", e.Title)
+			add("@@dont_preload", "部分支持", e.Title)
 		}
 		if pt.Private {
-			add("@@private", "兼容", e.Title)
+			add("@@private", "部分支持", e.Title)
 		}
 		if pt.Initial {
-			add("[InitialVariables] / @@initial_variables", "已转换", e.Title)
+			if initialStatus == initialVarConverted {
+				add("[InitialVariables] / @@initial_variables", "已转换", e.Title)
+			} else {
+				add("[InitialVariables] / @@initial_variables", "仅识别（未转换）", e.Title)
+				initialUnconvertedEntries = append(initialUnconvertedEntries, e.Title)
+			}
 		}
 		if pt.Inject != nil {
-			add("@INJECT", "已转换", e.Title)
+			add("@INJECT", "部分支持", e.Title)
 		}
 		if pt.Generate.Mode == "index" {
-			add("[GENERATE:{idx}]", "已转换", e.Title)
+			add("[GENERATE:{idx}]", "部分支持", e.Title)
 		}
 		if pt.Generate.Mode == "regex" {
-			add("[GENERATE:REGEX]", "已转换", e.Title)
+			add("[GENERATE:REGEX]", "部分支持", e.Title)
 		}
 		if pt.Render {
 			hiddenRender++
@@ -583,7 +631,7 @@ func buildPTReport(lore []model.LoreEntry, preset []model.PresetEntry) (*model.P
 	}
 	for _, e := range preset {
 		if e.HasEJS || strings.Contains(e.Content, "<%") {
-			add("预设 EJS 模板", "兼容", e.Name)
+			add("预设 EJS 模板", "部分支持", e.Name)
 		}
 	}
 
@@ -603,6 +651,16 @@ func buildPTReport(lore []model.LoreEntry, preset []model.PresetEntry) (*model.P
 		})
 	}
 	var warns []string
+	if len(initialUnconvertedEntries) > 0 {
+		switch initialStatus {
+		case initialVarSkippedMVU:
+			warns = append(warns, fmt.Sprintf("检测到 [InitialVariables] 条目（%d 条），因角色卡为 MVU 卡片，已优先使用 MVU InitVar，未转换 PT 初始变量", len(initialUnconvertedEntries)))
+		case initialVarStandalone:
+			warns = append(warns, fmt.Sprintf("独立世界书包含 [InitialVariables] 条目（%d 条），导入世界书时不会自动转换为状态模板", len(initialUnconvertedEntries)))
+		default:
+			warns = append(warns, fmt.Sprintf("检测到 [InitialVariables] 条目（%d 条），但未成功转换为状态模板", len(initialUnconvertedEntries)))
+		}
+	}
 	if hiddenRender > 0 {
 		warns = append(warns, fmt.Sprintf("楼层渲染条目暂不显示（%d 条）", hiddenRender))
 	}

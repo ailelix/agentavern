@@ -23,7 +23,7 @@ type RegexScript struct {
 	Order           int
 }
 
-// RegexParseResult contains imported regex scripts along with dropped minDepth entries and warnings.
+// RegexParseResult contains imported regex scripts along with dropped entries and warnings.
 type RegexParseResult struct {
 	Scripts  []RegexScript
 	Dropped  []string
@@ -74,9 +74,12 @@ func ParseRegexScripts(raw json.RawMessage) (RegexParseResult, error) {
 		if name == "" {
 			name = r.Name
 		}
-		if r.MinDepth != nil && *r.MinDepth > 0 {
+		// Prompt-affecting minDepth > 0 mutates historical prompt messages across turns,
+		// breaking append-only KV-cache prefix stability (superseded by compaction).
+		// Display-only (markdownOnly && !promptOnly) scripts never touch prompt history and are preserved.
+		if r.MinDepth != nil && *r.MinDepth > 0 && (r.PromptOnly || !r.MarkdownOnly) {
 			res.Dropped = append(res.Dropped, name)
-			res.Warnings = append(res.Warnings, fmt.Sprintf("正则 %q 依赖 minDepth（裁剪旧楼层），已由压缩取代，已跳过", name))
+			res.Warnings = append(res.Warnings, fmt.Sprintf("正则 %q 依赖 minDepth（裁剪旧楼层提示词），会破坏上下文缓存前缀并已由压缩取代，已跳过", name))
 			continue
 		}
 

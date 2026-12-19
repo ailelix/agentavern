@@ -181,7 +181,7 @@ func TestImportCleanPreset(t *testing.T) {
 		t.Fatalf("AssistantEntries = %v", p.Report.AssistantEntries)
 	}
 	if !slices.Equal(p.Report.DroppedRegex, []string{"TrimOldFloors"}) {
-		t.Fatalf("DroppedRegex = %v", p.Report.DroppedRegex)
+		t.Fatalf("DroppedRegex = %v, want [TrimOldFloors]", p.Report.DroppedRegex)
 	}
 	if !slices.Equal(p.Report.SkippedMarkers, []string{"agentTask"}) {
 		t.Fatalf("SkippedMarkers = %v, want [agentTask]", p.Report.SkippedMarkers)
@@ -523,7 +523,10 @@ func TestImportLorebookRegexAndUnknown(t *testing.T) {
 		t.Fatalf("unexpected standalone lore entries: %+v err=%v", entries, err)
 	}
 
-	rxJSON := []byte(`{"scriptName":"GlobalRule","findRegex":"/foo/g","replaceString":"bar","placement":[2],"markdownOnly":true}`)
+	rxJSON := []byte(`[
+		{"scriptName":"GlobalRule","findRegex":"/foo/g","replaceString":"bar","placement":[2],"markdownOnly":true,"promptOnly":false,"minDepth":2},
+		{"scriptName":"DropPromptDepth","findRegex":"/.*/s","replaceString":"","placement":[2],"markdownOnly":false,"promptOnly":true,"minDepth":5}
+	]`)
 	resRX, err := im.ImportFile(ctx, "rx.json", rxJSON)
 	if err != nil {
 		t.Fatalf("ImportFile regex: %v", err)
@@ -531,12 +534,153 @@ func TestImportLorebookRegexAndUnknown(t *testing.T) {
 	if resRX.Kind != KindRegex || resRX.ID != 0 {
 		t.Fatalf("unexpected regex result: %+v", resRX)
 	}
+	if !slices.Equal(resRX.Report.DroppedRegex, []string{"DropPromptDepth"}) {
+		t.Fatalf("DroppedRegex = %v, want [DropPromptDepth]", resRX.Report.DroppedRegex)
+	}
+	if len(resRX.Report.Warnings) == 0 {
+		t.Fatalf("expected warning for dropped prompt-side minDepth regex")
+	}
 	rxs, err := stStore.ListRegexScripts(ctx, "global", 0)
-	if err != nil || len(rxs) != 1 || rxs[0].Name != "GlobalRule" {
+	if err != nil || len(rxs) != 1 || rxs[0].Name != "GlobalRule" || rxs[0].MinDepth == nil || *rxs[0].MinDepth != 2 {
 		t.Fatalf("unexpected global regex scripts: %+v err=%v", rxs, err)
 	}
 
 	if _, err := im.ImportFile(ctx, "unknown.json", []byte(`{"hello":"world"}`)); err != ErrUnknownFormat {
 		t.Fatalf("expected ErrUnknownFormat, got %v", err)
+	}
+	if _, err := im.ImportFile(ctx, "unknown_arr.json", []byte(`{"entries":["a","b"]}`)); err != ErrUnknownFormat {
+		t.Fatalf("expected ErrUnknownFormat for string entries array, got %v", err)
+	}
+	if _, err := im.ImportFile(ctx, "unknown_obj_arr.json", []byte(`{"entries":[{"foo":"bar"}]}`)); err != ErrUnknownFormat {
+		t.Fatalf("expected ErrUnknownFormat for unrelated entries array, got %v", err)
+	}
+}
+
+func TestImportStandaloneArrayAndLorebookV3(t *testing.T) {
+	ctx := context.Background()
+	im, stStore, _, _ := setupTestImporter(t)
+
+	arrLB := []byte(`{"name":"ArrayLB","entries":[{"uid":1,"key":["hero"],"keysecondary":["sword"],"comment":"Hero","content":"A brave hero.","constant":false,"disable":false,"order":5,"position":0}]}`)
+	resArr, err := im.ImportFile(ctx, "arr_lb.json", arrLB)
+	if err != nil {
+		t.Fatalf("ImportFile array lorebook: %v", err)
+	}
+	if resArr.Kind != KindLorebook || resArr.ID == 0 {
+		t.Fatalf("unexpected array lorebook result: %+v", resArr)
+	}
+	arrEntries, err := stStore.ListLoreEntries(ctx, resArr.ID)
+	if err != nil || len(arrEntries) != 1 || arrEntries[0].Title != "Hero" || !slices.Equal(arrEntries[0].Keys, []string{"hero"}) {
+		t.Fatalf("unexpected array lorebook entries: %+v err=%v", arrEntries, err)
+	}
+
+	v3LB := []byte(`{"spec":"lorebook_v3","data":{"name":"V3LB","entries":[{"id":42,"keys":["crystal"],"secondary_keys":["cave"],"comment":"Crystal Cave","content":"Glowing crystals.","constant":true,"enabled":true,"insertion_order":12,"position":"after_char","extensions":{"position":1,"depth":2}}]}}`)
+	resV3, err := im.ImportFile(ctx, "v3_lb.json", v3LB)
+	if err != nil {
+		t.Fatalf("ImportFile lorebook_v3: %v", err)
+	}
+	if resV3.Kind != KindLorebook || resV3.ID == 0 {
+		t.Fatalf("unexpected lorebook_v3 result: %+v", resV3)
+	}
+	lb, err := stStore.GetLorebook(ctx, resV3.ID)
+	if err != nil || lb.Name != "V3LB" {
+		t.Fatalf("unexpected lorebook_v3 metadata: %+v err=%v", lb, err)
+	}
+	v3Entries, err := stStore.ListLoreEntries(ctx, resV3.ID)
+	if err != nil || len(v3Entries) != 1 || v3Entries[0].SourceUID != 42 || v3Entries[0].Title != "Crystal Cave" || v3Entries[0].Zone != "prefix" || v3Entries[0].Position != 1 || v3Entries[0].Order != 12 {
+		t.Fatalf("unexpected lorebook_v3 entries: %+v err=%v", v3Entries, err)
+	}
+}
+
+func TestImportPTReportHonesty(t *testing.T) {
+	ctx := context.Background()
+	im, _, _, _ := setupTestImporter(t)
+
+	findFeature := func(rep model.ImportReport, name string) (model.PTFeature, bool) {
+		if rep.PromptTemplate == nil {
+			return model.PTFeature{}, false
+		}
+		for _, f := range rep.PromptTemplate.Features {
+			if f.Feature == name {
+				return f, true
+			}
+		}
+		return model.PTFeature{}, false
+	}
+
+	// 1. Standalone lorebook with [InitialVariables] must NOT claim "已转换".
+	lbJSON := []byte(`{"name":"PTStandalone","entries":[{"uid":0,"comment":"[InitialVariables]","content":"{\"hp\":100}","constant":false,"disable":false,"order":1,"position":0},{"uid":1,"comment":"@INJECT pos=1,role=system","content":"<%- 'hi' %>","constant":false,"disable":false,"order":2,"position":0}]}`)
+	resLB, err := im.ImportFile(ctx, "pt_lb.json", lbJSON)
+	if err != nil {
+		t.Fatalf("ImportFile pt lorebook: %v", err)
+	}
+	initFeat, ok := findFeature(resLB.Report, "[InitialVariables] / @@initial_variables")
+	if !ok || initFeat.Handling != "仅识别（未转换）" {
+		t.Fatalf("standalone [InitialVariables] handling = %+v (ok=%v), want 仅识别（未转换）", initFeat, ok)
+	}
+	if !slices.ContainsFunc(resLB.Report.Warnings, func(w string) bool {
+		return strings.Contains(w, "独立世界书") && strings.Contains(w, "[InitialVariables]")
+	}) {
+		t.Fatalf("expected warning about standalone [InitialVariables], got %v", resLB.Report.Warnings)
+	}
+	if ejsFeat, ok := findFeature(resLB.Report, "EJS 模板"); !ok || ejsFeat.Handling != "部分支持" {
+		t.Fatalf("EJS handling = %+v (ok=%v), want 部分支持", ejsFeat, ok)
+	}
+	if injFeat, ok := findFeature(resLB.Report, "@INJECT"); !ok || injFeat.Handling != "部分支持" {
+		t.Fatalf("@INJECT handling = %+v (ok=%v), want 部分支持", injFeat, ok)
+	}
+
+	// 2. MVU card with [InitialVariables] must NOT claim "已转换".
+	mvuWithPT := []byte(`{
+		"spec": "chara_card_v3",
+		"spec_version": "3.0",
+		"data": {
+			"name": "MVUWithPTInit",
+			"first_mes": "Hi",
+			"character_book": {
+				"name": "Book",
+				"entries": [
+					{"id":1,"comment":"[InitVar]","content":"{\"gold\":10}","enabled":true},
+					{"id":2,"comment":"[InitialVariables]","content":"{\"hp\":99}","enabled":true}
+				]
+			}
+		}
+	}`)
+	resMVU, err := im.ImportFile(ctx, "mvu_pt.json", mvuWithPT)
+	if err != nil {
+		t.Fatalf("ImportFile mvu+pt card: %v", err)
+	}
+	if resMVU.Report.MVU == nil {
+		t.Fatalf("expected MVU report")
+	}
+	mvuInitFeat, ok := findFeature(resMVU.Report, "[InitialVariables] / @@initial_variables")
+	if !ok || mvuInitFeat.Handling != "仅识别（未转换）" {
+		t.Fatalf("MVU [InitialVariables] handling = %+v (ok=%v), want 仅识别（未转换）", mvuInitFeat, ok)
+	}
+	if !slices.ContainsFunc(resMVU.Report.Warnings, func(w string) bool { return strings.Contains(w, "MVU") && strings.Contains(w, "[InitialVariables]") }) {
+		t.Fatalf("expected warning about MVU skipping [InitialVariables], got %v", resMVU.Report.Warnings)
+	}
+
+	// 3. Non-MVU card with valid [InitialVariables] SHOULD claim "已转换".
+	ptCard := []byte(`{
+		"spec": "chara_card_v3",
+		"spec_version": "3.0",
+		"data": {
+			"name": "PTCard",
+			"first_mes": "Hi",
+			"character_book": {
+				"name": "Book",
+				"entries": [
+					{"id":1,"comment":"[InitialVariables]","content":"{\"hp\":50}","enabled":true}
+				]
+			}
+		}
+	}`)
+	resPT, err := im.ImportFile(ctx, "pt_card.json", ptCard)
+	if err != nil {
+		t.Fatalf("ImportFile pt card: %v", err)
+	}
+	ptInitFeat, ok := findFeature(resPT.Report, "[InitialVariables] / @@initial_variables")
+	if !ok || ptInitFeat.Handling != "已转换" {
+		t.Fatalf("non-MVU [InitialVariables] handling = %+v (ok=%v), want 已转换", ptInitFeat, ok)
 	}
 }

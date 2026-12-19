@@ -261,3 +261,94 @@ func TestParsePresetCleanSample(t *testing.T) {
 		t.Fatalf("DroppedRegex = %v, want [TrimOldFloors]", p.DroppedRegex)
 	}
 }
+
+func TestParseBookLorebookV3Envelope(t *testing.T) {
+	arrayJSON := []byte(`{
+		"spec": "lorebook_v3",
+		"data": {
+			"name": "V3 Array Book",
+			"entries": [
+				{
+					"id": 7,
+					"keys": ["star"],
+					"secondary_keys": ["sky"],
+					"comment": "Star Entry",
+					"name": "Fallback",
+					"content": "Stars shine.",
+					"constant": true,
+					"enabled": false,
+					"insertion_order": 20,
+					"position": "after_char",
+					"extensions": { "position": 4, "depth": 3 }
+				},
+				{
+					"id": 3,
+					"keys": ["moon"],
+					"name": "Moon Name",
+					"content": "Moon glows.",
+					"insertion_order": 5,
+					"position": "after_char"
+				}
+			]
+		}
+	}`)
+	b, err := ParseBook(arrayJSON)
+	if err != nil {
+		t.Fatalf("ParseBook lorebook_v3 array: %v", err)
+	}
+	if b.Name != "V3 Array Book" || len(b.Entries) != 2 {
+		t.Fatalf("unexpected v3 array book: %+v", b)
+	}
+	e0 := b.Entries[0]
+	if e0.SourceUID != 7 || e0.Title != "Star Entry" || !slices.Equal(e0.Keys, []string{"star"}) || !slices.Equal(e0.SecondaryKeys, []string{"sky"}) || e0.Content != "Stars shine." || !e0.Constant || e0.Enabled || e0.Order != 20 || e0.Position != 4 || e0.Depth == nil || *e0.Depth != 3 {
+		t.Fatalf("unexpected v3 array entry[0]: %+v", e0)
+	}
+	e1 := b.Entries[1]
+	if e1.SourceUID != 3 || e1.Title != "Moon Name" || !e1.Enabled || e1.Order != 5 || e1.Position != 1 || e1.Depth != nil {
+		t.Fatalf("unexpected v3 array entry[1]: %+v", e1)
+	}
+
+	mapJSON := []byte(`{
+		"spec": "lorebook_v3",
+		"data": {
+			"name": "V3 Map Book",
+			"entries": {
+				"b": { "id": 2, "keys": ["b"], "name": "Second", "content": "B", "insertion_order": 20, "position": "before_char" },
+				"a": { "id": 1, "keys": ["a"], "comment": "First", "content": "A", "insertion_order": 10, "position": "after_char" }
+			}
+		}
+	}`)
+	bm, err := ParseBook(mapJSON)
+	if err != nil {
+		t.Fatalf("ParseBook lorebook_v3 map: %v", err)
+	}
+	if bm.Name != "V3 Map Book" || len(bm.Entries) != 2 {
+		t.Fatalf("unexpected v3 map book: %+v", bm)
+	}
+	if bm.Entries[0].Title != "First" || bm.Entries[0].Position != 1 || bm.Entries[1].Title != "Second" || bm.Entries[1].Position != 0 {
+		t.Fatalf("unexpected v3 map entry order/fields: %+v", bm.Entries)
+	}
+}
+
+func TestParseRegexScriptsMinDepthPolicy(t *testing.T) {
+	raw := []byte(`[
+		{"scriptName":"DisplayOnlyDepth","findRegex":"/abc/g","replaceString":"xyz","minDepth":2,"maxDepth":10,"placement":[2],"markdownOnly":true,"promptOnly":false},
+		{"scriptName":"PromptOnlyDepth","findRegex":"/.*/s","replaceString":"","minDepth":5,"maxDepth":null,"placement":[2],"markdownOnly":false,"promptOnly":true},
+		{"scriptName":"BothFlagsDepth","findRegex":"/foo/g","replaceString":"bar","minDepth":1,"placement":[2],"markdownOnly":true,"promptOnly":true},
+		{"scriptName":"NeitherFlagDepth","findRegex":"/baz/g","replaceString":"","minDepth":1,"placement":[2],"markdownOnly":false,"promptOnly":false}
+	]`)
+	res, err := ParseRegexScripts(raw)
+	if err != nil {
+		t.Fatalf("ParseRegexScripts: %v", err)
+	}
+	if len(res.Scripts) != 1 || res.Scripts[0].Name != "DisplayOnlyDepth" || !res.Scripts[0].DisplayOnly || res.Scripts[0].PromptOnly || res.Scripts[0].MinDepth == nil || *res.Scripts[0].MinDepth != 2 || res.Scripts[0].MaxDepth == nil || *res.Scripts[0].MaxDepth != 10 {
+		t.Fatalf("expected only DisplayOnlyDepth preserved with MinDepth=2, got %+v", res.Scripts)
+	}
+	wantDropped := []string{"PromptOnlyDepth", "BothFlagsDepth", "NeitherFlagDepth"}
+	if !slices.Equal(res.Dropped, wantDropped) {
+		t.Fatalf("Dropped = %v, want %v", res.Dropped, wantDropped)
+	}
+	if len(res.Warnings) != 3 {
+		t.Fatalf("expected 3 warnings for dropped prompt-affecting minDepth scripts, got %v", res.Warnings)
+	}
+}

@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/ailelix/AgenTavern/internal/model"
 )
 
 // Book represents a normalized SillyTavern lorebook (embedded or standalone).
@@ -27,6 +30,7 @@ type BookEntry struct {
 	Order         int
 	Position      int // 0..7 ST numeric position
 	Depth         *int
+	STConfig      *model.LoreSTConfig
 }
 
 // ZoneOf classifies a lorebook entry into prefix, tail, or search.
@@ -46,9 +50,14 @@ func ZoneOf(e BookEntry) string {
 	}
 }
 
+type rawLorebookV3Envelope struct {
+	Spec string          `json:"spec"`
+	Data json.RawMessage `json:"data"`
+}
+
 type rawEmbeddedBook struct {
-	Name    string             `json:"name"`
-	Entries []rawEmbeddedEntry `json:"entries"`
+	Name    string          `json:"name"`
+	Entries json.RawMessage `json:"entries"`
 }
 
 type rawEmbeddedEntry struct {
@@ -62,10 +71,7 @@ type rawEmbeddedEntry struct {
 	Enabled        *bool           `json:"enabled"`
 	InsertionOrder int             `json:"insertion_order"`
 	Position       json.RawMessage `json:"position"`
-	Extensions     struct {
-		Position *int `json:"position"`
-		Depth    *int `json:"depth"`
-	} `json:"extensions"`
+	Extensions     json.RawMessage `json:"extensions"`
 }
 
 func parseEmbeddedBook(raw []byte) (*Book, error) {
@@ -73,11 +79,74 @@ func parseEmbeddedBook(raw []byte) (*Book, error) {
 	if err := json.Unmarshal(raw, &rb); err != nil {
 		return nil, err
 	}
-	book := &Book{
-		Name:    rb.Name,
-		Entries: make([]BookEntry, 0, len(rb.Entries)),
+	trimmed := bytes.TrimSpace(rb.Entries)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return &Book{Name: rb.Name, Entries: []BookEntry{}}, nil
 	}
-	for _, e := range rb.Entries {
+	return buildEmbeddedBook(rb.Name, trimmed)
+}
+
+func parseV3Book(raw []byte) (*Book, error) {
+	var rb rawEmbeddedBook
+	if err := json.Unmarshal(raw, &rb); err != nil {
+		return nil, fmt.Errorf("decode lorebook_v3 data: %w", err)
+	}
+	trimmed := bytes.TrimSpace(rb.Entries)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, fmt.Errorf("lorebook missing entries")
+	}
+	return buildEmbeddedBook(rb.Name, trimmed)
+}
+
+func buildEmbeddedBook(name string, trimmedEntries []byte) (*Book, error) {
+	type indexedRawEntry struct {
+		entry rawEmbeddedEntry
+		raw   json.RawMessage
+	}
+	var items []indexedRawEntry
+	switch trimmedEntries[0] {
+	case '[':
+		var rawSlice []json.RawMessage
+		if err := json.Unmarshal(trimmedEntries, &rawSlice); err != nil {
+			return nil, fmt.Errorf("decode lorebook entries array: %w", err)
+		}
+		items = make([]indexedRawEntry, 0, len(rawSlice))
+		for _, r := range rawSlice {
+			var e rawEmbeddedEntry
+			if err := json.Unmarshal(r, &e); err != nil {
+				return nil, fmt.Errorf("decode lorebook entries array: %w", err)
+			}
+			items = append(items, indexedRawEntry{entry: e, raw: r})
+		}
+	case '{':
+		var entryMap map[string]json.RawMessage
+		if err := json.Unmarshal(trimmedEntries, &entryMap); err != nil {
+			return nil, fmt.Errorf("decode lorebook entries object: %w", err)
+		}
+		items = make([]indexedRawEntry, 0, len(entryMap))
+		for _, r := range entryMap {
+			var e rawEmbeddedEntry
+			if err := json.Unmarshal(r, &e); err != nil {
+				return nil, fmt.Errorf("decode lorebook entries object: %w", err)
+			}
+			items = append(items, indexedRawEntry{entry: e, raw: r})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].entry.InsertionOrder != items[j].entry.InsertionOrder {
+				return items[i].entry.InsertionOrder < items[j].entry.InsertionOrder
+			}
+			return items[i].entry.ID < items[j].entry.ID
+		})
+	default:
+		return nil, fmt.Errorf("decode lorebook entries: expected array or object")
+	}
+
+	book := &Book{
+		Name:    name,
+		Entries: make([]BookEntry, 0, len(items)),
+	}
+	for _, it := range items {
+		e := it.entry
 		enabled := true
 		if e.Enabled != nil {
 			enabled = *e.Enabled
@@ -86,7 +155,24 @@ func parseEmbeddedBook(raw []byte) (*Book, error) {
 		if title == "" {
 			title = e.Name
 		}
-		pos := resolveEmbeddedPosition(e.Extensions.Position, e.Position)
+		var extPos *int
+		var extDepth *int
+		if len(bytes.TrimSpace(e.Extensions)) > 0 && string(bytes.TrimSpace(e.Extensions)) != "null" {
+			var extHeader struct {
+				Position *int `json:"position"`
+				Depth    *int `json:"depth"`
+			}
+			if err := json.Unmarshal(e.Extensions, &extHeader); err == nil {
+				extPos = extHeader.Position
+				extDepth = extHeader.Depth
+			}
+		}
+		pos := resolveEmbeddedPosition(extPos, e.Position)
+		stCfg := parseEntrySTConfig(it.raw)
+		depth := extDepth
+		if depth == nil && stCfg != nil {
+			depth = stCfg.Depth
+		}
 		book.Entries = append(book.Entries, BookEntry{
 			SourceUID:     e.ID,
 			Title:         title,
@@ -97,7 +183,8 @@ func parseEmbeddedBook(raw []byte) (*Book, error) {
 			Enabled:       enabled,
 			Order:         e.InsertionOrder,
 			Position:      pos,
-			Depth:         e.Extensions.Depth,
+			Depth:         depth,
+			STConfig:      stCfg,
 		})
 	}
 	return book, nil
@@ -154,20 +241,101 @@ func (s *rawStandaloneStrings) UnmarshalJSON(data []byte) error {
 }
 
 type rawStandaloneEntry struct {
-	UID          int                  `json:"uid"`
-	Key          rawStandaloneStrings `json:"key"`
-	KeySecondary rawStandaloneStrings `json:"keysecondary"`
-	Comment      rawStandaloneStrings `json:"comment"`
-	Content      string               `json:"content"`
-	Constant     bool                 `json:"constant"`
-	Disable      bool                 `json:"disable"`
-	Order        int                  `json:"order"`
-	Position     int                  `json:"position"`
-	Depth        *int                 `json:"depth"`
+	UID            int                  `json:"uid"`
+	ID             *int                 `json:"id"`
+	Key            rawStandaloneStrings `json:"key"`
+	Keys           rawStandaloneStrings `json:"keys"`
+	KeySecondary   rawStandaloneStrings `json:"keysecondary"`
+	SecondaryKeys  rawStandaloneStrings `json:"secondary_keys"`
+	Comment        rawStandaloneStrings `json:"comment"`
+	Name           rawStandaloneStrings `json:"name"`
+	Content        string               `json:"content"`
+	Constant       bool                 `json:"constant"`
+	Disable        *bool                `json:"disable"`
+	Enabled        *bool                `json:"enabled"`
+	Order          *int                 `json:"order"`
+	InsertionOrder *int                 `json:"insertion_order"`
+	Position       json.RawMessage      `json:"position"`
+	Depth          *int                 `json:"depth"`
+	Extensions     struct {
+		Position *int `json:"position"`
+		Depth    *int `json:"depth"`
+	} `json:"extensions"`
 }
 
-// ParseBook parses a standalone SillyTavern World Info JSON document.
+func (e rawStandaloneEntry) resolvedUID() int {
+	if e.ID != nil && e.UID == 0 {
+		return *e.ID
+	}
+	return e.UID
+}
+
+func (e rawStandaloneEntry) resolvedOrder() int {
+	if e.Order != nil {
+		return *e.Order
+	}
+	if e.InsertionOrder != nil {
+		return *e.InsertionOrder
+	}
+	return 0
+}
+
+func (e rawStandaloneEntry) resolvedEnabled() bool {
+	if e.Disable != nil {
+		return !*e.Disable
+	}
+	if e.Enabled != nil {
+		return *e.Enabled
+	}
+	return true
+}
+
+func (e rawStandaloneEntry) resolvedPosition() int {
+	return resolveEmbeddedPosition(e.Extensions.Position, e.Position)
+}
+
+func (e rawStandaloneEntry) resolvedKeys() []string {
+	if len(e.Key) > 0 {
+		return []string(e.Key)
+	}
+	return []string(e.Keys)
+}
+
+func (e rawStandaloneEntry) resolvedSecondaryKeys() []string {
+	if len(e.KeySecondary) > 0 {
+		return []string(e.KeySecondary)
+	}
+	return []string(e.SecondaryKeys)
+}
+
+func (e rawStandaloneEntry) resolvedTitle() string {
+	for _, comment := range e.Comment {
+		if strings.TrimSpace(comment) != "" {
+			return comment
+		}
+	}
+	for _, name := range e.Name {
+		if strings.TrimSpace(name) != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+// ParseBook parses a standalone SillyTavern World Info JSON document or a lorebook_v3 envelope.
 func ParseBook(data []byte) (*Book, error) {
+	var env rawLorebookV3Envelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return nil, fmt.Errorf("decode lorebook: %w", err)
+	}
+	if env.Spec == "lorebook_v3" {
+		trimmedData := bytes.TrimSpace(env.Data)
+		if len(trimmedData) == 0 || string(trimmedData) == "null" {
+			return nil, fmt.Errorf("lorebook_v3 missing data object")
+		}
+		return parseV3Book(trimmedData)
+	}
+
 	var rb rawStandaloneBook
 	if err := json.Unmarshal(data, &rb); err != nil {
 		return nil, fmt.Errorf("decode lorebook: %w", err)
@@ -177,52 +345,370 @@ func ParseBook(data []byte) (*Book, error) {
 		return nil, fmt.Errorf("lorebook missing entries")
 	}
 
-	var entries []rawStandaloneEntry
+	type indexedStandalone struct {
+		entry rawStandaloneEntry
+		raw   json.RawMessage
+	}
+	var items []indexedStandalone
 	if trimmed[0] == '[' {
-		if err := json.Unmarshal(trimmed, &entries); err != nil {
+		var rawSlice []json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawSlice); err != nil {
 			return nil, fmt.Errorf("decode lorebook entries array: %w", err)
 		}
+		items = make([]indexedStandalone, 0, len(rawSlice))
+		for _, r := range rawSlice {
+			var e rawStandaloneEntry
+			if err := json.Unmarshal(r, &e); err != nil {
+				return nil, fmt.Errorf("decode lorebook entries array: %w", err)
+			}
+			items = append(items, indexedStandalone{entry: e, raw: r})
+		}
 	} else {
-		var entryMap map[string]rawStandaloneEntry
+		var entryMap map[string]json.RawMessage
 		if err := json.Unmarshal(trimmed, &entryMap); err != nil {
 			return nil, fmt.Errorf("decode lorebook entries object: %w", err)
 		}
-		entries = make([]rawStandaloneEntry, 0, len(entryMap))
-		for _, e := range entryMap {
-			entries = append(entries, e)
-		}
-		sort.Slice(entries, func(i, j int) bool {
-			if entries[i].Order != entries[j].Order {
-				return entries[i].Order < entries[j].Order
+		items = make([]indexedStandalone, 0, len(entryMap))
+		for _, r := range entryMap {
+			var e rawStandaloneEntry
+			if err := json.Unmarshal(r, &e); err != nil {
+				return nil, fmt.Errorf("decode lorebook entries object: %w", err)
 			}
-			return entries[i].UID < entries[j].UID
+			items = append(items, indexedStandalone{entry: e, raw: r})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			oi, oj := items[i].entry.resolvedOrder(), items[j].entry.resolvedOrder()
+			if oi != oj {
+				return oi < oj
+			}
+			return items[i].entry.resolvedUID() < items[j].entry.resolvedUID()
 		})
 	}
 
 	book := &Book{
 		Name:    rb.Name,
-		Entries: make([]BookEntry, 0, len(entries)),
+		Entries: make([]BookEntry, 0, len(items)),
 	}
-	for _, e := range entries {
-		var title string
-		for _, comment := range e.Comment {
-			if strings.TrimSpace(comment) != "" {
-				title = comment
-				break
-			}
+	for _, it := range items {
+		e := it.entry
+		stCfg := parseEntrySTConfig(it.raw)
+		depth := e.Depth
+		if depth == nil {
+			depth = e.Extensions.Depth
+		}
+		if depth == nil && stCfg != nil {
+			depth = stCfg.Depth
 		}
 		book.Entries = append(book.Entries, BookEntry{
-			SourceUID:     e.UID,
-			Title:         title,
+			SourceUID:     e.resolvedUID(),
+			Title:         e.resolvedTitle(),
 			Content:       e.Content,
-			Keys:          []string(e.Key),
-			SecondaryKeys: []string(e.KeySecondary),
+			Keys:          e.resolvedKeys(),
+			SecondaryKeys: e.resolvedSecondaryKeys(),
 			Constant:      e.Constant,
-			Enabled:       !e.Disable,
-			Order:         e.Order,
-			Position:      e.Position,
-			Depth:         e.Depth,
+			Enabled:       e.resolvedEnabled(),
+			Order:         e.resolvedOrder(),
+			Position:      e.resolvedPosition(),
+			Depth:         depth,
+			STConfig:      stCfg,
 		})
 	}
 	return book, nil
+}
+
+func parseEntrySTConfig(rawEntry json.RawMessage) *model.LoreSTConfig {
+	var item map[string]json.RawMessage
+	if err := json.Unmarshal(rawEntry, &item); err != nil || len(item) == 0 {
+		return nil
+	}
+
+	var cfg model.LoreSTConfig
+	hasAny := false
+
+	applyField := func(src map[string]json.RawMessage, key string, fn func(json.RawMessage) bool) {
+		raw, ok := src[key]
+		if !ok || len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+			return
+		}
+		if fn(raw) {
+			hasAny = true
+		}
+	}
+	applyFirst := func(src map[string]json.RawMessage, keys []string, fn func(json.RawMessage) bool) {
+		for _, k := range keys {
+			raw, ok := src[k]
+			if !ok || len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+				continue
+			}
+			if fn(raw) {
+				hasAny = true
+				return
+			}
+		}
+	}
+
+	parseFrom := func(src map[string]json.RawMessage) {
+		applyField(src, "depth", func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.Depth = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "role", func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.Role = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "selective", func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.Selective = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"selectiveLogic", "selective_logic"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.SelectiveLogic = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "probability", func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.Probability = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"useProbability", "use_probability"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.UseProbability = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "group", func(r json.RawMessage) bool {
+			if v, ok := decodeSTString(r); ok && v != "" {
+				cfg.Group = v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"groupOverride", "group_override"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.GroupOverride = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"groupWeight", "group_weight"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.GroupWeight = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"scanDepth", "scan_depth"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.ScanDepth = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"caseSensitive", "case_sensitive"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.CaseSensitive = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"matchWholeWords", "match_whole_words"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.MatchWholeWords = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"use_regex", "useRegex"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.UseRegex = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"excludeRecursion", "exclude_recursion"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.ExcludeRecursion = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"preventRecursion", "prevent_recursion"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.PreventRecursion = &v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"delayUntilRecursion", "delay_until_recursion"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTDelayUntilRecursion(r); ok {
+				cfg.DelayUntilRecursion = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "sticky", func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.Sticky = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "cooldown", func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.Cooldown = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "delay", func(r json.RawMessage) bool {
+			if v, ok := decodeSTInt(r); ok {
+				cfg.Delay = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "triggers", func(r json.RawMessage) bool {
+			var vals []string
+			if err := json.Unmarshal(r, &vals); err == nil && len(vals) > 0 {
+				cfg.Triggers = vals
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"outletName", "outlet_name"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTString(r); ok && v != "" {
+				cfg.OutletName = v
+				return true
+			}
+			return false
+		})
+		applyFirst(src, []string{"ignoreBudget", "ignore_budget"}, func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.IgnoreBudget = &v
+				return true
+			}
+			return false
+		})
+		applyField(src, "vectorized", func(r json.RawMessage) bool {
+			if v, ok := decodeSTBool(r); ok {
+				cfg.Vectorized = &v
+				return true
+			}
+			return false
+		})
+	}
+
+	parseFrom(item)
+
+	if extRaw, ok := item["extensions"]; ok {
+		var ext map[string]json.RawMessage
+		if err := json.Unmarshal(extRaw, &ext); err == nil && len(ext) > 0 {
+			parseFrom(ext)
+			known := map[string]struct{}{
+				"position": {}, "depth": {}, "role": {}, "selective": {},
+				"selectiveLogic": {}, "selective_logic": {},
+				"probability": {}, "useProbability": {}, "use_probability": {},
+				"group": {}, "groupOverride": {}, "group_override": {},
+				"groupWeight": {}, "group_weight": {},
+				"scanDepth": {}, "scan_depth": {},
+				"caseSensitive": {}, "case_sensitive": {},
+				"matchWholeWords": {}, "match_whole_words": {},
+				"use_regex": {}, "useRegex": {},
+				"excludeRecursion": {}, "exclude_recursion": {},
+				"preventRecursion": {}, "prevent_recursion": {},
+				"delayUntilRecursion": {}, "delay_until_recursion": {},
+				"sticky": {}, "cooldown": {}, "delay": {}, "triggers": {},
+				"outletName": {}, "outlet_name": {},
+				"ignoreBudget": {}, "ignore_budget": {}, "vectorized": {},
+			}
+			for k, rawVal := range ext {
+				if _, isKnown := known[k]; isKnown {
+					continue
+				}
+				var v any
+				if err := json.Unmarshal(rawVal, &v); err == nil {
+					if cfg.Extra == nil {
+						cfg.Extra = make(map[string]any)
+					}
+					cfg.Extra[k] = v
+					hasAny = true
+				}
+			}
+		}
+	}
+
+	if !hasAny {
+		return nil
+	}
+	return &cfg
+}
+
+func decodeSTInt(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return 0, false
+	}
+	var n int
+	if err := json.Unmarshal(trimmed, &n); err == nil {
+		return n, true
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		return int(f), true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func decodeSTBool(raw json.RawMessage) (bool, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return false, false
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err == nil {
+		return b, true
+	}
+	return false, false
+}
+
+func decodeSTString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return s, true
+	}
+	return "", false
+}
+
+func decodeSTDelayUntilRecursion(raw json.RawMessage) (int, bool) {
+	if b, ok := decodeSTBool(raw); ok {
+		if b {
+			return 1, true
+		}
+		return 0, true
+	}
+	return decodeSTInt(raw)
 }
