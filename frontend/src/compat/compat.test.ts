@@ -1024,4 +1024,63 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		assert.ok(loreUpdates.length >= 2);
 		host.unregisterIframe('script-wb-test');
 	});
+
+	it('implements zero-cost message, version, character, and preset helpers', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 101, floor: 0, role: 'assistant', content: 'hi' }]);
+
+		fetchHandler = (url) => {
+			if (url === '/api/presets/5/st-settings') {
+				return jsonResponse({
+					preset_settings_openai: 'MyPreset',
+					prompts: [],
+					prompt_order: []
+				});
+			}
+			return jsonResponse({});
+		};
+		await host.topST.setPreset(5);
+
+		const b = host.createIframeBindings({ iframeId: 'script-zero-cost', scriptId: 's0' });
+
+		const getMessageId = b.getMessageId as (name: string) => number;
+		assert.equal(getMessageId('at-frame-3-0-abc'), 3);
+		assert.equal(getMessageId('TH-message--12--0'), 12);
+		assert.throws(() => getMessageId('script-zero-cost'));
+
+		const getTavernHelperVersion = b.getTavernHelperVersion as () => string;
+		const getTavernVersion = b.getTavernVersion as () => string;
+		assert.equal(typeof getTavernHelperVersion(), 'string');
+		assert.ok(getTavernHelperVersion().length > 0);
+		assert.equal(typeof getTavernVersion(), 'string');
+		assert.ok(getTavernVersion().length > 0);
+
+		const getCurrentCharacterId = b.getCurrentCharacterId as () => string | null;
+		const getCharacterNames = b.getCharacterNames as () => string[];
+		const getCharacterIds = b.getCharacterIds as () => string[];
+		assert.equal(getCurrentCharacterId(), '/avatar.png');
+		assert.deepEqual(getCharacterNames(), ['Alice']);
+		assert.deepEqual(getCharacterIds(), ['/avatar.png']);
+
+		const isPresetNormalPrompt = b.isPresetNormalPrompt as (p: unknown) => boolean;
+		const isPresetSystemPrompt = b.isPresetSystemPrompt as (p: unknown) => boolean;
+		const isPresetPlaceholderPrompt = b.isPresetPlaceholderPrompt as (p: unknown) => boolean;
+		assert.equal(isPresetSystemPrompt({ id: 'main' }), true);
+		assert.equal(isPresetSystemPrompt({ id: 'jailbreak' }), true);
+		assert.equal(isPresetSystemPrompt({ id: 'chatHistory' }), false);
+		assert.equal(isPresetPlaceholderPrompt({ id: 'worldInfoBefore' }), true);
+		assert.equal(isPresetPlaceholderPrompt({ id: 'chatHistory' }), true);
+		assert.equal(isPresetPlaceholderPrompt({ id: 'custom_1' }), false);
+		assert.equal(isPresetNormalPrompt({ id: 'custom_1' }), true);
+		assert.equal(isPresetNormalPrompt({ id: 'main' }), false);
+		assert.equal(isPresetNormalPrompt({ id: 'scenario' }), false);
+		assert.equal(isPresetNormalPrompt(null), false);
+
+		const getLoadedPresetName = b.getLoadedPresetName as () => string;
+		assert.equal(getLoadedPresetName(), 'MyPreset');
+
+		assert.deepEqual(compatReport.snapshot().unimplemented, []);
+		host.unregisterIframe('script-zero-cost');
+	});
+
 });

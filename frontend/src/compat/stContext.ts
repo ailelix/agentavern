@@ -260,6 +260,10 @@ export class TopSillyTavern {
 		await this.bus.emit(st_event_types.SETTINGS_UPDATED);
 	}
 
+	getLoadedPresetName(): string {
+		return this.settings.preset_settings_openai ?? '';
+	}
+
 	private orderItems() {
 		return this.settings.prompt_order.flatMap((o) => o.order);
 	}

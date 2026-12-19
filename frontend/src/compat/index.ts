@@ -48,6 +48,62 @@ export interface IframeBindingRequest {
 	initialButtons?: ScriptButton[];
 }
 
+// Compatibility versions reported to TavernHelper / SillyTavern card scripts.
+const COMPAT_TAVERN_HELPER_VERSION = '3.0.0';
+const COMPAT_TAVERN_VERSION = '1.12.14';
+
+const PRESET_SYSTEM_PROMPT_IDS = new Set(['main', 'nsfw', 'jailbreak', 'enhanceDefinitions']);
+const PRESET_PLACEHOLDER_PROMPT_IDS = new Set([
+	'worldInfoBefore',
+	'personaDescription',
+	'charDescription',
+	'charPersonality',
+	'scenario',
+	'worldInfoAfter',
+	'dialogueExamples',
+	'chatHistory'
+]);
+
+function isPresetPromptLike(prompt: unknown): prompt is { id: string } {
+	return (
+		typeof prompt === 'object' &&
+		prompt !== null &&
+		typeof (prompt as { id?: unknown }).id === 'string'
+	);
+}
+
+function isPresetSystemPrompt(prompt: unknown): boolean {
+	return isPresetPromptLike(prompt) && PRESET_SYSTEM_PROMPT_IDS.has(prompt.id);
+}
+
+function isPresetPlaceholderPrompt(prompt: unknown): boolean {
+	return isPresetPromptLike(prompt) && PRESET_PLACEHOLDER_PROMPT_IDS.has(prompt.id);
+}
+
+function isPresetNormalPrompt(prompt: unknown): boolean {
+	return (
+		isPresetPromptLike(prompt) &&
+		!PRESET_SYSTEM_PROMPT_IDS.has(prompt.id) &&
+		!PRESET_PLACEHOLDER_PROMPT_IDS.has(prompt.id)
+	);
+}
+
+function parseMessageIdFromIframeName(iframeName: string): number {
+	if (typeof iframeName !== 'string') {
+		throw new Error(`Invalid message iframe name: ${String(iframeName)}`);
+	}
+	const match = /^(?:at-frame-(\d+)-|TH-message--(\d+)--)/.exec(iframeName);
+	if (!match) {
+		throw new Error(`"${iframeName}" is not a message iframe name`);
+	}
+	const raw = match[1] ?? match[2];
+	const id = Number(raw);
+	if (!Number.isInteger(id) || id < 0) {
+		throw new Error(`Invalid message id in iframe name "${iframeName}"`);
+	}
+	return id;
+}
+
 class CompatHostRuntime implements CompatGlobal {
 	readonly cache = new CompatSyncCache();
 	readonly bus = new CompatEventBus();
@@ -316,8 +372,34 @@ class CompatHostRuntime implements CompatGlobal {
 		return Math.max(0, this.cache.floors.length - 1);
 	};
 
+	getMessageId = (iframeName: string): number => {
+		return parseMessageIdFromIframeName(iframeName);
+	};
+
+	getTavernHelperVersion = (): string => COMPAT_TAVERN_HELPER_VERSION;
+
+	getTavernVersion = (): string => COMPAT_TAVERN_VERSION;
+
 	getCurrentCharacterName = (): string | null => {
 		return this.cache.characterDetail?.name || this.cache.chatDetail?.character_name || null;
+	};
+
+	getCurrentCharacterId = (): string | null => {
+		return this.cache.characterDetail?.avatar || this.cache.chatDetail?.character_avatar || null;
+	};
+
+	getCharacterNames = (): string[] => {
+		const name = this.getCurrentCharacterName();
+		return name ? [name] : [];
+	};
+
+	getCharacterIds = (): string[] => {
+		const id = this.getCurrentCharacterId();
+		return id ? [id] : [];
+	};
+
+	getLoadedPresetName = (): string => {
+		return this.topST.getLoadedPresetName();
 	};
 
 	getCharData = () => {
@@ -1236,7 +1318,10 @@ class CompatHostRuntime implements CompatGlobal {
 			deleteChatMessages: (ids: number[], opt?: SetChatMessagesOption) =>
 				this.deleteChatMessages(ids, opt),
 			getLastMessageId: this.getLastMessageId,
+			getMessageId: this.getMessageId,
 			getCurrentMessageId,
+			getTavernHelperVersion: this.getTavernHelperVersion,
+			getTavernVersion: this.getTavernVersion,
 			eventOn,
 			eventOnce,
 			eventMakeFirst,
@@ -1257,6 +1342,13 @@ class CompatHostRuntime implements CompatGlobal {
 			STscript,
 			stscript: STscript,
 			getCurrentCharacterName: this.getCurrentCharacterName,
+			getCurrentCharacterId: this.getCurrentCharacterId,
+			getCharacterNames: this.getCharacterNames,
+			getCharacterIds: this.getCharacterIds,
+			isPresetNormalPrompt,
+			isPresetSystemPrompt,
+			isPresetPlaceholderPrompt,
+			getLoadedPresetName: this.getLoadedPresetName,
 			getCharData: this.getCharData,
 			getCharAvatarPath: this.getCharAvatarPath,
 			getCharWorldbookNames: this.getCharWorldbookNames,
