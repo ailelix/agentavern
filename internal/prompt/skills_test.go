@@ -136,7 +136,7 @@ func TestSkillsDoNotTouchPrefix(t *testing.T) {
 func TestSkillsAfterKeywordToolResult(t *testing.T) {
 	toolEvents, err := json.Marshal(llm.ToolEvents{
 		Steps: []llm.ToolStep{{
-			Calls: []llm.ToolCall{{ID: "c1", Name: "lore_read", Input: json.RawMessage(`{"title":"K"}`)}},
+			Calls:   []llm.ToolCall{{ID: "c1", Name: "lore_read", Input: json.RawMessage(`{"title":"K"}`)}},
 			Results: []llm.ToolResult{{CallID: "c1", Name: "lore_read", Output: "lore text"}},
 		}},
 	})

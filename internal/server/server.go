@@ -26,14 +26,14 @@ import (
 
 // Deps supplies all dependencies required by the HTTP server.
 type Deps struct {
-	DB       *gorm.DB
-	Store    *store.Store
-	Catalog  *catalog.Service
-	Importer *importer.Importer
-	Chat     *chat.Service
-	Jobs     *jobs.Queue
-	Assets   *assets.Store
-	Log      *slog.Logger
+	DB              *gorm.DB
+	Store           *store.Store
+	Catalog         *catalog.Service
+	Importer        *importer.Importer
+	Chat            *chat.Service
+	Jobs            *jobs.Queue
+	Assets          *assets.Store
+	Log             *slog.Logger
 	Password        string
 	SPA             fs.FS
 	SkillHTTPClient *http.Client

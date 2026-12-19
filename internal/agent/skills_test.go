@@ -15,7 +15,7 @@ func TestSkillCheckLine(t *testing.T) {
 	if got := skillCheckLine(nil); got != "" {
 		t.Fatalf("expected empty string, got %q", got)
 	}
-	got := skillCheckLine([]model.Skill{{Name: "a"}, {Name: "b"}})
+	got := skillCheckLine([]model.Skill{{Name: "a", Content: "x"}, {Name: "empty", Content: " "}, {Name: "b", Content: "y"}})
 	want := "另外，请按已启用的技能（a、b）逐句检查文风，不符合的地方用 edit_draft 修改"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)

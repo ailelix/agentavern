@@ -7,10 +7,11 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
+// skillCheckLine names the skills FormatSkills injects (non-empty content) for the review/polish instruction.
 func skillCheckLine(skills []model.Skill) string {
 	var names []string
 	for _, sk := range skills {
-		if strings.TrimSpace(string(sk.Content)) == "" && sk.Name == "" {
+		if strings.TrimSpace(string(sk.Content)) == "" {
 			continue
 		}
 		names = append(names, sk.Name)

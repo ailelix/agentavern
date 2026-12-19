@@ -128,9 +128,9 @@ func TestParseTooLarge(t *testing.T) {
 
 func TestFromZipNested(t *testing.T) {
 	data := buildTestZip(t, map[string]string{
-		"pkg/README.md":                     "# readme",
-		"pkg/humanizer-zh/SKILL.md":         "# Humanizer\nbody",
-		"pkg/humanizer-zh/tests/SKILL.md":   "# Nested Test\nbody",
+		"pkg/README.md":                   "# readme",
+		"pkg/humanizer-zh/SKILL.md":       "# Humanizer\nbody",
+		"pkg/humanizer-zh/tests/SKILL.md": "# Nested Test\nbody",
 	})
 	docs, err := FromZip(data, "")
 	if err != nil {
