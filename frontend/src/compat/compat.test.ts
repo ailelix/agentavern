@@ -438,8 +438,9 @@ describe('A3: injectPrompts, SillyTavern context parity, and Mvu', () => {
 		host.unregisterIframe('iframe-a3-ctx');
 	});
 
-	it('fixes MVU_EVENTS spelling, replaceMvuData previous payload, and scope errors', async () => {
+	it('matches upstream MVU_EVENTS, default scope, non-emitting replaceMvuData, and scope validation', async () => {
 		assert.equal(MVU_EVENTS.VARIABLE_INITIALIZED, 'mag_variable_initialized');
+		assert.equal(MVU_EVENTS.SINGLE_VARIABLE_UPDATED, 'mag_variable_updated');
 
 		const cache = new CompatSyncCache();
 		cache.chatId = 1;
@@ -461,6 +462,8 @@ describe('A3: injectPrompts, SillyTavern context parity, and Mvu', () => {
 				is_hidden: false,
 				message: 'hello',
 				data: { stat_data: { hp: 100 } },
+				compatVars: {},
+				hasStatData: true,
 				extra: {},
 				swipe_id: 0,
 				swipes: ['hello'],
@@ -479,37 +482,32 @@ describe('A3: injectPrompts, SillyTavern context parity, and Mvu', () => {
 			emitted.push({ updated, prev });
 		});
 
-		await mvu.replaceMvuData({ stat_data: { hp: 50 } }, { type: 'message', message_id: 0 });
-		assert.deepEqual(emitted[0].prev, {
-			initialized_lorebooks: {},
-			stat_data: { hp: 100 },
-			display_data: { hp: 100 },
-			delta_data: {}
-		});
-		assert.deepEqual(emitted[0].updated, {
-			initialized_lorebooks: {},
-			stat_data: { hp: 50 },
-			display_data: { hp: 50 },
-			delta_data: {}
-		});
-
-		await mvu.replaceMvuData({ stat_data: { gold: 25 } }, { type: 'chat' });
-		assert.deepEqual(emitted[1].prev, {
-			initialized_lorebooks: {},
-			stat_data: { gold: 10 },
-			display_data: { gold: 10 },
-			delta_data: {}
-		});
-		assert.deepEqual(emitted[1].updated, {
+		// Default scope is 'chat' and replaceMvuData does not emit MVU events (matching upstream)
+		assert.deepEqual(mvu.getMvuData().stat_data, { gold: 10 });
+		await mvu.replaceMvuData(
+			{ initialized_lorebooks: {}, stat_data: { hp: 50 }, display_data: {}, delta_data: {} },
+			{ type: 'message', message_id: 0 }
+		);
+		await mvu.replaceMvuData({
 			initialized_lorebooks: {},
 			stat_data: { gold: 25 },
-			display_data: { gold: 25 },
+			display_data: {},
 			delta_data: {}
 		});
+		assert.equal(emitted.length, 0);
+		assert.deepEqual(mvu.getMvuData({ type: 'message', message_id: 0 }).stat_data, { hp: 50 });
+		assert.deepEqual(mvu.getMvuData({ type: 'chat' }).stat_data, { gold: 25 });
+		// Missing display_data is NOT fabricated as a clone of stat_data
+		assert.deepEqual(mvu.getMvuData({ type: 'message', message_id: 0 }).display_data, {});
 
-		assert.throws(() => mvu.getMvuData({ type: 'preset' }), /Unsupported MVU variable scope/);
+		// Scope validation delegates to the same rules as getVariables/replaceVariables
+		assert.throws(() => mvu.getMvuData({ type: 'preset' }), /No active preset/);
 		await assert.rejects(
-			() => mvu.replaceMvuData({ stat_data: {} }, { type: 'extension' }),
+			() => mvu.replaceMvuData({ initialized_lorebooks: {}, stat_data: {} }, { type: 'extension' }),
+			/extension_id is required/
+		);
+		assert.throws(
+			() => mvu.getMvuData({ type: 'bogus' as never }),
 			/Unsupported MVU variable scope/
 		);
 	});
