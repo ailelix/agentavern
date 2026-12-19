@@ -9,7 +9,7 @@ import { before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import type { ArraySchemaNode, ObjectSchemaNode } from './mvu/types.ts';
-import type { MvuData } from './mvu.ts';
+import type { MvuData, UpdateContext } from './mvu.ts';
 
 // router.svelte.ts uses Svelte 5 $state runes that Node cannot execute directly.
 registerHooks({
@@ -34,17 +34,24 @@ let extractCommands: typeof import('./mvu.ts').extractCommands;
 let generateSchema: typeof import('./mvu.ts').generateSchema;
 let getSchemaForPath: typeof import('./mvu.ts').getSchemaForPath;
 let isMvuData: typeof import('./mvu.ts').isMvuData;
+let maybeAutoParseMvuMessage: typeof import('./mvu.ts').maybeAutoParseMvuMessage;
 let MVU_EVENTS: typeof import('./mvu.ts').MVU_EVENTS;
 let MVU_EXPORTED_EVENTS: typeof import('./mvu.ts').MVU_EXPORTED_EVENTS;
 let parseCommandValue: typeof import('./mvu.ts').parseCommandValue;
 let parseParameters: typeof import('./mvu.ts').parseParameters;
 let pathFix: typeof import('./mvu.ts').pathFix;
+let registerMvuExportedEventListeners: typeof import('./mvu.ts').registerMvuExportedEventListeners;
 let updateVariables: typeof import('./mvu.ts').updateVariables;
+let buildIframeSTContext: typeof import('./stContext.ts').buildIframeSTContext;
+let createMacroRegistry: typeof import('./stContext.ts').createMacroRegistry;
+let evaluateRegisteredMacros: typeof import('./stContext.ts').evaluateRegisteredMacros;
+let st_event_types: typeof import('./stContext.ts').st_event_types;
 
 before(async () => {
 	const cacheMod = await import('./cache.ts');
 	const eventsMod = await import('./events.ts');
 	const mvuMod = await import('./mvu.ts');
+	const stMod = await import('./stContext.ts');
 
 	CompatSyncCache = cacheMod.CompatSyncCache;
 	CompatEventBus = eventsMod.CompatEventBus;
@@ -56,12 +63,18 @@ before(async () => {
 	generateSchema = mvuMod.generateSchema;
 	getSchemaForPath = mvuMod.getSchemaForPath;
 	isMvuData = mvuMod.isMvuData;
+	maybeAutoParseMvuMessage = mvuMod.maybeAutoParseMvuMessage;
 	MVU_EVENTS = mvuMod.MVU_EVENTS;
 	MVU_EXPORTED_EVENTS = mvuMod.MVU_EXPORTED_EVENTS;
 	parseCommandValue = mvuMod.parseCommandValue;
 	parseParameters = mvuMod.parseParameters;
 	pathFix = mvuMod.pathFix;
+	registerMvuExportedEventListeners = mvuMod.registerMvuExportedEventListeners;
 	updateVariables = mvuMod.updateVariables;
+	buildIframeSTContext = stMod.buildIframeSTContext;
+	createMacroRegistry = stMod.createMacroRegistry;
+	evaluateRegisteredMacros = stMod.evaluateRegisteredMacros;
+	st_event_types = stMod.st_event_types;
 });
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -658,15 +671,15 @@ describe('getMvuData & replaceMvuData round-trip across scopes', () => {
 			custom_field: { nested: tag }
 		});
 
-		// Default scope (omitted options) is 'chat'
+		// Default scope (omitted options) is 'chat' and replaceMvuData is synchronous void
 		const chatData = makeFullData('chat');
-		await mvu.replaceMvuData(chatData);
+		assert.equal(mvu.replaceMvuData(chatData), undefined);
 		assert.deepEqual(mvu.getMvuData(), chatData);
 		assert.deepEqual(mvu.getMvuData({ type: 'chat' }), chatData);
 
 		// Message scope splits stat_data -> state/raw and extra fields -> compat-vars
 		const msgData = makeFullData('message');
-		await mvu.replaceMvuData(msgData, { type: 'message', message_id: 'latest' });
+		assert.equal(mvu.replaceMvuData(msgData, { type: 'message', message_id: 'latest' }), undefined);
 		await cache.flushWrites();
 		// 'latest' skips system floor #1 and resolves floor #0 (dbId 100)
 		assert.equal(statePuts.length, 1);
@@ -693,9 +706,10 @@ describe('getMvuData & replaceMvuData round-trip across scopes', () => {
 			{ type: 'script' as const }
 		]) {
 			const data = makeFullData(opt.type);
-			await mvu.replaceMvuData(data, opt);
+			assert.equal(mvu.replaceMvuData(data, opt), undefined);
 			assert.deepEqual(mvu.getMvuData(opt), data);
 		}
+		await cache.flushWrites();
 		assert.ok(varPuts.some((p) => p.url.includes('scope=global')));
 		assert.ok(varPuts.some((p) => p.url.includes('scope=character')));
 		assert.ok(varPuts.some((p) => p.url.includes('scope=preset')));
@@ -718,5 +732,434 @@ describe('getMvuData & replaceMvuData round-trip across scopes', () => {
 
 		// Out-of-range message_id throws
 		assert.throws(() => mvu.getMvuData({ type: 'message', message_id: 99 }), /out of range/);
+		assert.throws(
+			() => mvu.replaceMvuData(makeFullData('bad'), { type: 'message', message_id: 99 }),
+			/out of range/
+		);
+	});
+});
+
+describe('Wave 3 MVU contracts: reloadInitVar, invokeExtraModelWithStrategy, exported events, auto-parse', () => {
+	it('reloadInitVar deep-fills missing fields without overwriting existing values', async () => {
+		const cases: Array<{
+			name: string;
+			status: number;
+			template: unknown;
+			initialStat: Record<string, unknown>;
+			expectedChanged: boolean;
+			expectedStat: Record<string, unknown>;
+		}> = [
+			{
+				name: 'fills missing root and nested fields while preserving existing falsy values',
+				status: 200,
+				template: {
+					schema: {},
+					initial: {
+						hp: 100,
+						gold: 50,
+						alive: true,
+						note: 'default',
+						stats: { str: 10, agi: 8, nested: { a: 1, b: 2 } }
+					}
+				},
+				initialStat: { hp: 0, alive: false, note: '', stats: { str: 15, nested: { a: 9 } } },
+				expectedChanged: true,
+				expectedStat: {
+					hp: 0,
+					gold: 50,
+					alive: false,
+					note: '',
+					stats: { str: 15, agi: 8, nested: { a: 9, b: 2 } }
+				}
+			},
+			{
+				name: 'returns false when all initial fields already exist',
+				status: 200,
+				template: { schema: {}, initial: { hp: 100, stats: { str: 10 } } },
+				initialStat: { hp: 70, stats: { str: 12 } },
+				expectedChanged: false,
+				expectedStat: { hp: 70, stats: { str: 12 } }
+			},
+			{
+				name: 'returns false on 404 state-template response',
+				status: 404,
+				template: { error: 'not found' },
+				initialStat: { hp: 10 },
+				expectedChanged: false,
+				expectedStat: { hp: 10 }
+			}
+		];
+
+		for (const tc of cases) {
+			const cache = makeCache();
+			cache.characterId = 42;
+			(globalThis as Record<string, unknown>).fetch = (input: RequestInfo | URL) => {
+				assert.equal(String(input), '/api/characters/42/state-template');
+				return jsonResponse(tc.template, tc.status);
+			};
+
+			const mvu = createMvuGlobal(cache, new CompatEventBus(), () => undefined);
+			const data = createEmptyMvuData();
+			data.stat_data = structuredClone(tc.initialStat);
+
+			const changed = await mvu.reloadInitVar(data);
+			assert.equal(changed, tc.expectedChanged, tc.name);
+			assert.deepEqual(data.stat_data, tc.expectedStat, tc.name);
+		}
+	});
+
+	it('invokeExtraModelWithStrategy enforces concurrency lock, retries up to 2 times, and handles abort', async () => {
+		const cache = makeCache();
+		const bus = new CompatEventBus();
+		const lock = { active: false };
+
+		// Retry until validate_result succeeds on attempt 3 (2 retries)
+		const calls: Array<{ user_input?: string; preset_name?: string }> = [];
+		const responses = ['bad-1', 'bad-2', 'good-3'];
+		let idx = 0;
+		const mvu = createMvuGlobal(cache, bus, () => undefined, {
+			duringExtraAnalysis: lock,
+			getBackgroundProfile: () => 'BgProfile',
+			runExtraGenerate: async (opts) => {
+				assert.equal(mvu.isDuringExtraAnalysis(), true);
+				calls.push({ user_input: opts.user_input, preset_name: opts.preset_name });
+				return responses[idx++] ?? 'overflow';
+			}
+		});
+
+		const res = await mvu.invokeExtraModelWithStrategy({
+			task: 'TASK',
+			user_input: 'INPUT',
+			task_suffix: 'SUFFIX',
+			validate_result: (s) => s === 'good-3'
+		});
+		assert.equal(res, 'good-3');
+		assert.equal(calls.length, 3);
+		assert.equal(calls[0].user_input, 'TASK\n\nINPUT\n\nSUFFIX');
+		assert.equal(calls[0].preset_name, 'BgProfile');
+		assert.equal(mvu.isDuringExtraAnalysis(), false);
+
+		// Fails and returns null after 3 invalid attempts
+		idx = 0;
+		let failCount = 0;
+		const mvuFail = createMvuGlobal(cache, bus, () => undefined, {
+			duringExtraAnalysis: lock,
+			runExtraGenerate: async () => {
+				failCount += 1;
+				return 'still-bad';
+			}
+		});
+		assert.equal(
+			await mvuFail.invokeExtraModelWithStrategy({ validate_result: () => false }),
+			null
+		);
+		assert.equal(failCount, 3);
+		assert.equal(lock.active, false);
+
+		// Concurrency lock blocks overlapping invocation and returns null immediately
+		let releaseFirst!: (v: string) => void;
+		let startedCalls = 0;
+		const mvuLock = createMvuGlobal(cache, bus, () => undefined, {
+			duringExtraAnalysis: lock,
+			runExtraGenerate: () => {
+				startedCalls += 1;
+				return new Promise<string>((resolve) => {
+					releaseFirst = resolve;
+				});
+			}
+		});
+		const p1 = mvuLock.invokeExtraModelWithStrategy({ user_input: 'first' });
+		assert.equal(mvuLock.isDuringExtraAnalysis(), true);
+		const p2 = await mvuLock.invokeExtraModelWithStrategy({ user_input: 'second' });
+		assert.equal(p2, null);
+		assert.equal(startedCalls, 1);
+		releaseFirst('done');
+		assert.equal(await p1, 'done');
+		assert.equal(mvuLock.isDuringExtraAnalysis(), false);
+
+		// AbortError cancels immediately without retrying
+		let abortAttempts = 0;
+		const mvuAbort = createMvuGlobal(cache, bus, () => undefined, {
+			duringExtraAnalysis: lock,
+			runExtraGenerate: async () => {
+				abortAttempts += 1;
+				const err = new Error('aborted');
+				err.name = 'AbortError';
+				throw err;
+			}
+		});
+		assert.equal(await mvuAbort.invokeExtraModelWithStrategy({ user_input: 'x' }), null);
+		assert.equal(abortAttempts, 1);
+		assert.equal(lock.active, false);
+	});
+
+	it('registerMvuExportedEventListeners handles mag_invoke_mvu, mag_update_variable, and sticky init', async () => {
+		const cache = makeCache();
+		const bus = new CompatEventBus();
+		const mvu = createMvuGlobal(cache, bus, () => undefined);
+		const sub = registerMvuExportedEventListeners(bus, cache, { mvu });
+
+		try {
+			// Sticky global_Mvu_initialized replays to late listeners
+			const initArgs: unknown[] = [];
+			bus.once('late-iframe', 'global_Mvu_initialized', (arg) => initArgs.push(arg));
+			await Promise.resolve();
+			await Promise.resolve();
+			assert.equal(initArgs.length, 1);
+			assert.equal(initArgs[0], mvu);
+
+			// mag_invoke_mvu clones old_variables and writes result to new_variables
+			const oldVars = createEmptyMvuData();
+			oldVars.stat_data = { hp: 100 };
+			const payload: { old_variables: MvuData; new_variables?: MvuData } = {
+				old_variables: oldVars
+			};
+			await bus.emit(
+				MVU_EXPORTED_EVENTS.INVOKE_MVU_PROCESS,
+				'<UpdateVariable>_.set("hp", 100, 75);//hit</UpdateVariable>',
+				payload
+			);
+			assert.equal(oldVars.stat_data.hp, 100);
+			assert.equal(payload.new_variables?.stat_data.hp, 75);
+
+			// mag_update_variable updates stat_data and emits SINGLE_VARIABLE_UPDATED when is_recursive=true
+			const singleEvents: unknown[][] = [];
+			bus.on('obs', MVU_EVENTS.SINGLE_VARIABLE_UPDATED, (...args) => singleEvents.push(args));
+			const stat: Record<string, unknown> = { gold: 10 };
+			await bus.emit(MVU_EXPORTED_EVENTS.UPDATE_VARIABLE, stat, 'gold', 25, 'loot', false);
+			assert.equal(stat.gold, 25);
+			assert.equal(singleEvents.length, 0);
+			await bus.emit(MVU_EXPORTED_EVENTS.UPDATE_VARIABLE, stat, 'gold', 40, 'quest', true);
+			assert.equal(stat.gold, 40);
+			assert.equal(singleEvents.length, 1);
+		} finally {
+			sub.stop();
+		}
+	});
+
+	it('maybeAutoParseMvuMessage handles pending commit, content mutation, 409 conflict, and non-pending skip', async () => {
+		const cases = [
+			{
+				name: 'commits pending message using parentMvuData and BEFORE_MESSAGE_UPDATE content',
+				extra: { mvu: { status: 'pending', content_hash: 'hash-1' } },
+				commitStatus: 200,
+				modifyContent: (ctx: UpdateContext) => {
+					ctx.message_content = 'cleaned reply';
+				},
+				expectedResult: true,
+				expectedCommitCalls: 1,
+				expectedStateCallbacks: 1,
+				expectedFloorHp: 80,
+				expectedFloorMessage: 'cleaned reply',
+				expectedFloorStatus: 'applied'
+			},
+			{
+				name: 'silently skips when server returns 409 Conflict',
+				extra: { mvu: { status: 'pending', content_hash: 'hash-stale' } },
+				commitStatus: 409,
+				modifyContent: undefined,
+				expectedResult: false,
+				expectedCommitCalls: 1,
+				expectedStateCallbacks: 0,
+				expectedFloorHp: 100,
+				expectedFloorMessage: 'hello',
+				expectedFloorStatus: undefined
+			},
+			{
+				name: 'ignores non-pending messages without calling API',
+				extra: { mvu: { status: 'applied', content_hash: 'hash-1' } },
+				commitStatus: 200,
+				modifyContent: undefined,
+				expectedResult: false,
+				expectedCommitCalls: 0,
+				expectedStateCallbacks: 0,
+				expectedFloorHp: 100,
+				expectedFloorMessage: 'hello',
+				expectedFloorStatus: undefined
+			},
+			{
+				name: 'ignores pending messages missing content_hash',
+				extra: { mvu: { status: 'pending' } },
+				commitStatus: 200,
+				modifyContent: undefined,
+				expectedResult: false,
+				expectedCommitCalls: 0,
+				expectedStateCallbacks: 0,
+				expectedFloorHp: 100,
+				expectedFloorMessage: 'hello',
+				expectedFloorStatus: undefined
+			}
+		];
+
+		for (const tc of cases) {
+			const cache = makeCache();
+			cache.floors[0].message = 'hello';
+			cache.floors[0].data = { stat_data: { hp: 100 } };
+			const bus = new CompatEventBus();
+			const commitBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+			let stateChangedCalls = 0;
+			let onCommittedCalls = 0;
+			cache.onStateChanged = () => {
+				stateChangedCalls += 1;
+			};
+
+			if (tc.modifyContent) {
+				bus.on('mod', MVU_EVENTS.BEFORE_MESSAGE_UPDATE, (ctx) => {
+					tc.modifyContent!(ctx as UpdateContext);
+				});
+			}
+
+			(globalThis as Record<string, unknown>).fetch = (
+				input: RequestInfo | URL,
+				init?: RequestInit
+			) => {
+				const url = String(input);
+				if (url.endsWith('/mvu-commit') && init?.method === 'POST') {
+					commitBodies.push({
+						url,
+						body: JSON.parse(String(init.body)) as Record<string, unknown>
+					});
+					if (tc.commitStatus === 409) {
+						return jsonResponse({ code: 'conflict', error: 'already applied' }, 409);
+					}
+					return jsonResponse({ ok: true, state_snapshot_id: 77 }, 200);
+				}
+				return jsonResponse({});
+			};
+
+			const parent = createEmptyMvuData();
+			parent.stat_data = { hp: 100 };
+
+			const ok = await maybeAutoParseMvuMessage({
+				bus,
+				cache,
+				floor: 0,
+				messageDbId: 100,
+				messageContent: 'Story\n<UpdateVariable>_.set("hp", 100, 80);//damage</UpdateVariable>',
+				extra: tc.extra,
+				parentMvuData: parent,
+				onCommitted: () => {
+					onCommittedCalls += 1;
+				}
+			});
+
+			assert.equal(ok, tc.expectedResult, tc.name);
+			assert.equal(commitBodies.length, tc.expectedCommitCalls, tc.name);
+			assert.equal(stateChangedCalls, tc.expectedStateCallbacks, tc.name);
+			assert.equal(onCommittedCalls, tc.expectedResult ? 1 : 0, tc.name);
+			assert.equal(
+				(cache.floors[0].data.stat_data as Record<string, unknown>).hp,
+				tc.expectedFloorHp,
+				tc.name
+			);
+			assert.equal(cache.floors[0].message, tc.expectedFloorMessage, tc.name);
+
+			if (tc.expectedCommitCalls === 1 && tc.commitStatus === 200) {
+				assert.equal(commitBodies[0].url, '/api/messages/100/mvu-commit');
+				assert.deepEqual(commitBodies[0].body, {
+					expected_hash: 'hash-1',
+					data: { hp: 80 },
+					content: 'cleaned reply'
+				});
+				assert.equal(
+					(cache.floors[0].extra.mvu as Record<string, unknown>).status,
+					tc.expectedFloorStatus,
+					tc.name
+				);
+			}
+		}
+	});
+});
+
+describe('stContext contracts: st_event_types, variables, macros.registry, buildIframeSTContext', () => {
+	it('exposes exact ST event constants and working local/global variables and macro registry', async () => {
+		assert.equal(st_event_types.APP_INITIALIZED, 'app_initialized');
+		assert.equal(st_event_types.CHAT_LOADED, 'chatLoaded');
+		assert.equal(st_event_types.CHARACTER_DELETED, 'characterDeleted');
+		assert.equal(st_event_types.CHARACTER_MANAGEMENT_DROPDOWN, 'charManagementDropdown');
+		assert.equal(st_event_types.GENERATE_BEFORE_COMBINE_PROMPTS, 'generate_before_combine_prompts');
+		assert.equal(st_event_types.GENERATE_AFTER_COMBINE_PROMPTS, 'generate_after_combine_prompts');
+		assert.equal(st_event_types.GENERATE_AFTER_DATA, 'generate_after_data');
+		assert.equal(st_event_types.CHAT_COMPLETION_PROMPT_READY, 'chat_completion_prompt_ready');
+		assert.equal(st_event_types.WORLDINFO_SCAN_DONE, 'worldinfo_scan_done');
+		assert.equal(st_event_types.PRESET_CHANGED, 'preset_changed');
+
+		const cache = makeCache();
+		const puts: string[] = [];
+		(globalThis as Record<string, unknown>).fetch = (input: RequestInfo | URL) => {
+			puts.push(String(input));
+			return jsonResponse({});
+		};
+
+		const registry = createMacroRegistry(() => 'TestCard');
+		const bus = new CompatEventBus();
+		const ctx = buildIframeSTContext({
+			cache,
+			macros: registry,
+			substituteParams: (t) => evaluateRegisteredMacros(t, registry),
+			executeSlashCommandsWithOptions: async (cmd) => ({
+				interrupt: false,
+				pipe: `ran:${cmd}`,
+				isBreak: false,
+				isAborted: false,
+				isQuietlyAborted: false,
+				abortReason: '',
+				isError: false,
+				errorMessage: ''
+			}),
+			eventSource: {
+				on: (ev, fn) => bus.on('ctx', ev, fn),
+				once: (ev, fn) => bus.once('ctx', ev, fn),
+				off: (ev, fn) => bus.remove('ctx', ev, fn),
+				removeListener: (ev, fn) => bus.remove('ctx', ev, fn),
+				emit: (ev, ...args) => bus.emit(ev, ...args),
+				emitAndWait: (ev, ...args) => bus.emitSync(ev, ...args)
+			}
+		});
+
+		// local variables CRUD
+		assert.equal(ctx.variables.local.has('gold'), false);
+		ctx.variables.local.set('gold', 10);
+		assert.equal(ctx.variables.local.has('gold'), true);
+		assert.equal(ctx.variables.local.get('gold'), 10);
+		assert.equal(ctx.variables.local.add('gold', 5), 15);
+		assert.equal(ctx.variables.local.inc('gold'), 16);
+		assert.equal(ctx.variables.local.dec('gold'), 15);
+		assert.equal(ctx.variables.local.del('gold'), true);
+		assert.equal(ctx.variables.local.has('gold'), false);
+		assert.equal(ctx.variables.local.del('gold'), false);
+
+		// global variables CRUD
+		ctx.variables.global.set('theme', 'dark');
+		assert.equal(ctx.variables.global.get('theme'), 'dark');
+		assert.equal(ctx.variables.global.add('theme', '-mode'), 'dark-mode');
+		assert.equal(ctx.variables.global.has('theme'), true);
+		assert.equal(ctx.variables.global.del('theme'), true);
+
+		// macros registry + alias + evaluation
+		ctx.macros.register('greet', (who = 'world') => `hi ${who}`);
+		ctx.macros.registerAlias('hello', 'greet');
+		ctx.macros.register('staticTag', 'TAG');
+		assert.equal(
+			evaluateRegisteredMacros(
+				'{{greet::Alice}} / {{HELLO::Bob}} / {{staticTag}} / {{char}}',
+				registry
+			),
+			'hi Alice / hi Bob / TAG / {{char}}'
+		);
+		assert.equal(ctx.macros.unregister('greet'), true);
+		assert.equal(
+			evaluateRegisteredMacros('{{greet::Alice}} {{hello::Bob}}', registry),
+			'{{greet::Alice}} {{hello::Bob}}'
+		);
+
+		// slash command passthrough
+		const slashRes = await ctx.executeSlashCommandsWithOptions('/echo hi');
+		assert.equal(slashRes.pipe, 'ran:/echo hi');
+		assert.equal(ctx.eventTypes, st_event_types);
+
+		await cache.flushWrites();
+		assert.ok(puts.some((u) => u.includes('scope=chat')));
+		assert.ok(puts.some((u) => u.includes('scope=global')));
 	});
 });
