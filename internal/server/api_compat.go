@@ -156,6 +156,12 @@ func (s *Server) putVariables(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
+	switch scope {
+	case "chat":
+		chat.InvalidatePTRenderCache(ownerID)
+	case "global", "character":
+		chat.InvalidateAllPTRenderCache()
+	}
 	c.Header("X-Variable-Revision", strconv.FormatInt(newRev, 10))
 	c.Data(http.StatusOK, "application/json; charset=utf-8", trimmed)
 }
@@ -182,10 +188,17 @@ func (s *Server) putMessageCompatVars(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.store.PutMessageCompatVars(c.Request.Context(), msgID, json.RawMessage(trimmed)); err != nil {
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
+	if err := s.store.PutMessageCompatVars(ctx, msgID, json.RawMessage(trimmed)); err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	chat.InvalidatePTRenderCache(msg.ChatID)
 	c.Data(http.StatusOK, "application/json; charset=utf-8", trimmed)
 }
 
@@ -327,6 +340,7 @@ func (s *Server) putMessageRawState(c *gin.Context) {
 		}
 	}
 
+	chat.InvalidatePTRenderCache(msg.ChatID)
 	c.JSON(http.StatusOK, gin.H{
 		"data":   parsed,
 		"schema": mergedSchema,
@@ -1027,6 +1041,7 @@ func (s *Server) commitMessageMVU(c *gin.Context) {
 		ExpectedHash string          `json:"expected_hash"`
 		Data         json.RawMessage `json:"data"`
 		Content      *string         `json:"content"`
+		CompatVars   json.RawMessage `json:"compat_vars"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
@@ -1046,11 +1061,27 @@ func (s *Server) commitMessageMVU(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "data 必须是合法 JSON 对象")
 		return
 	}
+	var (
+		hasCompatVars  bool
+		compatVarsJSON map[string]json.RawMessage
+	)
+	if trimmedCV := bytes.TrimSpace(req.CompatVars); len(trimmedCV) > 0 && string(trimmedCV) != "null" {
+		if trimmedCV[0] != '{' {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "compat_vars 必须是合法 JSON 对象")
+			return
+		}
+		if err := json.Unmarshal(trimmedCV, &compatVarsJSON); err != nil || compatVarsJSON == nil {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "compat_vars 必须是合法 JSON 对象")
+			return
+		}
+		delete(compatVarsJSON, "stat_data")
+		hasCompatVars = true
+	}
 
 	ctx := c.Request.Context()
 	var (
-		newSnapID uint64
-		chatID    uint64
+		newSnapID     uint64
+		chatID        uint64
 		validationMsg string
 	)
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -1059,6 +1090,7 @@ func (s *Server) commitMessageMVU(c *gin.Context) {
 			return err
 		}
 		chatID = msg.ChatID
+		origExtra := msg.Extra
 
 		extraMap := make(map[string]json.RawMessage)
 		if trimmed := bytes.TrimSpace([]byte(msg.Extra)); len(trimmed) > 0 && trimmed[0] == '{' {
@@ -1089,6 +1121,24 @@ func (s *Server) commitMessageMVU(c *gin.Context) {
 		ssErr := tx.Where("chat_id = ?", msg.ChatID).First(&ss).Error
 		if ssErr != nil && !errors.Is(ssErr, gorm.ErrRecordNotFound) {
 			return ssErr
+		}
+		if errors.Is(ssErr, gorm.ErrRecordNotFound) {
+			var ch model.Chat
+			if err := tx.Select("id", "character_id").First(&ch, msg.ChatID).Error; err != nil {
+				return err
+			}
+			var tpl model.StateTemplate
+			tplErr := tx.Where("character_id = ?", ch.CharacterID).First(&tpl).Error
+			if tplErr != nil && !errors.Is(tplErr, gorm.ErrRecordNotFound) {
+				return tplErr
+			}
+			if tplErr == nil && tpl.Schema.Root != nil {
+				ss = model.StateSchema{
+					ChatID: msg.ChatID,
+					Schema: tpl.Schema.Clone(),
+				}
+				ssErr = nil
+			}
 		}
 		validated := parsed
 		if ssErr == nil && ss.Schema.Root != nil {
@@ -1140,7 +1190,31 @@ func (s *Server) commitMessageMVU(c *gin.Context) {
 		if req.Content != nil {
 			updates["content"] = model.LongText(*req.Content)
 		}
-		return tx.Model(&model.Message{}).Where("id = ?", msg.ID).Updates(updates).Error
+		if hasCompatVars {
+			mergedCV := make(map[string]json.RawMessage)
+			if trimmedExisting := bytes.TrimSpace([]byte(msg.CompatVars)); len(trimmedExisting) > 0 && trimmedExisting[0] == '{' {
+				_ = json.Unmarshal(trimmedExisting, &mergedCV)
+			}
+			delete(mergedCV, "stat_data")
+			for k, v := range compatVarsJSON {
+				mergedCV[k] = v
+			}
+			encodedCV, err := json.Marshal(mergedCV)
+			if err != nil {
+				return err
+			}
+			updates["compat_vars"] = model.LongText(encodedCV)
+		}
+		res := tx.Model(&model.Message{}).
+			Where("id = ? AND extra = ?", msg.ID, origExtra).
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return store.ErrConflict
+		}
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, errMVUValidation) {
@@ -1151,17 +1225,32 @@ func (s *Server) commitMessageMVU(c *gin.Context) {
 		return
 	}
 
+	chat.InvalidatePTRenderCache(chatID)
+
 	if req.Content != nil {
 		// Invalidate affected memory versions on the active branch without recording an edit signal.
-		if ch, chErr := s.store.GetChat(ctx, chatID); chErr == nil && ch.CurrentLeafID != nil {
-			if branch, bErr := s.store.Branch(ctx, *ch.CurrentLeafID); bErr == nil {
-				for i := range branch {
-					if branch[i].ID == msgID {
-						if invalidated, invErr := s.store.InvalidateBranchMemoriesFrom(ctx, chatID, branch, i); invErr == nil && invalidated && s.chat != nil {
-							s.chat.ScheduleCompaction(chatID)
-						}
-						break
+		ch, chErr := s.store.GetChat(ctx, chatID)
+		if chErr != nil {
+			s.mapAndWriteErr(c, chErr)
+			return
+		}
+		if ch.CurrentLeafID != nil {
+			branch, bErr := s.store.Branch(ctx, *ch.CurrentLeafID)
+			if bErr != nil {
+				s.mapAndWriteErr(c, bErr)
+				return
+			}
+			for i := range branch {
+				if branch[i].ID == msgID {
+					invalidated, invErr := s.store.InvalidateBranchMemoriesFrom(ctx, chatID, branch, i)
+					if invErr != nil {
+						s.mapAndWriteErr(c, invErr)
+						return
 					}
+					if invalidated && s.chat != nil {
+						s.chat.ScheduleCompaction(chatID)
+					}
+					break
 				}
 			}
 		}
@@ -1184,7 +1273,9 @@ func validateStateValue(val *state.OrderedValue, node *state.Node, path string) 
 
 	// Preserve described tuples [value, description] when validating their inner value.
 	if node.Described && val.Kind == state.KindArray && len(val.Array) == 2 {
-		inner, err := validateStateValue(val.Array[0], node, path)
+		innerNode := *node
+		innerNode.Described = false
+		inner, err := validateStateValue(val.Array[0], &innerNode, path)
 		if err != nil {
 			return nil, err
 		}
@@ -1259,21 +1350,39 @@ func validateStateValue(val *state.OrderedValue, node *state.Node, path string) 
 		}
 	}
 
-	if out.Kind == state.KindObject && len(node.Properties) > 0 {
+	if out.Kind == state.KindObject {
+		present := make(map[string]bool, len(out.Fields))
 		for i := range out.Fields {
-			childNode, exists := node.Properties[out.Fields[i].Key]
-			if !exists {
+			key := out.Fields[i].Key
+			present[key] = true
+			if node.Properties == nil {
 				continue
 			}
-			childPath := out.Fields[i].Key
+			childNode, exists := node.Properties[key]
+			childPath := key
 			if path != "" {
 				childPath = path + "." + childPath
+			}
+			if !exists {
+				if !node.Extensible {
+					return nil, fmt.Errorf("路径 %q 不在允许的属性列表中（不可扩展）", childPath)
+				}
+				continue
 			}
 			norm, err := validateStateValue(out.Fields[i].Value, childNode, childPath)
 			if err != nil {
 				return nil, err
 			}
 			out.Fields[i].Value = norm
+		}
+		for _, reqKey := range node.Required {
+			if !present[reqKey] {
+				reqPath := reqKey
+				if path != "" {
+					reqPath = path + "." + reqPath
+				}
+				return nil, fmt.Errorf("缺少必需字段 %q", reqPath)
+			}
 		}
 	}
 

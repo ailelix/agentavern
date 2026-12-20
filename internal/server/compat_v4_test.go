@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1312,5 +1313,247 @@ func TestCompatV4BootstrapDeepSanitization(t *testing.T) {
 	}
 	if len(boot.Personas) != 1 || boot.Personas[0].AvatarURL != "/api/assets/avatars/spy.png" {
 		t.Fatalf("unexpected sanitized persona avatar: %+v", boot.Personas)
+	}
+}
+
+func TestCompatV4PatchMessageProtectsExtraMVU(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+	_, _, msgIDs := seedCompatCharacterAndChat(t, env)
+
+	// Message with server-owned pending extra.mvu.
+	pendingID := msgIDs[1]
+	origExtra := model.LongText(`{"mvu":{"status":"pending","content_hash":"srv-hash-1"},"keep":"old"}`)
+	if _, err := env.store.UpdateMessageMeta(ctx, pendingID, nil, nil, &origExtra); err != nil {
+		t.Fatalf("seed pending extra: %v", err)
+	}
+	patchPendingURL := env.ts.URL + "/api/messages/" + strconv.FormatUint(pendingID, 10)
+
+	// 1. Caller attempts to erase extra.mvu with empty extra {}.
+	code, body := doJSON(t, env.client, http.MethodPatch, patchPendingURL, map[string]any{
+		"extra": map[string]any{},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH empty extra: code=%d body=%s", code, body)
+	}
+	after, _ := env.store.GetMessage(ctx, pendingID)
+	if !strings.Contains(string(after.Extra), `"status":"pending"`) || !strings.Contains(string(after.Extra), `"content_hash":"srv-hash-1"`) {
+		t.Fatalf("expected server extra.mvu preserved after empty extra patch, got %s", after.Extra)
+	}
+
+	// 2. Caller attempts to overwrite extra.mvu status and content_hash.
+	code, body = doJSON(t, env.client, http.MethodPatch, patchPendingURL, map[string]any{
+		"extra": map[string]any{
+			"mvu":  map[string]any{"status": "applied", "content_hash": "forged"},
+			"note": "hello",
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH overwrite mvu: code=%d body=%s", code, body)
+	}
+	after, _ = env.store.GetMessage(ctx, pendingID)
+	var extraMap map[string]any
+	if err := json.Unmarshal([]byte(after.Extra), &extraMap); err != nil {
+		t.Fatalf("unmarshal extra: %v", err)
+	}
+	if extraMap["note"] != "hello" {
+		t.Fatalf("expected caller field note=hello preserved, got %+v", extraMap)
+	}
+	mvuObj, _ := extraMap["mvu"].(map[string]any)
+	if mvuObj["status"] != "pending" || mvuObj["content_hash"] != "srv-hash-1" {
+		t.Fatalf("expected server extra.mvu untouched, got %+v", mvuObj)
+	}
+
+	// 3. Caller attempts to forge extra.mvu on a message that has none.
+	cleanID := msgIDs[0]
+	patchCleanURL := env.ts.URL + "/api/messages/" + strconv.FormatUint(cleanID, 10)
+	code, body = doJSON(t, env.client, http.MethodPatch, patchCleanURL, map[string]any{
+		"extra": map[string]any{
+			"mvu": map[string]any{"status": "pending", "content_hash": "forged-hash"},
+			"tag": "ok",
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH forge mvu: code=%d body=%s", code, body)
+	}
+	afterClean, _ := env.store.GetMessage(ctx, cleanID)
+	if strings.Contains(string(afterClean.Extra), `"mvu"`) {
+		t.Fatalf("expected forged extra.mvu stripped, got %s", afterClean.Extra)
+	}
+	if !strings.Contains(string(afterClean.Extra), `"tag":"ok"`) {
+		t.Fatalf("expected benign extra field kept, got %s", afterClean.Extra)
+	}
+}
+
+func TestCompatV4MVUCommitEnhanced(t *testing.T) {
+	env := setupTestServer(t, "")
+	if sqlDB, err := env.db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
+	ctx := context.Background()
+	charID, chatID, msgIDs := seedCompatCharacterAndChat(t, env)
+	msgID := msgIDs[1]
+
+	// Remove any chat StateSchema seeded by CreateChat so we truly exercise the Character StateTemplate fallback.
+	if err := env.db.Where("chat_id = ?", chatID).Delete(&model.StateSchema{}).Error; err != nil {
+		t.Fatalf("delete chat StateSchema: %v", err)
+	}
+
+	// Seed a Character StateTemplate (NO chat StateSchema row yet) to test fallback + strict validation.
+	if err := env.store.SaveStateTemplate(ctx, &model.StateTemplate{
+		CharacterID: charID,
+		Initial:     model.LongText(`{"pair":[[1,2],"pair desc"],"name":"Hero"}`),
+		Schema: state.Schema{
+			Root: &state.Node{
+				Type:       "object",
+				Extensible: false,
+				Required:   []string{"name", "pair"},
+				Properties: map[string]*state.Node{
+					"name": {Type: "string"},
+					"pair": {
+						Type:      "array",
+						Described: true,
+						Items:     &state.Node{Type: "number"},
+					},
+					"num": {
+						Type:      "number",
+						Described: true,
+					},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveStateTemplate: %v", err)
+	}
+
+	// Mark message pending with existing compat_vars to verify merge + stat_data stripping.
+	origCV := json.RawMessage(`{"existing_key":"keep"}`)
+	if err := env.store.PutMessageCompatVars(ctx, msgID, origCV); err != nil {
+		t.Fatalf("PutMessageCompatVars: %v", err)
+	}
+	extra := model.LongText(`{"mvu":{"status":"pending","content_hash":"enh-hash"}}`)
+	if _, err := env.store.UpdateMessageMeta(ctx, msgID, nil, nil, &extra); err != nil {
+		t.Fatalf("UpdateMessageMeta: %v", err)
+	}
+	commitURL := env.ts.URL + "/api/messages/" + strconv.FormatUint(msgID, 10) + "/mvu-commit"
+
+	// 1. Nested 2-element described array [[1,2],"desc"] must NOT stack-overflow when inner expects number -> clean 400.
+	code, body := doJSON(t, env.client, http.MethodPost, commitURL, map[string]any{
+		"expected_hash": "enh-hash",
+		"data": map[string]any{
+			"name": "Hero",
+			"pair": []any{[]any{1, 2}, "desc"},
+			"num":  []any{[]any{1, 2}, "desc"},
+		},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 (no stack overflow) for described nested array on number node, got %d body=%s", code, body)
+	}
+
+	// 2. Non-object compat_vars -> 400 and status stays pending.
+	code, body = doJSON(t, env.client, http.MethodPost, commitURL, map[string]any{
+		"expected_hash": "enh-hash",
+		"data":          map[string]any{"name": "Hero", "pair": []any{[]any{1, 2}, "desc"}},
+		"compat_vars":   []int{1, 2},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-object compat_vars, got %d body=%s", code, body)
+	}
+
+	// 3. Extensible: false rejects unknown key with 400 and does NOT persist StateSchema.
+	code, body = doJSON(t, env.client, http.MethodPost, commitURL, map[string]any{
+		"expected_hash": "enh-hash",
+		"data":          map[string]any{"name": "Hero", "pair": []any{[]any{1, 2}, "desc"}, "rogue": 123},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown key on non-extensible object, got %d body=%s", code, body)
+	}
+	if _, err := env.store.GetStateSchema(ctx, chatID); err == nil {
+		t.Fatalf("expected StateSchema NOT created after rejected validation")
+	}
+
+	// 4. Required field missing -> 400.
+	code, body = doJSON(t, env.client, http.MethodPost, commitURL, map[string]any{
+		"expected_hash": "enh-hash",
+		"data":          map[string]any{"pair": []any{[]any{1, 2}, "desc"}},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing required field, got %d body=%s", code, body)
+	}
+
+	// 5. Concurrent commits: 6 goroutines race on the same pending message.
+	// Exactly 1 gets 200 OK, 5 get 409 Conflict, and only 1 StateSnapshot is created.
+	var snapBefore int64
+	env.db.Model(&model.StateSnapshot{}).Where("chat_id = ?", chatID).Count(&snapBefore)
+
+	const workers = 6
+	start := make(chan struct{})
+	codes := make([]int, workers)
+	bodies := make([][]byte, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			c, b := doJSON(t, env.client, http.MethodPost, commitURL, map[string]any{
+				"expected_hash": "enh-hash",
+				"data": map[string]any{
+					"name": "Hero",
+					"pair": []any{[]any{1, 2}, "desc"},
+				},
+				"compat_vars": map[string]any{
+					"stat_data": map[string]any{"should": "strip"},
+					"delta":     "updated",
+				},
+			})
+			codes[idx] = c
+			bodies[idx] = b
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var okCount, conflictCount int
+	for i := 0; i < workers; i++ {
+		switch codes[i] {
+		case http.StatusOK:
+			okCount++
+		case http.StatusConflict:
+			conflictCount++
+		default:
+			t.Errorf("worker %d unexpected status %d body=%s", i, codes[i], bodies[i])
+		}
+	}
+	if okCount != 1 || conflictCount != workers-1 {
+		t.Fatalf("expected 1x 200 and %dx 409, got ok=%d conflict=%d codes=%v", workers-1, okCount, conflictCount, codes)
+	}
+
+	var snapAfter int64
+	env.db.Model(&model.StateSnapshot{}).Where("chat_id = ?", chatID).Count(&snapAfter)
+	if snapAfter-snapBefore != 1 {
+		t.Fatalf("expected exactly 1 new StateSnapshot, got %d (before=%d after=%d)", snapAfter-snapBefore, snapBefore, snapAfter)
+	}
+
+	// Verify StateSchema was persisted from Character.StateTemplate fallback.
+	persistedSS, err := env.store.GetStateSchema(ctx, chatID)
+	if err != nil || persistedSS.Schema.Root == nil || persistedSS.Schema.Root.Extensible {
+		t.Fatalf("expected persisted StateSchema from template with Extensible=false, got err=%v ss=%+v", err, persistedSS)
+	}
+
+	// Verify compat_vars merged atomically with stat_data stripped.
+	rawCV, err := env.store.GetMessageCompatVars(ctx, msgID)
+	if err != nil {
+		t.Fatalf("GetMessageCompatVars: %v", err)
+	}
+	var cvMap map[string]any
+	if err := json.Unmarshal(rawCV, &cvMap); err != nil {
+		t.Fatalf("unmarshal compat_vars %s: %v", rawCV, err)
+	}
+	if _, hasStat := cvMap["stat_data"]; hasStat {
+		t.Fatalf("expected stat_data stripped from compat_vars, got %s", rawCV)
+	}
+	if cvMap["existing_key"] != "keep" || cvMap["delta"] != "updated" {
+		t.Fatalf("expected merged compat_vars {existing_key:keep, delta:updated}, got %s", rawCV)
 	}
 }

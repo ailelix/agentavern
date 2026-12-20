@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"gorm.io/gorm"
+
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
@@ -980,5 +982,96 @@ func TestGenerateCompatPresetProfileAndSamplingOverrides(t *testing.T) {
 	}
 	if gotTarget == nil || gotTarget.Model != "alt-base-model" {
 		t.Fatalf("expected fallback to ProxyAlt profile model alt-base-model, got %+v", gotTarget)
+	}
+}
+
+func TestDetectMVUUpdateTag(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"plain prose", "Hello world.", false},
+		{"closed think hides tag", "<think>plan <UpdateVariable>x</UpdateVariable></think>Prose.", false},
+		{"unclosed think hides tag", "Prose <think>truncated <UpdateVariable>x", false},
+		{"unclosed thinking hides tag", "<thinking>cut off <JSONPatch>[]", false},
+		{"unclosed reasoning hides tag", "<reasoning>cut off <VariableUpdate>x", false},
+		{"unclosed thought hides tag", "<thought>cut off <Update>x", false},
+		{"unclosed analysis hides tag", "<analysis>cut off <updatevariable>x", false},
+		{"closed thought hides tag", "<thought>a <jsonpatch>[]</thought>ok", false},
+		{"closed think then unclosed think", "<think>ok</think> text <think>cut <UpdateVariable>", false},
+		{"closed think then tag then unclosed think", "<think>a</think> <UpdateVariable>x</UpdateVariable> <think>cut", true},
+		{"closed think then tag then prose", "<think>a</think> mid <updatevariable>x</updatevariable> <think>b", true},
+		{"lowercase updatevariable", "<updatevariable>hp=1</updatevariable>", true},
+		{"lowercase variableupdate", "<variableupdate>hp=1</variableupdate>", true},
+		{"lowercase update", "<update>hp=1</update>", true},
+		{"lowercase jsonpatch", "<jsonpatch>[]</jsonpatch>", true},
+		{"uppercase UPDATEVARIABLE", "<UPDATEVARIABLE>hp=1</UPDATEVARIABLE>", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := detectMVUUpdateTag(tc.content); got != tc.want {
+				t.Fatalf("detectMVUUpdateTag(%q) = %v, want %v", tc.content, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOnCommittedMVUCancelledParentContext(t *testing.T) {
+	ctx := context.Background()
+	svc, st, db, _ := setupChatTest(t)
+
+	ch := &model.Character{
+		Name:     "MVUCancelChar",
+		FirstMes: "Start.",
+		Report:   model.ImportReport{MVU: &model.MVUReport{Signals: []string{"mvu"}}},
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	turnCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Cancel turnCtx deterministically right before agent.RunTurn invokes OnCommitted
+	// (when FinishAgentRunWithMetrics updates agent_runs).
+	const cbName = "test_cancel_before_mvu_on_committed"
+	if err := db.Callback().Update().Before("gorm:update").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "agent_runs" {
+			cancel()
+		}
+	}); err != nil {
+		t.Fatalf("register gorm callback: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Callback().Update().Remove(cbName)
+	})
+
+	svc.SetRunFunc(fakeGenerateRunner(nil, nil, "Done.\n<updatevariable>hp - 1</updatevariable>"))
+	evCh, err := svc.Send(turnCtx, chatObj.ID, "go")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	for range evCh {
+	}
+
+	var msgs []model.Message
+	if err := db.Where("chat_id = ? AND role = ?", chatObj.ID, "assistant").Order("id DESC").Find(&msgs).Error; err != nil {
+		t.Fatalf("load assistant msgs: %v", err)
+	}
+	if len(msgs) == 0 {
+		t.Fatal("expected committed assistant message")
+	}
+	latest := msgs[0]
+	var extra map[string]map[string]any
+	if err := json.Unmarshal([]byte(latest.Extra), &extra); err != nil {
+		t.Fatalf("unmarshal extra %q: %v", latest.Extra, err)
+	}
+	if extra["mvu"]["status"] != "pending" || extra["mvu"]["content_hash"] != sha256Hex(string(latest.Content)) {
+		t.Fatalf("expected extra.mvu pending persisted despite cancelled parent ctx, got %+v", extra)
 	}
 }

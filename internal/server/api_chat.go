@@ -385,6 +385,30 @@ func equalUint64Ptr(a, b *uint64) bool {
 	return *a == *b
 }
 
+func preserveServerExtraMVU(existing, incoming model.LongText) (model.LongText, error) {
+	inMap := make(map[string]json.RawMessage)
+	if trimmed := bytes.TrimSpace([]byte(incoming)); len(trimmed) > 0 && trimmed[0] == '{' {
+		if err := json.Unmarshal(trimmed, &inMap); err != nil {
+			return "", err
+		}
+	}
+	delete(inMap, "mvu")
+
+	if trimmed := bytes.TrimSpace([]byte(existing)); len(trimmed) > 0 && trimmed[0] == '{' {
+		var exMap map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &exMap); err == nil {
+			if mvuRaw, hasMVU := exMap["mvu"]; hasMVU {
+				inMap["mvu"] = mvuRaw
+			}
+		}
+	}
+	encoded, err := json.Marshal(inMap)
+	if err != nil {
+		return "", err
+	}
+	return model.LongText(encoded), nil
+}
+
 func (s *Server) patchMessage(c *gin.Context) {
 	msgID, ok := parseUintParam(c, "id")
 	if !ok {
@@ -447,6 +471,15 @@ func (s *Server) patchMessage(c *gin.Context) {
 		return
 	}
 	before := string(prev.Content)
+
+	if hasExtra {
+		protectedExtra, pErr := preserveServerExtraMVU(prev.Extra, *extraPtr)
+		if pErr != nil {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, "extra 必须是合法 JSON 对象")
+			return
+		}
+		extraPtr = &protectedExtra
+	}
 
 	msg, err := s.store.UpdateMessageMeta(ctx, prev.ID, contentPtr, req.IsHidden, extraPtr)
 	if err != nil {
