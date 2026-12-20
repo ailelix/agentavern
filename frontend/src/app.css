@@ -159,3 +159,15 @@ textarea {
 	white-space: nowrap;
 	border: 0;
 }
+
+/* Support TavernHelper script-mounted streaming message UIs (mountStreamingMessages). */
+#chat .mes .mes_text.hidden\!,
+#chat .mes .TH-streaming.hidden\! {
+	display: none !important;
+}
+
+#chat .mes .mes_streaming iframe.w-full {
+	width: 100%;
+	border: none;
+	display: block;
+}

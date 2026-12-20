@@ -353,8 +353,90 @@
 		});
 	}
 
-	installFixedViewportAdapter();
-	installNestedFrames();
+	/*
+	 * Hidden card scripts (TavernHelper script iframes, where `scriptId` is set and
+	 * `floor` is undefined) expect jQuery `$` to query and create nodes against the
+	 * host page (`window.parent.document`) by default — e.g. `$('#chat > .mes')`,
+	 * `$('.mes[mesid=1]')`, or `$('<div>').attr('script_id', getScriptId()).appendTo('head')`
+	 * — while an explicit second context argument like `$('head > style', document)`
+	 * continues to target the script iframe's own document.
+	 */
+	function installScriptParentJQuery() {
+		if (!scriptId || typeof floor === 'number') return;
+		var origJQuery = window.jQuery || window.$;
+		if (typeof origJQuery !== 'function') return;
+		var parentDoc = null;
+		try {
+			if (window.parent && window.parent !== window) {
+				parentDoc = window.parent.document;
+			}
+		} catch (_) {
+			parentDoc = null;
+		}
+		if (!parentDoc) return;
+
+		function parentBoundJQuery(selector, context) {
+			if (arguments.length >= 2) {
+				return origJQuery(selector, context);
+			}
+			if (typeof selector === 'string') {
+				return origJQuery(selector, parentDoc);
+			}
+			return origJQuery(selector);
+		}
+
+		try {
+			Object.setPrototypeOf(parentBoundJQuery, origJQuery);
+		} catch (_) {}
+		Object.keys(origJQuery).forEach(function (k) {
+			try {
+				parentBoundJQuery[k] = origJQuery[k];
+			} catch (_) {}
+		});
+		parentBoundJQuery.fn = origJQuery.fn;
+		parentBoundJQuery.prototype = origJQuery.prototype;
+
+		['appendTo', 'prependTo', 'insertBefore', 'insertAfter', 'replaceAll'].forEach(
+			function (method) {
+				var origMethod = origJQuery.fn && origJQuery.fn[method];
+				if (typeof origMethod !== 'function') return;
+				origJQuery.fn[method] = function (target) {
+					if (typeof target === 'string') {
+						return origMethod.call(this, parentBoundJQuery(target));
+					}
+					return origMethod.call(this, target);
+				};
+			}
+		);
+
+		window.$ = parentBoundJQuery;
+		window.jQuery = parentBoundJQuery;
+
+		var cleaned = false;
+		function cleanupHostNodes() {
+			if (cleaned) return;
+			cleaned = true;
+			var scheduleCleanup =
+				window.parent && typeof window.parent.setTimeout === 'function'
+					? window.parent.setTimeout.bind(window.parent)
+					: setTimeout;
+			scheduleCleanup(function () {
+				try {
+					if (parentCompat && typeof parentCompat.cleanupScriptDom === 'function') {
+						parentCompat.cleanupScriptDom(scriptId);
+					}
+				} catch (_) {}
+			}, 0);
+		}
+		window.addEventListener('pagehide', cleanupHostNodes);
+		window.addEventListener('unload', cleanupHostNodes);
+	}
+
+	installScriptParentJQuery();
+	if (!scriptId || typeof floor === 'number') {
+		installFixedViewportAdapter();
+		installNestedFrames();
+	}
 
 	if (typeof parentCompat.createIframeBindings === 'function') {
 		var bindings = parentCompat.createIframeBindings({

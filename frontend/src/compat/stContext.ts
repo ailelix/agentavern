@@ -424,6 +424,10 @@ export interface IframeSTContextDeps {
 	executeSlashCommandsWithOptions?: (text: string) => Promise<SlashCommandResult>;
 	chatId?: number | string;
 	macros?: MacroRegistry;
+	stopGeneration?: () => boolean;
+	getChatMetadata?: () => Record<string, unknown>;
+	getExtensionSettings?: () => Record<string, unknown>;
+	getChatCompletionSettings?: () => STChatCompletionSettings;
 }
 
 /**
@@ -441,9 +445,12 @@ export function buildIframeSTContext(deps: IframeSTContextDeps) {
 			name: f.name,
 			is_user: f.role === 'user',
 			is_system: f.role === 'system',
+			is_hidden: Boolean(f.is_hidden),
 			mes: f.message,
 			swipe_id: f.swipe_id ?? 0,
 			swipes: f.swipes ?? [f.message],
+			swipe_info: f.swipes_info ? deepClone(f.swipes_info) : undefined,
+			extra: f.extra ? deepClone(f.extra) : {},
 			variables: f.swipes_data?.length ? deepClone(f.swipes_data) : [deepClone(f.data)]
 		})),
 		name1: cache.chatDetail?.display?.user_name ?? cache.chatDetail?.persona_name ?? 'User',
@@ -453,6 +460,13 @@ export function buildIframeSTContext(deps: IframeSTContextDeps) {
 		characters: cache.stCharacter ? [cache.stCharacter] : [],
 		characterId: cache.stCharacter ? '0' : undefined,
 		chatId,
+		getCurrentChatId: () => (chatId ? chatId : undefined),
+		chatMetadata: deps.getChatMetadata ? deps.getChatMetadata() : {},
+		extensionSettings: deps.getExtensionSettings ? deps.getExtensionSettings() : {},
+		chatCompletionSettings: deps.getChatCompletionSettings
+			? deps.getChatCompletionSettings()
+			: emptySettings(),
+		...(deps.stopGeneration ? { stopGeneration: deps.stopGeneration } : {}),
 		variables: {
 			local: createScopeVariables(cache, 'chat'),
 			global: createScopeVariables(cache, 'global')
@@ -723,6 +737,14 @@ export class TopSillyTavern {
 				err instanceof ApiError ? err.message : String(err)
 			);
 		}
+	}
+
+	getSharedState() {
+		return {
+			chatMetadata: this.chatMetadata,
+			extensionSettings: this.extensionSettings,
+			chatCompletionSettings: this.settings
+		};
 	}
 
 	private context() {

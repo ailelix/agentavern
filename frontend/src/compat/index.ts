@@ -5,6 +5,7 @@ import { applyDisplayMacros, applyTavernRegexFormat } from '../lib/display/regex
 import type { CompatGlobal, CompatInjectPrompt } from '../lib/display/compatLoader.ts';
 import type { RegexScript } from '../lib/types.ts';
 import { createAudioManager } from './audio.ts';
+import { createBuiltinBindings, createShowdownCompat } from './builtin.ts';
 import {
 	CompatSyncCache,
 	deepClone,
@@ -185,6 +186,8 @@ class CompatHostRuntime implements CompatGlobal {
 	private appLifecycleEmitted = false;
 	lastStubApis: string[] = [];
 	private readonly duringExtraAnalysis: ExtraAnalysisLock = { active: false };
+	private scriptInfoMap = new Map<string, string>();
+	private readonly showdownCompat = createShowdownCompat();
 
 	private registerMacroLikeEntry = (
 		regex: RegExp,
@@ -618,10 +621,41 @@ class CompatHostRuntime implements CompatGlobal {
 		}
 	}
 
+	cleanupScriptDom = (scriptId: string): void => {
+		if (!scriptId || typeof document === 'undefined') return;
+		try {
+			const nodes = document.querySelectorAll('[script_id]');
+			const affectedStreaming = new Set<Element>();
+			for (let i = 0; i < nodes.length; i++) {
+				const el = nodes[i];
+				if (el.getAttribute('script_id') !== scriptId) continue;
+				const streamingParent = el.closest?.('.mes_streaming');
+				if (streamingParent) affectedStreaming.add(streamingParent);
+				el.remove();
+			}
+			for (const container of affectedStreaming) {
+				if (container.childElementCount === 0) {
+					const mes = container.closest?.('.mes');
+					container.remove();
+					if (mes) {
+						const mesText = mes.querySelector('.mes_text');
+						mesText?.classList.remove('hidden!');
+						const thStreaming = mes.querySelector('.TH-streaming');
+						thStreaming?.classList.remove('hidden!');
+					}
+				}
+			}
+		} catch {
+			// Best-effort cleanup in non-DOM test environments.
+		}
+	};
+
 	unregisterIframe = (iframeId: string): void => {
 		if (!iframeId) return;
 		this.bus.clearOwner(iframeId);
 		this.iframeWindows.delete(iframeId);
+		this.scriptInfoMap.delete(iframeId);
+		this.cleanupScriptDom(iframeId);
 		if (this.scriptButtonsMap.has(iframeId)) {
 			this.scriptButtonsMap.delete(iframeId);
 			this.hooks.onScriptButtonsChange?.(iframeId, []);
@@ -1808,32 +1842,101 @@ class CompatHostRuntime implements CompatGlobal {
 			return baseBindings[name];
 		};
 
-		const SillyTavern = {
-			getContext: () =>
-				buildIframeSTContext({
-					cache: this.cache,
-					chatId: String(this.cache.chatId || ''),
-					substituteParams: this.substitudeMacros,
-					executeSlashCommandsWithOptions: async (text) => {
-						const result = emptySlashCommandResult();
-						try {
-							result.pipe = await triggerSlash(text);
-						} catch (err) {
-							result.isError = true;
-							result.errorMessage = err instanceof Error ? err.message : String(err);
-						}
-						return result;
-					},
-					eventSource: {
-						on: eventOn,
-						once: eventOnce,
-						off: eventRemoveListener,
-						removeListener: eventRemoveListener,
-						emit: eventEmit,
-						emitAndWait: eventEmitAndWait
+		const getSTContext = () => {
+			const shared = this.topST.getSharedState();
+			return buildIframeSTContext({
+				cache: this.cache,
+				chatId: String(this.cache.chatId || ''),
+				substituteParams: this.substitudeMacros,
+				stopGeneration: this.stopAllGeneration,
+				getChatMetadata: () => shared.chatMetadata,
+				getExtensionSettings: () => shared.extensionSettings,
+				getChatCompletionSettings: () => shared.chatCompletionSettings,
+				executeSlashCommandsWithOptions: async (text) => {
+					const result = emptySlashCommandResult();
+					try {
+						result.pipe = await triggerSlash(text);
+					} catch (err) {
+						result.isError = true;
+						result.errorMessage = err instanceof Error ? err.message : String(err);
 					}
-				})
+					return result;
+				},
+				eventSource: {
+					on: eventOn,
+					once: eventOnce,
+					off: eventRemoveListener,
+					removeListener: eventRemoveListener,
+					emit: eventEmit,
+					emitAndWait: eventEmitAndWait
+				}
+			});
 		};
+
+		const SillyTavern = new Proxy(
+			{ getContext: getSTContext } as Record<string, unknown>,
+			{
+				get(target, prop, receiver) {
+					if (prop === 'getContext') return target.getContext;
+					if (typeof prop === 'symbol') return Reflect.get(target, prop, receiver);
+					const ctx = getSTContext() as Record<string, unknown>;
+					if (prop in ctx) return ctx[prop];
+					return Reflect.get(target, prop, receiver);
+				},
+				has(target, prop) {
+					if (prop === 'getContext') return true;
+					if (typeof prop === 'symbol') return prop in target;
+					return prop in (getSTContext() as Record<string, unknown>);
+				},
+				ownKeys() {
+					return Array.from(
+						new Set(['getContext', ...Object.keys(getSTContext() as Record<string, unknown>)])
+					);
+				},
+				getOwnPropertyDescriptor(target, prop) {
+					if (prop === 'getContext') {
+						return { configurable: true, enumerable: true, value: target.getContext, writable: true };
+					}
+					if (typeof prop === 'symbol') return undefined;
+					const ctx = getSTContext() as Record<string, unknown>;
+					if (prop in ctx) {
+						return { configurable: true, enumerable: true, value: ctx[prop], writable: true };
+					}
+					return undefined;
+				}
+			}
+		);
+
+		const reloadIframe = (): void => {
+			try {
+				req.iframeWindow?.location?.reload();
+			} catch {
+				// Ignore reload errors in non-browser test harnesses.
+			}
+		};
+
+		const replaceScriptInfo = (info: string): void => {
+			this.scriptInfoMap.set(scriptKey, String(info ?? ''));
+		};
+
+		const builtin = createBuiltinBindings({
+			getCardName: () => this.getCardName(),
+			duringGenerating: () => this.duringExtraAnalysis.active,
+			saveSettings: () => this.cache.flushWrites(),
+			reloadChatWithoutEvents: async () => {
+				await this.refreshCache();
+			},
+			reloadAndRenderChatWithoutEvents: async () => {
+				await this.refreshCache();
+				await this.hooks.onRefreshChat?.();
+			},
+			getPromptCollection: () => {
+				const settings = this.topST.getSharedState().chatCompletionSettings;
+				return Array.isArray(settings?.prompts)
+					? (settings.prompts as unknown as Array<Record<string, unknown>>)
+					: [];
+			}
+		});
 
 		const baseBindings: Record<string, unknown> = {
 			...this.audioManager,
@@ -1942,6 +2045,10 @@ class CompatHostRuntime implements CompatGlobal {
 			appendInexistentScriptButtons,
 			getScriptName: () => scriptKey,
 			getScriptId: () => req.scriptId || ownerId,
+			reloadIframe,
+			replaceScriptInfo,
+			builtin,
+			showdown: this.showdownCompat,
 			SillyTavern,
 			Mvu,
 			EjsTemplate: this.ejsTemplate,

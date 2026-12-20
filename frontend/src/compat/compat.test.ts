@@ -2174,3 +2174,235 @@ describe('W4 11b: full Wave 3 wiring, 135/135 APIs, globals, macros, and CRUD co
 		}
 	});
 });
+
+describe('Vue runtime compat helpers (SillyTavern Proxy, builtin/showdown, reloadIframe, script parent jQuery)', () => {
+	it('proxies SillyTavern direct properties, exposes builtin/showdown/reloadIframe, and cleans up script_id DOM', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [
+			{ id: 501, role: 'assistant', content: 'Hello **world**', floor: 0 },
+			{ id: 502, role: 'user', content: 'Hi', floor: 1 }
+		]);
+		host.cache.chatId = 99;
+		host.cache.chatDetail = {
+			...(host.cache.chatDetail as Record<string, unknown>),
+			id: 99,
+			character_id: 7,
+			character_name: 'Alice',
+			persona_name: 'Bob',
+			display: { user_name: 'Bob', char_name: 'Alice' }
+		} as typeof host.cache.chatDetail;
+
+		let reloaded = 0;
+		const fakeWindow = {
+			location: {
+				reload: () => {
+					reloaded++;
+				}
+			}
+		} as unknown as Window;
+
+		const b = host.createIframeBindings({
+			iframeId: 'script-vue-1',
+			scriptId: 'script-vue-1',
+			scriptName: 'VueUI',
+			iframeWindow: fakeWindow
+		});
+
+		// 1. SillyTavern direct-property Proxy + getContext()
+		const st = b.SillyTavern as Record<string, unknown> & {
+			getContext: () => Record<string, unknown>;
+			getCurrentChatId: () => string | undefined;
+			chat: Array<{ mes: string }>;
+			name1: string;
+			name2: string;
+		};
+		assert.equal(st.getCurrentChatId(), '99');
+		assert.equal(st.chat.length, 2);
+		assert.equal(st.chat[0].mes, 'Hello **world**');
+		assert.equal(st.name1, 'Bob');
+		assert.equal(st.name2, 'Alice');
+		assert.equal('chat' in st, true);
+		assert.equal('getCurrentChatId' in st, true);
+		assert.equal((st.getContext().getCurrentChatId as () => string)(), '99');
+
+		// 2. reloadIframe, replaceScriptInfo, builtin, showdown
+		(b.reloadIframe as () => void)();
+		assert.equal(reloaded, 1);
+		assert.doesNotThrow(() => (b.replaceScriptInfo as (s: string) => void)('# Readme'));
+
+		const builtin = b.builtin as {
+			renderMarkdown: (md: string) => string;
+			uuidv4: () => string;
+			parseRegexFromString: (s: string) => RegExp | null;
+			duringGenerating: () => boolean;
+		};
+		const html = builtin.renderMarkdown('# Title\n\n**bold** and `<script>x</script>`');
+		assert.match(html, /<h1>Title<\/h1>/);
+		assert.match(html, /<strong>bold<\/strong>/);
+		assert.ok(!html.includes('<script>'));
+		assert.match(builtin.uuidv4(), /^[0-9a-f-]{36}$/i);
+		assert.equal(builtin.parseRegexFromString('/foo\\d+/gi')?.flags, 'gi');
+		assert.equal(builtin.parseRegexFromString('/[invalid/'), null);
+		assert.equal(builtin.duringGenerating(), false);
+
+		const showdown = b.showdown as {
+			Converter: new () => { makeHtml: (md: string) => string };
+		};
+		const conv = new showdown.Converter();
+		assert.match(conv.makeHtml('- one\n- two'), /<ul><li>one<\/li><li>two<\/li><\/ul>/);
+
+		// 3. cleanupScriptDom removes [script_id] nodes and restores .mes_text hidden!
+		const origDoc = globalThis.document;
+		let removedEl = false;
+		let removedContainer = false;
+		const removedClasses: string[] = [];
+		const fakeMesText = {
+			classList: {
+				remove: (c: string) => removedClasses.push(c)
+			}
+		};
+		const fakeMes = {
+			querySelector: (sel: string) => (sel === '.mes_text' ? fakeMesText : null)
+		};
+		const fakeContainer = {
+			childElementCount: 0,
+			closest: (sel: string) => (sel === '.mes' ? fakeMes : null),
+			remove: () => {
+				removedContainer = true;
+			}
+		};
+		const fakeMountedEl = {
+			getAttribute: (name: string) => (name === 'script_id' ? 'script-vue-1' : null),
+			closest: (sel: string) => (sel === '.mes_streaming' ? fakeContainer : null),
+			remove: () => {
+				removedEl = true;
+			}
+		};
+		globalThis.document = {
+			querySelectorAll: (sel: string) => (sel === '[script_id]' ? [fakeMountedEl] : [])
+		} as unknown as Document;
+		try {
+			host.unregisterIframe('script-vue-1');
+			assert.equal(removedEl, true);
+			assert.equal(removedContainer, true);
+			assert.deepEqual(removedClasses, ['hidden!']);
+		} finally {
+			globalThis.document = origDoc;
+		}
+	});
+
+	it('predefine.js binds $ to parent document only in hidden script iframes and schedules cleanup on pagehide', async () => {
+		const fs = await import('node:fs');
+		const path = await import('node:path');
+		const vm = await import('node:vm');
+		const predefineCode = fs.readFileSync(
+			path.resolve(process.cwd(), 'public/compat/predefine.js'),
+			'utf8'
+		);
+
+		function runPredefine(opts: { scriptId?: string; floor?: number }) {
+			const calls: Array<{ selector: unknown; context: unknown; argCount: number }> = [];
+			const appendToTargets: unknown[] = [];
+			const listeners = new Map<string, Array<() => void>>();
+			const cleanedIds: string[] = [];
+			const parentDoc = { __kind: 'parent-doc' };
+			const iframeDoc = {
+				__kind: 'iframe-doc',
+				readyState: 'complete',
+				documentElement: {},
+				getElementById: () => null
+			};
+
+			function fakeJQuery(selector: unknown, context?: unknown) {
+				calls.push({ selector, context, argCount: arguments.length });
+				const obj = {
+					__sel: selector,
+					__ctx: context,
+					appendTo: fakeJQuery.fn.appendTo
+				};
+				return obj;
+			}
+			fakeJQuery.fn = {
+				appendTo(target: unknown) {
+					appendToTargets.push(target);
+					return this;
+				}
+			};
+			fakeJQuery.customStatic = 42;
+
+			const parentWin = {
+				document: parentDoc,
+				setTimeout: (fn: () => void) => {
+					fn();
+					return 1;
+				},
+				AgenTavernCompat: {
+					createIframeBindings: () => ({ getScriptId: () => opts.scriptId ?? '' }),
+					cleanupScriptDom: (id: string) => cleanedIds.push(id)
+				}
+			};
+
+			const ctx: Record<string, unknown> = {
+				__AT_IFRAME_ID__: opts.scriptId ?? 'frame-1',
+				__AT_SCRIPT_ID__: opts.scriptId,
+				__AT_FLOOR__: opts.floor,
+				document: iframeDoc,
+				parent: parentWin,
+				jQuery: fakeJQuery,
+				$: fakeJQuery,
+				MutationObserver: class {
+					observe() {}
+				},
+				addEventListener: (ev: string, fn: () => void) => {
+					const list = listeners.get(ev) ?? [];
+					list.push(fn);
+					listeners.set(ev, list);
+				},
+				setTimeout: (fn: () => void) => {
+					fn();
+					return 1;
+				},
+				console
+			};
+			ctx.window = ctx;
+			ctx.globalThis = ctx;
+			vm.createContext(ctx);
+			vm.runInContext(predefineCode, ctx);
+			return { ctx, calls, appendToTargets, listeners, cleanedIds, parentDoc, iframeDoc };
+		}
+
+		// Hidden script iframe: $ queries parentDoc by default, honors explicit 2nd arg, resolves .appendTo('head') in parentDoc
+		const scriptEnv = runPredefine({ scriptId: 'script-42' });
+		const $s = scriptEnv.ctx.$ as ((sel: unknown, ctx?: unknown) => { appendTo: (t: unknown) => unknown }) & {
+			customStatic: number;
+		};
+		assert.equal($s.customStatic, 42);
+		$s('#chat > .mes');
+		$s('head > style', scriptEnv.iframeDoc);
+		const readyFn = () => {};
+		$s(readyFn);
+		$s('<div>').appendTo('head');
+
+		assert.equal(scriptEnv.calls[0].selector, '#chat > .mes');
+		assert.equal(scriptEnv.calls[0].context, scriptEnv.parentDoc);
+		assert.equal(scriptEnv.calls[1].selector, 'head > style');
+		assert.equal(scriptEnv.calls[1].context, scriptEnv.iframeDoc);
+		assert.equal(scriptEnv.calls[2].selector, readyFn);
+		assert.equal(scriptEnv.calls[2].argCount, 1);
+		assert.deepEqual(
+			(scriptEnv.appendToTargets[0] as { __sel: string; __ctx: unknown }).__ctx,
+			scriptEnv.parentDoc
+		);
+
+		// pagehide triggers parentCompat.cleanupScriptDom(scriptId)
+		for (const fn of scriptEnv.listeners.get('pagehide') ?? []) fn();
+		assert.deepEqual(scriptEnv.cleanedIds, ['script-42']);
+
+		// Floor message iframe: $ is NOT rebound to parentDoc
+		const floorEnv = runPredefine({ floor: 2 });
+		const $f = floorEnv.ctx.$ as (sel: unknown) => void;
+		$f('#app');
+		assert.equal(floorEnv.calls[0].selector, '#app');
+		assert.equal(floorEnv.calls[0].context, undefined);
+	});
+});
