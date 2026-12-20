@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ailelix/AgenTavern/internal/importer/st"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/server"
@@ -909,5 +910,407 @@ func TestCompatV4GenerateStreamAndSecurity(t *testing.T) {
 	errEvents := parseSSEStream(body)
 	if len(errEvents) != 1 || errEvents[0].Event != "error" {
 		t.Fatalf("expected single error SSE event, got %+v", errEvents)
+	}
+}
+
+func TestCompatV4PresetBidirectionalSync(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	// 1. POST /api/presets with ST raw_json and empty entries populates PresetEntry rows.
+	initialRaw := map[string]any{
+		"temperature": 0.85,
+		"extensions":  map[string]any{"keep": "yes", "nested": map[string]any{"flag": true}},
+		"prompts": []map[string]any{
+			{
+				"identifier":        "sys-1",
+				"name":              "System One",
+				"role":              "system",
+				"content":           "Hello <% getvar('x') %>",
+				"marker":            false,
+				"system_prompt":     true,
+				"custom_meta":       "preserve-me",
+				"injection_depth":   4,
+				"injection_order":   100,
+				"injection_trigger": []string{"normal"},
+				"forbid_overrides":  true,
+			},
+			{
+				"identifier": "chatHistory",
+				"name":       "Chat History",
+				"role":       "system",
+				"content":    "",
+				"marker":     true,
+			},
+			{
+				"identifier":         "post-1",
+				"name":               "Post One",
+				"role":               "user",
+				"content":            "After chat",
+				"marker":             false,
+				"injection_position": 1,
+			},
+		},
+		"prompt_order": []map[string]any{
+			{
+				"character_id": 100001,
+				"order": []map[string]any{
+					{"identifier": "sys-1", "enabled": true},
+					{"identifier": "chatHistory", "enabled": true},
+					{"identifier": "post-1", "enabled": false},
+				},
+			},
+			{
+				"character_id": 100000,
+				"order":        []map[string]any{{"identifier": "sys-1", "enabled": true}},
+			},
+		},
+	}
+
+	code, body := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/presets", map[string]any{
+		"name":     "SyncPreset",
+		"raw_json": initialRaw,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/presets: code=%d body=%s", code, body)
+	}
+	var created struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(body, &created)
+
+	entries, err := env.store.ListPresetEntries(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("ListPresetEntries: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries populated from raw_json, got %d", len(entries))
+	}
+	if entries[0].Identifier != "sys-1" || !entries[0].HasEJS || entries[0].Zone != "before" || !entries[0].Enabled ||
+		entries[0].InjectionDepth == nil || *entries[0].InjectionDepth != 4 ||
+		entries[0].InjectionOrder == nil || *entries[0].InjectionOrder != 100 ||
+		len(entries[0].InjectionTriggers) != 1 || entries[0].InjectionTriggers[0] != "normal" ||
+		!entries[0].ForbidOverrides {
+		t.Fatalf("unexpected sys-1 entry from raw_json: %+v", entries[0])
+	}
+	if entries[1].Identifier != "chatHistory" || !entries[1].Marker {
+		t.Fatalf("unexpected chatHistory entry: %+v", entries[1])
+	}
+	if entries[2].Identifier != "post-1" || entries[2].Zone != "after" || entries[2].Enabled {
+		t.Fatalf("unexpected post-1 entry: %+v", entries[2])
+	}
+
+	// 2. PATCH /api/presets/:id with updated raw_json atomically updates PresetEntry rows.
+	updatedRaw := map[string]any{
+		"temperature": 0.42,
+		"extensions":  map[string]any{"keep": "still-yes"},
+		"prompts": []map[string]any{
+			{"identifier": "sys-1", "name": "Sys Updated", "role": "system", "content": "Updated content", "system_prompt": true, "custom_meta": "keep-meta"},
+			{"identifier": "chatHistory", "name": "Chat History", "role": "system", "marker": true},
+			{"identifier": "post-1", "name": "Post One", "role": "user", "content": "After updated", "injection_position": 1},
+		},
+		"prompt_order": []map[string]any{
+			{
+				"character_id": 100001,
+				"order": []map[string]any{
+					{"identifier": "sys-1", "enabled": false},
+					{"identifier": "chatHistory", "enabled": true},
+					{"identifier": "post-1", "enabled": true},
+				},
+			},
+		},
+	}
+	presetURL := env.ts.URL + "/api/presets/" + strconv.FormatUint(created.ID, 10)
+	code, body = doJSON(t, env.client, http.MethodPatch, presetURL, map[string]any{"raw_json": updatedRaw})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH /api/presets/:id: code=%d body=%s", code, body)
+	}
+	entries, err = env.store.ListPresetEntries(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("ListPresetEntries after PATCH raw_json: %v", err)
+	}
+	if len(entries) != 3 || entries[0].Name != "Sys Updated" || entries[0].Content != "Updated content" || entries[0].Enabled || !entries[2].Enabled {
+		t.Fatalf("entries not synced from PATCH raw_json: %+v", entries)
+	}
+
+	// 3. UI POST /api/presets/:id/entries syncs back into Preset.RawJSON.
+	code, body = doJSON(t, env.client, http.MethodPost, presetURL+"/entries", map[string]any{
+		"identifier":    "ui-new",
+		"name":          "UI Added",
+		"content":       "Added via UI",
+		"enabled":       true,
+		"zone":          "after",
+		"original_role": "system",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST entry: code=%d body=%s", code, body)
+	}
+	var uiEntry struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(body, &uiEntry)
+
+	// 4. UI PATCH /api/preset-entries/:id updates name/content/enabled in Preset.RawJSON while preserving unknown fields & extensions.
+	code, body = doJSON(t, env.client, http.MethodPatch, env.ts.URL+"/api/preset-entries/"+strconv.FormatUint(entries[0].ID, 10), map[string]any{
+		"name":    "Sys UI Edited",
+		"content": "UI edited body",
+		"enabled": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH entry: code=%d body=%s", code, body)
+	}
+
+	// 5. UI reorder moves post-1 (which had injection_position: 1) into "before" zone and verifies round-trip.
+	code, body = doJSON(t, env.client, http.MethodPut, presetURL+"/order", map[string]any{
+		"entries": []map[string]any{
+			{"id": entries[2].ID, "zone": "before"},
+			{"id": entries[0].ID, "zone": "before"},
+			{"id": entries[1].ID, "zone": "before"},
+			{"id": uiEntry.ID, "zone": "after"},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT preset order: code=%d body=%s", code, body)
+	}
+
+	// Verify RawJSON preserved top-level settings, extensions, unknown prompt fields, and round-trips through st.ParsePreset.
+	reloaded, err := env.store.GetPreset(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetPreset: %v", err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal([]byte(reloaded.RawJSON), &rawMap); err != nil {
+		t.Fatalf("unmarshal reloaded RawJSON: %v", err)
+	}
+	if temp, _ := rawMap["temperature"].(float64); temp != 0.42 {
+		t.Fatalf("expected temperature 0.42 preserved, got %v", rawMap["temperature"])
+	}
+	if exts, _ := rawMap["extensions"].(map[string]any); exts["keep"] != "still-yes" {
+		t.Fatalf("expected extensions.keep preserved, got %v", rawMap["extensions"])
+	}
+	if !strings.Contains(string(reloaded.RawJSON), `"custom_meta":"keep-meta"`) || !strings.Contains(string(reloaded.RawJSON), `"system_prompt":true`) {
+		t.Fatalf("expected unknown ST prompt fields preserved, got %s", reloaded.RawJSON)
+	}
+	rt, err := st.ParsePreset([]byte(reloaded.RawJSON))
+	if err != nil {
+		t.Fatalf("st.ParsePreset round-trip failed: %v (raw=%s)", err, reloaded.RawJSON)
+	}
+	if len(rt.Entries) != 4 {
+		t.Fatalf("expected 4 round-tripped entries, got %d", len(rt.Entries))
+	}
+	if rt.Entries[0].Identifier != "post-1" || rt.Entries[0].Zone != "before" || !rt.Entries[0].Enabled {
+		t.Fatalf("unexpected rt[0]: %+v", rt.Entries[0])
+	}
+	if rt.Entries[1].Identifier != "sys-1" || rt.Entries[1].Zone != "before" || rt.Entries[1].Name != "Sys UI Edited" || rt.Entries[1].Content != "UI edited body" || !rt.Entries[1].Enabled {
+		t.Fatalf("unexpected rt[1]: %+v", rt.Entries[1])
+	}
+	if rt.Entries[2].Identifier != "chatHistory" || !rt.Entries[2].Marker {
+		t.Fatalf("unexpected rt[2]: %+v", rt.Entries[2])
+	}
+	if rt.Entries[3].Identifier != "ui-new" || rt.Entries[3].Zone != "after" || rt.Entries[3].Content != "Added via UI" {
+		t.Fatalf("unexpected rt[3]: %+v", rt.Entries[3])
+	}
+
+	// 6. UI DELETE removes entry from Preset.RawJSON prompts[] and prompt_order.
+	code, body = doJSON(t, env.client, http.MethodDelete, env.ts.URL+"/api/preset-entries/"+strconv.FormatUint(uiEntry.ID, 10), nil)
+	if code != http.StatusOK {
+		t.Fatalf("DELETE entry: code=%d body=%s", code, body)
+	}
+	afterDel, err := env.store.GetPreset(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetPreset after delete: %v", err)
+	}
+	if strings.Contains(string(afterDel.RawJSON), "ui-new") {
+		t.Fatalf("expected deleted entry removed from RawJSON, got %s", afterDel.RawJSON)
+	}
+	rtDel, err := st.ParsePreset([]byte(afterDel.RawJSON))
+	if err != nil || len(rtDel.Entries) != 3 {
+		t.Fatalf("expected 3 entries after delete round-trip, got len=%d err=%v", len(rtDel.Entries), err)
+	}
+
+	// 7. PATCH raw_json to null clears RawJSON without wiping entries.
+	code, body = doJSON(t, env.client, http.MethodPatch, presetURL, map[string]any{"raw_json": nil})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH raw_json null: code=%d body=%s", code, body)
+	}
+	afterNull, _ := env.store.GetPreset(ctx, created.ID)
+	if afterNull.RawJSON != "" {
+		t.Fatalf("expected cleared RawJSON, got %q", afterNull.RawJSON)
+	}
+	entriesAfterNull, _ := env.store.ListPresetEntries(ctx, created.ID)
+	if len(entriesAfterNull) != 3 {
+		t.Fatalf("expected 3 entries preserved after clearing raw_json, got %d", len(entriesAfterNull))
+	}
+
+	// 8. Concurrent duplicate POST /api/presets allows at most one 201 and returns 409 for the rest.
+	const workers = 4
+	results := make(chan int, workers)
+	for range workers {
+		go func() {
+			c, _ := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/presets", map[string]any{"name": "RacePreset"})
+			results <- c
+		}()
+	}
+	createdCount := 0
+	conflictCount := 0
+	for range workers {
+		c := <-results
+		switch c {
+		case http.StatusCreated:
+			createdCount++
+		case http.StatusConflict:
+			conflictCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("expected exactly 1 created preset in race, got created=%d conflict=%d", createdCount, conflictCount)
+	}
+}
+
+func TestCompatV4BootstrapDeepSanitization(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+	charID, chatID, _ := seedCompatCharacterAndChat(t, env)
+
+	// Persona with embedded secret URL in description and secret query/fragment in avatar path.
+	persona := &model.Persona{
+		Name:        "Spy",
+		Description: "Avatar: <img src=\"//puser:ppass@cdn.example.com/p.png?token=ptok&v=1#access_token=pfrag\"> and https://u:p@api.example.com/x?api_key=pkey.",
+		AvatarPath:  "avatars/spy.png?api_key=avatarleak#access_token=avatarfrag",
+	}
+	if err := env.store.CreatePersona(ctx, persona); err != nil {
+		t.Fatalf("CreatePersona: %v", err)
+	}
+
+	// Character script with embedded URLs in name, content, and buttons.
+	if err := env.store.ReplaceCardScripts(ctx, charID, []model.CardScript{
+		{
+			Name:    "Script //cuser:cpass@host.example.com/n?key=cname",
+			Content: "const u='wss://wuser:wpass@ws.example.com/s?token=wtok&room=1#sig=wsig'; const p='//proto:secret@relay.example.com/r?next=https://ok.example&api_key=pleak';",
+			Enabled: true,
+			Buttons: json.RawMessage(`[{"name":"Open","url":"https://buser:bpass@btn.example.com/?token=btok#access_token=bfrag","api_key":"btnsecret"}]`),
+		},
+	}); err != nil {
+		t.Fatalf("ReplaceCardScripts: %v", err)
+	}
+
+	// Preset with embedded URLs, fragments, sensitive keys, benign keys, and preset script with secrets.
+	preset := &model.Preset{
+		Name: "DeepSanitizePreset",
+		Kind: "writing",
+		RawJSON: model.LongText(`{
+			"key": "exact-key-secret",
+			"token": "exact-token-secret",
+			"service_key": "svc-key-secret",
+			"bot_token": "bot-tok-secret",
+			"myApiKey": "camel-apikey-secret",
+			"db_secret": "db-secret-val",
+			"custom_password": "pw-secret-val",
+			"proxyAuthorization": "auth-secret-val",
+			"serviceBearer": "bearer-secret-val",
+			"userCredential": "cred-secret-val",
+			"hotkey": "Ctrl+Enter",
+			"max_tokens": 2048,
+			"token_budget": 4096,
+			"prompt_tokens": 120,
+			"completion_tokens": 80,
+			"keysecondary": ["foo"],
+			"keys": ["bar"],
+			"primary_key": "main-entry",
+			"prompt_note": "See https://usr:pwd@note.example.com/a?api_key=nleak&ok=1#access_token=nfrag and [link](https://example.org/cb#/oauth?token=mleak&state=ok) and //rel:pw@cdn.example.org/js?secret=rleak.",
+			"extensions": {
+				"tavern_helper": {
+					"scripts": [
+						{
+							"id": "ps-sec",
+							"name": "PresetSec",
+							"content": "fetch('https://suser:spass@scr.example.com/v1?api_key=scleak&ok=1#id_token=scfrag')",
+							"enabled": true,
+							"api_key": "script-obj-secret"
+						}
+					]
+				}
+			}
+		}`),
+	}
+	if err := env.store.CreatePreset(ctx, preset, nil, nil); err != nil {
+		t.Fatalf("CreatePreset: %v", err)
+	}
+	prov := &model.Provider{Name: "p3", Source: model.SourceCustomOpenAIChat, BaseURL: "https://example.com"}
+	if err := env.store.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
+	}
+	prof := &model.ModelProfile{Name: "DeepWrite", ProviderID: prov.ID, ModelID: "m1", PresetID: &preset.ID}
+	if err := env.store.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := env.store.UpdateChat(ctx, chatID, store.ChatPatch{ProfileID: &prof.ID}); err != nil {
+		t.Fatalf("UpdateChat: %v", err)
+	}
+
+	code, body := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/chats/"+strconv.FormatUint(chatID, 10)+"/compat-bootstrap", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET compat-bootstrap: code=%d body=%s", code, body)
+	}
+	bodyStr := string(body)
+
+	mustRedact := []string{
+		"puser:ppass@", "token=ptok", "pfrag", "u:p@", "pkey", "avatarleak", "avatarfrag",
+		"cuser:cpass@", "cname", "wuser:wpass@", "wtok", "wsig", "proto:secret@", "pleak",
+		"buser:bpass@", "btok", "bfrag", "btnsecret",
+		"exact-key-secret", "exact-token-secret", "svc-key-secret", "bot-tok-secret",
+		"camel-apikey-secret", "db-secret-val", "pw-secret-val", "auth-secret-val",
+		"bearer-secret-val", "cred-secret-val",
+		"usr:pwd@", "nleak", "nfrag", "mleak", "rel:pw@", "rleak",
+		"suser:spass@", "scleak", "scfrag", "script-obj-secret",
+	}
+	for _, secret := range mustRedact {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("compat-bootstrap leaked %q in body: %s", secret, bodyStr)
+		}
+	}
+
+	mustKeep := []string{
+		`"hotkey":"Ctrl+Enter"`,
+		`"max_tokens":2048`,
+		`"token_budget":4096`,
+		`"prompt_tokens":120`,
+		`"completion_tokens":80`,
+		`"keysecondary":["foo"]`,
+		`"keys":["bar"]`,
+		`"primary_key":"main-entry"`,
+		`#/oauth?state=ok`,
+		`room=1`,
+		`next=https%3A%2F%2Fok.example`,
+		`ok=1`,
+	}
+	for _, want := range mustKeep {
+		if !strings.Contains(bodyStr, want) {
+			t.Fatalf("compat-bootstrap unexpectedly stripped benign content %s; body: %s", want, bodyStr)
+		}
+	}
+
+	var boot struct {
+		Personas []struct {
+			Description string `json:"description"`
+			AvatarURL   string `json:"avatar_url"`
+		} `json:"personas"`
+		ScriptTrees struct {
+			Character []struct {
+				Content string `json:"content"`
+			} `json:"character"`
+			Preset []struct {
+				Content string `json:"content"`
+			} `json:"preset"`
+		} `json:"script_trees"`
+	}
+	if err := json.Unmarshal(body, &boot); err != nil {
+		t.Fatalf("unmarshal bootstrap: %v", err)
+	}
+	if len(boot.ScriptTrees.Preset) != 1 || boot.ScriptTrees.Preset[0].Content != "fetch('https://scr.example.com/v1?ok=1')" {
+		t.Fatalf("unexpected sanitized preset script content: %+v", boot.ScriptTrees.Preset)
+	}
+	if len(boot.Personas) != 1 || boot.Personas[0].AvatarURL != "/api/assets/avatars/spy.png" {
+		t.Fatalf("unexpected sanitized persona avatar: %+v", boot.Personas)
 	}
 }

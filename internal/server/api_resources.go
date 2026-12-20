@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/ailelix/AgenTavern/internal/importer"
+	"github.com/ailelix/AgenTavern/internal/importer/st"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/store"
@@ -591,7 +594,7 @@ func (s *Server) patchPresetEntry(c *gin.Context) {
 		entry.Content = *req.Content
 		entry.HasEJS = importer.HasEJS(*req.Content)
 	}
-	if err := s.store.UpdatePresetEntry(ctx, entry); err != nil {
+	if err := s.store.UpdatePresetEntryAndSync(ctx, entry, syncEntriesToRawJSON); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
@@ -630,22 +633,6 @@ func (s *Server) createPresetEntry(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	if _, err := s.store.GetPreset(ctx, presetID); err != nil {
-		s.mapAndWriteErr(c, err)
-		return
-	}
-	existing, err := s.store.ListPresetEntries(ctx, presetID)
-	if err != nil {
-		s.mapAndWriteErr(c, err)
-		return
-	}
-	nextOrder := 0
-	for _, e := range existing {
-		if e.Order >= nextOrder {
-			nextOrder = e.Order + 1
-		}
-	}
-
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -661,12 +648,11 @@ func (s *Server) createPresetEntry(c *gin.Context) {
 		Content:      req.Content,
 		Enabled:      enabled,
 		Marker:       false,
-		Order:        nextOrder,
 		Zone:         zone,
 		OriginalRole: role,
 		HasEJS:       importer.HasEJS(req.Content),
 	}
-	if err := s.store.CreatePresetEntry(ctx, entry); err != nil {
+	if err := s.store.CreatePresetEntryAndSync(ctx, entry, syncEntriesToRawJSON); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
@@ -688,7 +674,7 @@ func (s *Server) deletePresetEntry(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "标记条目不能删除")
 		return
 	}
-	if err := s.store.DeletePresetEntry(ctx, id); err != nil {
+	if err := s.store.DeletePresetEntryAndSync(ctx, id, entry.PresetID, syncEntriesToRawJSON); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
@@ -718,7 +704,7 @@ func (s *Server) putPresetOrder(c *gin.Context) {
 		}
 	}
 	ctx := c.Request.Context()
-	if err := s.store.ReorderPresetEntries(ctx, presetID, req.Entries); err != nil {
+	if err := s.store.ReorderPresetEntriesAndSync(ctx, presetID, req.Entries, syncEntriesToRawJSON); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
@@ -829,50 +815,49 @@ func (s *Server) createPreset(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	if existing, err := s.store.FindWritingPresetByName(ctx, name); err == nil && existing != nil {
-		writeErr(c, http.StatusConflict, CodeConflict, "同名写作预设已存在")
-		return
-	} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		s.mapAndWriteErr(c, err)
-		return
-	}
-
-	entries := make([]model.PresetEntry, len(req.Entries))
-	for i, in := range req.Entries {
-		zone := strings.TrimSpace(in.Zone)
-		if zone == "" {
-			zone = "before"
+	var entries []model.PresetEntry
+	if len(req.Entries) > 0 {
+		entries = make([]model.PresetEntry, len(req.Entries))
+		for i, in := range req.Entries {
+			zone := strings.TrimSpace(in.Zone)
+			if zone == "" {
+				zone = "before"
+			}
+			if zone != "before" && zone != "after" {
+				writeErr(c, http.StatusBadRequest, CodeBadRequest, "zone 只能为 before 或 after")
+				return
+			}
+			enabled := true
+			if in.Enabled != nil {
+				enabled = *in.Enabled
+			}
+			order := i
+			if in.Order != nil {
+				order = *in.Order
+			}
+			role := strings.TrimSpace(in.OriginalRole)
+			if role == "" {
+				role = "system"
+			}
+			entries[i] = model.PresetEntry{
+				Identifier:        strings.TrimSpace(in.Identifier),
+				Name:              strings.TrimSpace(in.Name),
+				Content:           in.Content,
+				Enabled:           enabled,
+				Marker:            in.Marker,
+				Order:             order,
+				Zone:              zone,
+				OriginalRole:      role,
+				HasEJS:            importer.HasEJS(in.Content),
+				InjectionDepth:    in.InjectionDepth,
+				InjectionOrder:    in.InjectionOrder,
+				InjectionTriggers: in.InjectionTriggers,
+				ForbidOverrides:   in.ForbidOverrides,
+			}
 		}
-		if zone != "before" && zone != "after" {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, "zone 只能为 before 或 after")
-			return
-		}
-		enabled := true
-		if in.Enabled != nil {
-			enabled = *in.Enabled
-		}
-		order := i
-		if in.Order != nil {
-			order = *in.Order
-		}
-		role := strings.TrimSpace(in.OriginalRole)
-		if role == "" {
-			role = "system"
-		}
-		entries[i] = model.PresetEntry{
-			Identifier:        strings.TrimSpace(in.Identifier),
-			Name:              strings.TrimSpace(in.Name),
-			Content:           in.Content,
-			Enabled:           enabled,
-			Marker:            in.Marker,
-			Order:             order,
-			Zone:              zone,
-			OriginalRole:      role,
-			HasEJS:            importer.HasEJS(in.Content),
-			InjectionDepth:    in.InjectionDepth,
-			InjectionOrder:    in.InjectionOrder,
-			InjectionTriggers: in.InjectionTriggers,
-			ForbidOverrides:   in.ForbidOverrides,
+	} else if len(rawJSON) > 0 {
+		if parsed, ok := parsePresetEntriesFromRaw([]byte(rawJSON)); ok {
+			entries = parsed
 		}
 	}
 
@@ -882,7 +867,11 @@ func (s *Server) createPreset(c *gin.Context) {
 		Builtin: false,
 		RawJSON: rawJSON,
 	}
-	if err := s.store.CreatePreset(ctx, p, entries, nil); err != nil {
+	if err := s.store.CreateWritingPreset(ctx, p, entries, nil); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(c, http.StatusConflict, CodeConflict, "同名写作预设已存在")
+			return
+		}
 		s.mapAndWriteErr(c, err)
 		return
 	}
@@ -938,6 +927,17 @@ func (s *Server) patchPreset(c *gin.Context) {
 		return
 	}
 
+	var rawJSON model.LongText
+	if hasRawJSON {
+		if trimmed := bytes.TrimSpace(req.RawJSON); len(trimmed) > 0 && string(trimmed) != "null" {
+			if !json.Valid(trimmed) {
+				writeErr(c, http.StatusBadRequest, CodeBadRequest, "raw_json 不是合法 JSON")
+				return
+			}
+			rawJSON = model.LongText(trimmed)
+		}
+	}
+
 	if req.Name != nil {
 		trimmedName := strings.TrimSpace(*req.Name)
 		if trimmedName == "" {
@@ -960,15 +960,17 @@ func (s *Server) patchPreset(c *gin.Context) {
 	}
 
 	if hasRawJSON {
-		var rawJSON model.LongText
-		if trimmed := bytes.TrimSpace(req.RawJSON); len(trimmed) > 0 && string(trimmed) != "null" {
-			if !json.Valid(trimmed) {
-				writeErr(c, http.StatusBadRequest, CodeBadRequest, "raw_json 不是合法 JSON")
+		if len(rawJSON) > 0 {
+			if parsedEntries, ok := parsePresetEntriesFromRaw([]byte(rawJSON)); ok {
+				if err := s.store.UpdatePresetRawAndEntries(ctx, id, rawJSON, parsedEntries); err != nil {
+					s.mapAndWriteErr(c, err)
+					return
+				}
+			} else if err := s.store.UpdatePresetRaw(ctx, id, rawJSON); err != nil {
+				s.mapAndWriteErr(c, err)
 				return
 			}
-			rawJSON = model.LongText(trimmed)
-		}
-		if err := s.store.UpdatePresetRaw(ctx, id, rawJSON); err != nil {
+		} else if err := s.store.UpdatePresetRaw(ctx, id, rawJSON); err != nil {
 			s.mapAndWriteErr(c, err)
 			return
 		}
@@ -998,6 +1000,210 @@ func (s *Server) patchPreset(c *gin.Context) {
 		UpdatedAt:    updated.UpdatedAt,
 		Report:       updated.Report,
 	})
+}
+
+func parsePresetEntriesFromRaw(raw []byte) ([]model.PresetEntry, bool) {
+	parsed, err := st.ParsePreset(raw)
+	if err != nil {
+		return nil, false
+	}
+	out := make([]model.PresetEntry, len(parsed.Entries))
+	for i, e := range parsed.Entries {
+		out[i] = model.PresetEntry{
+			Identifier:        e.Identifier,
+			Name:              e.Name,
+			Content:           e.Content,
+			Enabled:           e.Enabled,
+			Marker:            e.Marker,
+			Order:             e.Order,
+			Zone:              e.Zone,
+			OriginalRole:      e.OriginalRole,
+			HasEJS:            importer.HasEJS(e.Content),
+			InjectionDepth:    e.InjectionDepth,
+			InjectionOrder:    e.InjectionOrder,
+			InjectionTriggers: e.InjectionTriggers,
+			ForbidOverrides:   e.ForbidOverrides,
+		}
+	}
+	return out, true
+}
+
+func syncEntriesToRawJSON(rawJSON model.LongText, entries []model.PresetEntry) (model.LongText, error) {
+	root := make(map[string]any)
+	if trimmed := bytes.TrimSpace([]byte(rawJSON)); len(trimmed) > 0 && string(trimmed) != "null" {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err == nil {
+			if obj, ok := decoded.(map[string]any); ok {
+				root = obj
+			}
+		}
+	}
+
+	existingPrompts := make(map[string]map[string]any)
+	if rawPrompts, ok := root["prompts"].([]any); ok {
+		for _, item := range rawPrompts {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			ident, _ := m["identifier"].(string)
+			if ident != "" {
+				existingPrompts[ident] = m
+			}
+		}
+	}
+
+	var beforeEntries []model.PresetEntry
+	var chatHistoryEntry *model.PresetEntry
+	var afterEntries []model.PresetEntry
+	for i := range entries {
+		e := entries[i]
+		if e.Identifier == "chatHistory" {
+			if chatHistoryEntry == nil {
+				cp := e
+				chatHistoryEntry = &cp
+			}
+			continue
+		}
+		if e.Zone == "after" {
+			afterEntries = append(afterEntries, e)
+		} else {
+			beforeEntries = append(beforeEntries, e)
+		}
+	}
+
+	ordered := make([]model.PresetEntry, 0, len(entries)+1)
+	ordered = append(ordered, beforeEntries...)
+	if chatHistoryEntry != nil {
+		ordered = append(ordered, *chatHistoryEntry)
+	} else if len(afterEntries) > 0 {
+		ordered = append(ordered, model.PresetEntry{
+			Identifier:   "chatHistory",
+			Name:         "Chat History",
+			Enabled:      true,
+			Marker:       true,
+			Zone:         "before",
+			OriginalRole: "system",
+		})
+	}
+	ordered = append(ordered, afterEntries...)
+
+	prompts := make([]map[string]any, 0, len(ordered))
+	orderItems := make([]map[string]any, 0, len(ordered))
+	for _, e := range ordered {
+		ident := e.Identifier
+		if ident == "" {
+			ident = fmt.Sprintf("entry-%d", e.ID)
+		}
+		var pObj map[string]any
+		if orig, ok := existingPrompts[ident]; ok {
+			pObj = maps.Clone(orig)
+		} else {
+			pObj = make(map[string]any)
+		}
+		pObj["identifier"] = ident
+		pObj["name"] = e.Name
+		role := e.OriginalRole
+		if role == "" {
+			role = "system"
+		}
+		pObj["role"] = role
+		pObj["marker"] = e.Marker
+		if e.Marker {
+			pObj["content"] = ""
+		} else {
+			pObj["content"] = e.Content
+		}
+		pObj["enabled"] = e.Enabled
+
+		if e.Zone != "after" && isInjectionPosOne(pObj["injection_position"]) {
+			pObj["injection_position"] = 0
+		}
+		if e.InjectionDepth != nil {
+			pObj["injection_depth"] = *e.InjectionDepth
+		} else {
+			delete(pObj, "injection_depth")
+		}
+		if e.InjectionOrder != nil {
+			pObj["injection_order"] = *e.InjectionOrder
+		} else {
+			delete(pObj, "injection_order")
+		}
+		if len(e.InjectionTriggers) > 0 {
+			pObj["injection_trigger"] = e.InjectionTriggers
+		} else {
+			delete(pObj, "injection_trigger")
+		}
+		if e.ForbidOverrides {
+			pObj["forbid_overrides"] = true
+		} else if _, has := pObj["forbid_overrides"]; has {
+			pObj["forbid_overrides"] = false
+		}
+
+		prompts = append(prompts, pObj)
+		orderItems = append(orderItems, map[string]any{
+			"identifier": ident,
+			"enabled":    e.Enabled,
+		})
+	}
+
+	root["prompts"] = prompts
+
+	var promptOrders []any
+	if existingOrders, ok := root["prompt_order"].([]any); ok {
+		promptOrders = existingOrders
+	}
+	found100001 := false
+	for _, item := range promptOrders {
+		po, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if isSTCharacterID100001(po["character_id"]) {
+			po["order"] = orderItems
+			found100001 = true
+			break
+		}
+	}
+	if !found100001 {
+		promptOrders = append(promptOrders, map[string]any{
+			"character_id": 100001,
+			"order":        orderItems,
+		})
+	}
+	root["prompt_order"] = promptOrders
+
+	b, err := json.Marshal(root)
+	if err != nil {
+		return "", err
+	}
+	return model.LongText(b), nil
+}
+
+func isSTCharacterID100001(v any) bool {
+	return jsonInt64Equal(v, 100001)
+}
+
+func isInjectionPosOne(v any) bool {
+	return jsonInt64Equal(v, 1)
+}
+
+func jsonInt64Equal(v any, target int64) bool {
+	switch x := v.(type) {
+	case json.Number:
+		n, err := x.Int64()
+		return err == nil && n == target
+	case float64:
+		return int64(x) == target
+	case int64:
+		return x == target
+	case int:
+		return int64(x) == target
+	default:
+		return false
+	}
 }
 
 type regexScriptDTO struct {

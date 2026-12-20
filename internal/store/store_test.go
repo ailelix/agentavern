@@ -284,6 +284,50 @@ func TestProviderKeyURLBinding(t *testing.T) {
 	}
 }
 
+func TestProviderViewBaseURLSanitization(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"clean", "https://api.example.com/v1", "https://api.example.com/v1"},
+		{"userinfo_and_query", "https://user:pass@api.example.com/v1?api_key=leak&token=leak2&region=us", "https://api.example.com/v1?region=us"},
+		{"fragment_kv", "https://api.example.com/v1#access_token=secret&mode=fast", "https://api.example.com/v1#mode=fast"},
+		{"fragment_route_query", "https://api.example.com/app#/cb?token=secret&ok=1", "https://api.example.com/app#/cb?ok=1"},
+		{"fragment_only_secret", "https://api.example.com/v1#access_token=secret", "https://api.example.com/v1"},
+		{"protocol_relative", "//user:pass@relay.example.com/v1?key=secret&ok=1#id_token=tok", "//relay.example.com/v1?ok=1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &model.Provider{
+				Name:    tc.name,
+				Source:  model.SourceCustomOpenAIChat,
+				BaseURL: tc.raw,
+			}
+			if err := s.CreateProvider(ctx, p); err != nil {
+				t.Fatalf("CreateProvider: %v", err)
+			}
+			view, err := s.GetProvider(ctx, p.ID)
+			if err != nil {
+				t.Fatalf("GetProvider: %v", err)
+			}
+			if view.BaseURL != tc.want {
+				t.Fatalf("ProviderView.BaseURL = %q, want %q", view.BaseURL, tc.want)
+			}
+			rawProv, err := s.ProviderWithKey(ctx, p.ID)
+			if err != nil {
+				t.Fatalf("ProviderWithKey: %v", err)
+			}
+			if rawProv.BaseURL != tc.raw {
+				t.Fatalf("expected ProviderWithKey to preserve raw BaseURL %q, got %q", tc.raw, rawProv.BaseURL)
+			}
+		})
+	}
+}
+
 func TestDeleteCharacterCascade(t *testing.T) {
 	ctx := context.Background()
 	s, db := openTestStore(t)
