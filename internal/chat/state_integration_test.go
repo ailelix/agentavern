@@ -830,3 +830,165 @@ func TestResolvePendingMVUSkipsAlreadyApplied(t *testing.T) {
 		t.Fatalf("expected extra %s preserved, got %s", appliedExtra, got.Extra)
 	}
 }
+
+func setupERACardForRuntime(t *testing.T, ctx context.Context) (*Service, *store.Store, *model.Chat) {
+	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "era_chat.db")
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	st := store.New(db)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	im := importer.New(st, nil, log)
+	raw, err := os.ReadFile(filepath.Join("..", "importer", "testdata", "era_sample.json"))
+	if err != nil {
+		t.Fatalf("read era_sample.json: %v", err)
+	}
+	res, err := im.ImportFile(ctx, "era_sample.json", raw)
+	if err != nil {
+		t.Fatalf("ImportFile: %v", err)
+	}
+	prov := &model.Provider{Name: "Fake", Source: "custom_openai_completions", BaseURL: "http://example.invalid"}
+	if err := st.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
+	}
+	prof := &model.ModelProfile{Name: "Main", ProviderID: prov.ID, ModelID: "gpt-main"}
+	if err := st.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
+		t.Fatalf("PutSetting: %v", err)
+	}
+	svc := New(st, log)
+	chatObj, err := svc.CreateChat(ctx, res.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	return svc, st, chatObj
+}
+
+func TestERAReplyAppliedWithoutStatePatch(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatObj := setupERACardForRuntime(t, ctx)
+
+	var calls int
+	svc.run = func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		calls++
+		ch := make(chan llm.Event, 4)
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventText, Step: 1, Text: "好的\n<VariableEdit>{\"player\":{\"hp\":\"-=10\"}}</VariableEdit>"}
+			ch <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false}
+			ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return ch, nil
+	}
+
+	ev, err := svc.Send(ctx, chatObj.ID, "攻击")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	m, err := drainChatEvents(t, ev)
+	if err != nil || m == nil {
+		t.Fatalf("turn failed: msg=%v err=%v", m, err)
+	}
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	got, err := st.GetMessage(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if !strings.Contains(string(got.Extra), `"status":"applied"`) {
+		t.Fatalf("expected extra.era.status=applied, got %s", got.Extra)
+	}
+	if got.StateSnapshotID == nil {
+		t.Fatalf("expected snapshot attached to AI message")
+	}
+	snap, err := st.GetSnapshotByID(ctx, *got.StateSnapshotID)
+	if err != nil {
+		t.Fatalf("GetSnapshotByID: %v", err)
+	}
+	parsed, err := state.ParseJSON([]byte(snap.Data))
+	if err != nil {
+		t.Fatalf("ParseJSON: %v", err)
+	}
+	hp, _, err := state.GetAt(parsed, state.Infer(parsed), "player.hp")
+	if err != nil || hp.Number != "90" {
+		t.Fatalf("player.hp = %+v err=%v (data=%s)", hp, err, snap.Data)
+	}
+	if calls != 1 {
+		t.Fatalf("expected only 1 LLM call (no state_extract), got %d", calls)
+	}
+}
+
+func TestERAReplySkippedWhenStatePatched(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatObj := setupERACardForRuntime(t, ctx)
+
+	step := 0
+	svc.run = func(callCtx context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		step++
+		ch := make(chan llm.Event, 8)
+		if step == 1 {
+			patchIn := json.RawMessage(`{"ops":[{"op":"set","path":"player.hp","value":77}]}`)
+			var out string
+			for _, tl := range tools {
+				if tl.Name == "state_patch" {
+					out, _ = tl.Execute(callCtx, patchIn)
+				}
+			}
+			go func() {
+				defer close(ch)
+				ch <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "tc_1", Name: "state_patch", Input: patchIn}}
+				ch <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "tc_1", Name: "state_patch", Output: out}}
+				ch <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+				ch <- llm.Event{Kind: llm.EventText, Step: 2, Text: "好的\n<VariableEdit>{\"player\":{\"hp\":\"-=10\"}}</VariableEdit>"}
+				ch <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false}
+				ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+			}()
+		} else {
+			go func() {
+				defer close(ch)
+				ch <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false}
+				ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+			}()
+		}
+		return ch, nil
+	}
+
+	ev, err := svc.Send(ctx, chatObj.ID, "攻击")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	m, err := drainChatEvents(t, ev)
+	if err != nil || m == nil {
+		t.Fatalf("turn failed: msg=%v err=%v", m, err)
+	}
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	got, err := st.GetMessage(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if !strings.Contains(string(got.Extra), `"status":"skipped_state_patch"`) {
+		t.Fatalf("expected extra.era.status=skipped_state_patch, got %s", got.Extra)
+	}
+	snap, err := st.GetSnapshotByID(ctx, *got.StateSnapshotID)
+	if err != nil {
+		t.Fatalf("GetSnapshotByID: %v", err)
+	}
+	parsed, _ := state.ParseJSON([]byte(snap.Data))
+	hp, _, err := state.GetAt(parsed, state.Infer(parsed), "player.hp")
+	if err != nil || hp.Number != "77" {
+		t.Fatalf("expected state_patch hp=77 (ERA skipped), got %+v err=%v (data=%s)", hp, err, snap.Data)
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/agent"
 	"github.com/ailelix/AgenTavern/internal/catalog"
 	"github.com/ailelix/AgenTavern/internal/ejs"
+	"github.com/ailelix/AgenTavern/internal/era"
 	"github.com/ailelix/AgenTavern/internal/jobs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/macro"
@@ -1246,6 +1247,31 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 							c.AssistantMsg.Extra = updated.Extra
 							if len(c.MainPatches) == 0 {
 								skipStateExtract = true
+							}
+						}
+					}
+				}
+				if tc.char != nil && tc.char.Report.ERA != nil && c.AssistantMsg != nil {
+					content := string(c.AssistantMsg.Content)
+					if era.HasCommands(content) {
+						if len(c.MainPatches) == 0 {
+							if _, _, eErr := s.ApplyERAToMessage(metaCtx, c.AssistantMsg.ID, content); eErr != nil {
+								s.log.Warn("apply era commands failed", "message_id", c.AssistantMsg.ID, "err", eErr)
+							} else {
+								if updated, gErr := s.store.GetMessage(metaCtx, c.AssistantMsg.ID); gErr == nil {
+									c.AssistantMsg.Extra = updated.Extra
+									c.AssistantMsg.StateSnapshotID = updated.StateSnapshotID
+								}
+								skipStateExtract = true
+							}
+						} else {
+							merged := mergeExtraKey(c.AssistantMsg.Extra, "era", map[string]any{
+								"status": "skipped_state_patch",
+							})
+							if updated, uErr := s.store.UpdateMessageMeta(metaCtx, c.AssistantMsg.ID, nil, nil, &merged); uErr != nil {
+								s.log.Warn("update message era extra failed", "message_id", c.AssistantMsg.ID, "err", uErr)
+							} else {
+								c.AssistantMsg.Extra = updated.Extra
 							}
 						}
 					}

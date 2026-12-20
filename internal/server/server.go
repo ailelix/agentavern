@@ -232,6 +232,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.GET("/messages/:id/compat-vars", s.getMessageCompatVars)
 	api.PUT("/messages/:id/compat-vars", s.putMessageCompatVars)
 	api.POST("/messages/:id/mvu-commit", s.commitMessageMVU)
+	api.POST("/messages/:id/era-apply", s.applyMessageERA)
 	s.registerCompatFileRoutes(api)
 	s.registerCompatModelsRoutes(api)
 	s.registerPTRoutes(api)

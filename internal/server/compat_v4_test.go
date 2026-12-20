@@ -7,13 +7,18 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/importer/st"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -1613,5 +1618,67 @@ func TestPatchHiddenInvalidatesMemory(t *testing.T) {
 	cnt, err := env.store.CountUnprocessedSignals(ctx)
 	if err != nil || cnt != 0 {
 		t.Fatalf("expected 0 user_signals from toggling is_hidden, got cnt=%d err=%v", cnt, err)
+	}
+}
+
+func TestERAApplyEndpoint(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	rawCard, err := os.ReadFile(filepath.Join("..", "importer", "testdata", "era_sample.json"))
+	if err != nil {
+		t.Fatalf("read era_sample.json: %v", err)
+	}
+	imp := importer.New(env.store, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	res, err := imp.ImportFile(ctx, "era_sample.json", rawCard)
+	if err != nil {
+		t.Fatalf("ImportFile: %v", err)
+	}
+	chatObj, err := env.chat.CreateChat(ctx, res.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	firstMsgID := *chatObj.CurrentLeafID
+
+	u1 := &model.Message{ChatID: chatObj.ID, ParentID: &firstMsgID, Role: "user", Content: "hi", Status: "committed"}
+	if err := env.store.AppendMessage(ctx, u1); err != nil {
+		t.Fatalf("AppendMessage u1: %v", err)
+	}
+	a2 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: "hello", Status: "committed"}
+	if err := env.store.AppendMessage(ctx, a2); err != nil {
+		t.Fatalf("AppendMessage a2: %v", err)
+	}
+	if err := env.store.SetCurrentLeaf(ctx, chatObj.ID, &a2.ID); err != nil {
+		t.Fatalf("SetCurrentLeaf: %v", err)
+	}
+
+	// Older AI message rejected with 409.
+	code, raw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/messages/%d/era-apply", env.ts.URL, firstMsgID), map[string]any{
+		"text": `<VariableInsert>{"guild":{"Alex":{}}}</VariableInsert>`,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 for older AI message, got %d body=%s", code, raw)
+	}
+
+	// Latest AI message succeeds and applies guild.$template.
+	code, raw = doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/messages/%d/era-apply", env.ts.URL, a2.ID), map[string]any{
+		"text": `<VariableInsert>{"guild":{"Alex":{}}}</VariableInsert>`,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 for latest AI message, got %d body=%s", code, raw)
+	}
+	var resp struct {
+		Data struct {
+			Guild map[string]struct {
+				Rank string `json:"rank"`
+			} `json:"guild"`
+		} `json:"data"`
+		Issues []any `json:"issues"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal response: %v (raw=%s)", err, raw)
+	}
+	if resp.Data.Guild["Alex"].Rank != "Rookie" {
+		t.Fatalf("expected guild.Alex.rank=Rookie, got %s", raw)
 	}
 }

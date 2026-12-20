@@ -18,6 +18,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/ailelix/AgenTavern/internal/chat"
+	"github.com/ailelix/AgenTavern/internal/era"
 	"github.com/ailelix/AgenTavern/internal/importer"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -1264,6 +1265,63 @@ func (s *Server) commitMessageMVU(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"ok":                true,
 		"state_snapshot_id": newSnapID,
+	})
+}
+
+func (s *Server) applyMessageERA(c *gin.Context) {
+	msgID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
+		return
+	}
+	ctx := c.Request.Context()
+	msg, err := s.store.GetMessage(ctx, msgID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	chatObj, err := s.store.GetChat(ctx, msg.ChatID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if chatObj.CurrentLeafID == nil {
+		writeErr(c, http.StatusConflict, CodeConflict, "只能写入最新的 AI 消息")
+		return
+	}
+	branch, err := s.store.Branch(ctx, *chatObj.CurrentLeafID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	var latestAIID uint64
+	for i := len(branch) - 1; i >= 0; i-- {
+		if branch[i].Role == "assistant" {
+			latestAIID = branch[i].ID
+			break
+		}
+	}
+	if latestAIID == 0 || latestAIID != msgID {
+		writeErr(c, http.StatusConflict, CodeConflict, "只能写入最新的 AI 消息")
+		return
+	}
+	data, issues, err := s.chat.ApplyERAToMessage(ctx, msgID, req.Text)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	if issues == nil {
+		issues = []era.Issue{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"data":   data,
+		"issues": issues,
 	})
 }
 
