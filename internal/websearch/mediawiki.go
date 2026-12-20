@@ -56,7 +56,7 @@ func (s *Service) wikiGetJSON(ctx context.Context, rawURL, ua string, dst any) e
 	if err != nil {
 		return err
 	}
-	release, err := s.limiter.acquire(ctx, u.Hostname())
+	release, err := s.limiter.acquire(ctx, limiterHostKey(u))
 	if err != nil {
 		return err
 	}
@@ -261,6 +261,15 @@ func (s *Service) mediaWikiParse(ctx context.Context, site Site, info siteInfo, 
 		text:    text,
 		license: info.license,
 	}, nil
+}
+
+func limiterHostKey(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" || (strings.EqualFold(u.Scheme, "https") && port == "443") || (strings.EqualFold(u.Scheme, "http") && port == "80") {
+		return host
+	}
+	return host + ":" + port
 }
 
 func buildArticleURL(info siteInfo, title string) string {
