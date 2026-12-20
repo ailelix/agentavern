@@ -478,6 +478,13 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 		}
 	}
 
+	userName := "User"
+	if resolvedPersonaID != nil {
+		if p, pErr := s.store.GetPersona(ctx, *resolvedPersonaID); pErr == nil && p.Name != "" {
+			userName = p.Name
+		}
+	}
+
 	tpl, err := s.store.GetStateTemplate(ctx, ch.ID)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, fmt.Errorf("load state template: %w", err)
@@ -493,14 +500,8 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 		if err != nil {
 			return nil, fmt.Errorf("parse initial state: %w", err)
 		}
-		chatSchema = tpl.Schema.Clone()
-	}
-
-	userName := "User"
-	if resolvedPersonaID != nil {
-		if p, pErr := s.store.GetPersona(ctx, *resolvedPersonaID); pErr == nil && p.Name != "" {
-			userName = p.Name
-		}
+		baseData = state.SubstituteMacros(baseData, userName, ch.Name)
+		chatSchema = state.SubstituteSchemaMacros(tpl.Schema, userName, ch.Name)
 	}
 
 	greetings := append([]string{ch.FirstMes}, ch.AltGreetings...)
@@ -514,7 +515,9 @@ func (s *Service) CreateChat(ctx context.Context, characterID uint64, personaID 
 			initStateData = baseData
 			if ops := tpl.GreetingOverrides[idx]; len(ops) > 0 {
 				var schema state.Schema
-				initStateData, schema, _ = state.Apply(baseData, tpl.Schema.Clone(), ops)
+				initStateData, schema, _ = state.Apply(baseData, chatSchema.Clone(), ops)
+				initStateData = state.SubstituteMacros(initStateData, userName, ch.Name)
+				schema = state.SubstituteSchemaMacros(schema, userName, ch.Name)
 				// The chat has one schema: keep the union of what every greeting introduces.
 				chatSchema = state.MergeSchemas(chatSchema, schema)
 			}

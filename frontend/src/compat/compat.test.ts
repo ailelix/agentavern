@@ -2405,4 +2405,21 @@ describe('Vue runtime compat helpers (SillyTavern Proxy, builtin/showdown, reloa
 		assert.equal(floorEnv.calls[0].selector, '#app');
 		assert.equal(floorEnv.calls[0].context, undefined);
 	});
+
+	it('expands {{user}} and {{char}} inside stat_data on CompatSyncCache load', async () => {
+		const { expandStateMacros } = await import('./cache.ts');
+		const raw = {
+			人物: {
+				user: { 姓名: '{{user}}', 导师: '{{CHAR}}' },
+				'{{user}}_tag': ['{{USER}} (玩家)']
+			}
+		};
+		const expanded = expandStateMacros(raw, 'Ailelix', '赛琉弥斯');
+		assert.deepEqual(expanded, {
+			人物: {
+				user: { 姓名: 'Ailelix', 导师: '赛琉弥斯' },
+				Ailelix_tag: ['Ailelix (玩家)']
+			}
+		});
+	});
 });

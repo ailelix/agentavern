@@ -215,6 +215,29 @@ export function mergeDeep(
 	return target;
 }
 
+export function expandStateMacros<T>(value: T, userName: string, charName: string): T {
+	if (!userName && !charName) return value;
+	if (typeof value === 'string') {
+		if (!value.includes('{{')) return value;
+		let out: string = value;
+		if (userName) out = out.replace(/\{\{user\}\}/gi, () => userName);
+		if (charName) out = out.replace(/\{\{char\}\}/gi, () => charName);
+		return out as unknown as T;
+	}
+	if (Array.isArray(value)) {
+		return value.map((item) => expandStateMacros(item, userName, charName)) as unknown as T;
+	}
+	if (value && typeof value === 'object') {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+			const nextKey = expandStateMacros(k, userName, charName);
+			out[nextKey] = expandStateMacros(v, userName, charName);
+		}
+		return out as unknown as T;
+	}
+	return value;
+}
+
 export function combineMessageVars(
 	compatVars: Record<string, unknown> | null | undefined,
 	statData: Record<string, unknown> | null | undefined,
@@ -451,6 +474,9 @@ export class CompatSyncCache {
 			scripts: this.variables.scripts ?? {}
 		};
 
+		const macroUser = chat.display?.user_name || chat.persona_name || 'User';
+		const macroChar = chat.display?.char_name || chat.character_name || '';
+
 		this.floors = chat.messages.map((m: ChatMessage, idx: number) => {
 			const name = m.role === 'user' ? chat.persona_name || 'User' : chat.character_name;
 			const swipeId = Math.max(0, (m.swipe?.index ?? 1) - 1);
@@ -463,7 +489,9 @@ export class CompatSyncCache {
 				const swipes_data = m.swipes.map((s) =>
 					combineMessageVars(
 						s.compat_vars,
-						s.state_data,
+						s.state_data && typeof s.state_data === 'object'
+							? expandStateMacros(s.state_data, macroUser, macroChar)
+							: s.state_data,
 						s.state_data !== null && s.state_data !== undefined
 					)
 				);
@@ -484,7 +512,7 @@ export class CompatSyncCache {
 					activeSwipe?.state_data !== null && activeSwipe?.state_data !== undefined;
 				const statData =
 					activeSwipe?.state_data && typeof activeSwipe.state_data === 'object'
-						? deepClone(activeSwipe.state_data)
+						? expandStateMacros(deepClone(activeSwipe.state_data), macroUser, macroChar)
 						: {};
 				const combined = combineMessageVars(compatVars, statData, hasStatData);
 				return {
@@ -508,7 +536,11 @@ export class CompatSyncCache {
 				};
 			}
 
-			const rawData = (fallbackRawStates[idx]?.data ?? {}) as Record<string, unknown>;
+			const rawData = expandStateMacros(
+				(fallbackRawStates[idx]?.data ?? {}) as Record<string, unknown>,
+				macroUser,
+				macroChar
+			);
 			const compatVars = deepClone((fallbackCompatVars[idx] ?? {}) as Record<string, unknown>);
 			const hasStatData = Object.keys(rawData).length > 0;
 			const { swipes, swipes_data } = buildFloorSwipes(

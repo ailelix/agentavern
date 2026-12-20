@@ -1,6 +1,11 @@
 import { api, ApiError } from '../lib/api.ts';
 import { compatReport } from '../lib/compatReport.ts';
-import { combineMessageVars, deepClone, type CompatSyncCache } from './cache.ts';
+import {
+	combineMessageVars,
+	deepClone,
+	expandStateMacros,
+	type CompatSyncCache
+} from './cache.ts';
 import type { CompatEventBus } from './events.ts';
 import {
 	createEmptyMvuData,
@@ -290,12 +295,17 @@ export function createMvuGlobal(
 		if (!isPlainRecord(initial)) {
 			return false;
 		}
+		const macroUser =
+			cache.chatDetail?.display?.user_name || cache.chatDetail?.persona_name || 'User';
+		const macroChar =
+			cache.chatDetail?.display?.char_name || cache.chatDetail?.character_name || '';
+		const resolvedInitial = expandStateMacros(initial, macroUser, macroChar);
 		if (!isPlainRecord(mvuData.stat_data)) {
 			mvuData.stat_data = {};
-			mergeMissingDeep(mvuData.stat_data, initial);
+			mergeMissingDeep(mvuData.stat_data, resolvedInitial);
 			return true;
 		}
-		return mergeMissingDeep(mvuData.stat_data, initial);
+		return mergeMissingDeep(mvuData.stat_data, resolvedInitial);
 	};
 
 	/**
