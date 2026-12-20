@@ -360,73 +360,141 @@ func TestWITimedEffectsDelayStickyCooldown(t *testing.T) {
 		},
 	}
 
-	// Turn 1: branch len 1 blocks Delay=3; "hero" activates ID 2 (StickyUntil=3, CooldownUntil=5).
+	makeBranch := func(n int, lastContent string) []model.Message {
+		branch := make([]model.Message, n)
+		for i := 0; i < n; i++ {
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			content := "filler"
+			if i == n-1 {
+				content = lastContent
+			}
+			branch[i] = model.Message{ID: uint64(i + 1), Role: role, Content: model.LongText(content)}
+		}
+		return branch
+	}
+
+	// Floor 1 (branch len 1): blocks Delay=3; "hero" activates ID 2 (Start=1, StickyUntil=3, CooldownUntil=5).
 	r1 := ScanKeywordsWithOptions(KeywordScanOptions{
-		Branch: []model.Message{{ID: 1, Role: "user", Content: "key hero"}},
+		Branch: makeBranch(1, "key hero"),
 		Lore:   lore,
 	})
 	if !reflect.DeepEqual(stepIDs(r1), []uint64{2}) {
-		t.Fatalf("turn 1 got %v, want [2]", stepIDs(r1))
+		t.Fatalf("floor 1 got %v, want [2]", stepIDs(r1))
 	}
-	if r1.NextEffects.Turn != 1 || r1.NextEffects.Entries[2].StickyUntil != 3 || r1.NextEffects.Entries[2].CooldownUntil != 5 {
-		t.Fatalf("turn 1 unexpected effects: %+v", r1.NextEffects)
+	if r1.NextEffects.Turn != 1 || r1.NextEffects.Entries[2].Start != 1 || r1.NextEffects.Entries[2].StickyUntil != 3 || r1.NextEffects.Entries[2].CooldownUntil != 5 {
+		t.Fatalf("floor 1 unexpected effects: %+v", r1.NextEffects)
 	}
 
-	// Turn 2: no keyword match; ID 2 stays active via Sticky; branch len 2 still < Delay=3.
+	// Floor 3 (next user turn, +2 msgs): no "hero", ID 2 stays active via Sticky (3 <= 3); len 3 passes Delay=3.
 	r2 := ScanKeywordsWithOptions(KeywordScanOptions{
-		Branch: []model.Message{
-			{ID: 1, Role: "user", Content: "hi"},
-			{ID: 2, Role: "user", Content: "no keywords"},
-		},
+		Branch:  makeBranch(3, "key"),
 		Lore:    lore,
 		Effects: &r1.NextEffects,
 	})
-	if !reflect.DeepEqual(stepIDs(r2), []uint64{2}) {
-		t.Fatalf("turn 2 got %v, want [2] (sticky)", stepIDs(r2))
+	if !reflect.DeepEqual(stepIDs(r2), []uint64{1, 2}) {
+		t.Fatalf("floor 3 got %v, want [1 2]", stepIDs(r2))
+	}
+	if r2.NextEffects.Turn != 3 {
+		t.Fatalf("floor 3 Turn = %d, want 3", r2.NextEffects.Turn)
 	}
 
-	// Turn 3: still sticky; branch len 3 now passes Delay=3.
+	// Floor 5 (+2 msgs): sticky expired (5 > 3), cooldown active (5 <= 5) -> ID 2 skipped even with keyword "hero".
 	r3 := ScanKeywordsWithOptions(KeywordScanOptions{
-		Branch: []model.Message{
-			{ID: 1, Role: "user", Content: "hi"},
-			{ID: 2, Role: "assistant", Content: "ok"},
-			{ID: 3, Role: "user", Content: "key"},
-		},
+		Branch:  makeBranch(5, "hero"),
 		Lore:    lore,
 		Effects: &r2.NextEffects,
 	})
-	if !reflect.DeepEqual(stepIDs(r3), []uint64{1, 2}) {
-		t.Fatalf("turn 3 got %v, want [1 2]", stepIDs(r3))
+	if r3.Step != nil {
+		t.Fatalf("floor 5 expected cooldown skip, got %v", stepIDs(r3))
+	}
+	if r3.NextEffects.Turn != 5 {
+		t.Fatalf("floor 5 Turn = %d, want 5", r3.NextEffects.Turn)
 	}
 
-	// Turn 4: sticky expired, cooldown active (4 <= 5) -> ID 2 skipped even with keyword "hero"!
+	// Floor 7 (+2 msgs): cooldown expired (7 > 5) -> ID 2 activates again.
 	r4 := ScanKeywordsWithOptions(KeywordScanOptions{
-		Branch:  []model.Message{{ID: 4, Role: "user", Content: "hero"}},
+		Branch:  makeBranch(7, "hero"),
 		Lore:    lore,
 		Effects: &r3.NextEffects,
 	})
-	if r4.Step != nil {
-		t.Fatalf("turn 4 expected cooldown skip, got %v", stepIDs(r4))
+	if !reflect.DeepEqual(stepIDs(r4), []uint64{2}) {
+		t.Fatalf("floor 7 expected reactivation [2], got %v", stepIDs(r4))
+	}
+	if r4.NextEffects.Turn != 7 || r4.NextEffects.Entries[2].Start != 7 || r4.NextEffects.Entries[2].StickyUntil != 9 || r4.NextEffects.Entries[2].CooldownUntil != 11 {
+		t.Fatalf("floor 7 unexpected effects: %+v", r4.NextEffects)
+	}
+}
+
+func TestWITimedEffectsRegenerateDoesNotAdvance(t *testing.T) {
+	lore := []model.LoreEntry{
+		{
+			ID: 1, Title: "CooldownOnly", Keys: []string{"dragon"}, Zone: "search", Enabled: true, Order: 1, Content: "dragon lore",
+			STConfig: &model.LoreSTConfig{Cooldown: intPtr(3)},
+		},
+	}
+	branch := []model.Message{
+		{ID: 1, Role: "user", Content: "hi"},
+		{ID: 2, Role: "assistant", Content: "hello"},
+		{ID: 3, Role: "user", Content: "next"},
+		{ID: 4, Role: "assistant", Content: "ok"},
+		{ID: 5, Role: "user", Content: "dragon"},
 	}
 
-	// Turn 5: still on cooldown (5 <= 5).
-	r5 := ScanKeywordsWithOptions(KeywordScanOptions{
-		Branch:  []model.Message{{ID: 5, Role: "user", Content: "hero"}},
-		Lore:    lore,
-		Effects: &r4.NextEffects,
+	first := ScanKeywordsWithOptions(KeywordScanOptions{
+		Branch: branch,
+		Lore:   lore,
 	})
-	if r5.Step != nil {
-		t.Fatalf("turn 5 expected cooldown skip, got %v", stepIDs(r5))
+	if !reflect.DeepEqual(stepIDs(first), []uint64{1}) {
+		t.Fatalf("first scan got %v, want [1]", stepIDs(first))
 	}
 
-	// Turn 6: cooldown expired -> ID 2 activates again!
-	r6 := ScanKeywordsWithOptions(KeywordScanOptions{
-		Branch:  []model.Message{{ID: 6, Role: "user", Content: "hero"}},
+	// Regenerate at the same floor (len 5) -> must still activate, not blocked by cooldown.
+	regen := ScanKeywordsWithOptions(KeywordScanOptions{
+		Branch:  branch,
 		Lore:    lore,
-		Effects: &r5.NextEffects,
+		Effects: &first.NextEffects,
 	})
-	if !reflect.DeepEqual(stepIDs(r6), []uint64{2}) {
-		t.Fatalf("turn 6 expected reactivation [2], got %v", stepIDs(r6))
+	if !reflect.DeepEqual(stepIDs(regen), []uint64{1}) {
+		t.Fatalf("regenerate scan got %v, want [1] (cooldown must not block same floor)", stepIDs(regen))
+	}
+}
+
+func TestWITimedEffectsDropsFutureStart(t *testing.T) {
+	lore := []model.LoreEntry{
+		{
+			ID: 1, Title: "StickyFuture", Keys: []string{"comet"}, Zone: "search", Enabled: true, Order: 1, Content: "comet lore",
+			STConfig: &model.LoreSTConfig{Sticky: intPtr(3)},
+		},
+	}
+	branch := []model.Message{
+		{ID: 1, Role: "user", Content: "1"},
+		{ID: 2, Role: "assistant", Content: "2"},
+		{ID: 3, Role: "user", Content: "3"},
+		{ID: 4, Role: "assistant", Content: "4"},
+		{ID: 5, Role: "user", Content: "5"},
+		{ID: 6, Role: "assistant", Content: "6"},
+		{ID: 7, Role: "user", Content: "no keyword here"},
+	}
+	futureEffects := WIEffectsState{
+		Turn: 9,
+		Entries: map[uint64]WIEntryEffect{
+			1: {Start: 9, StickyUntil: 12},
+		},
+	}
+
+	res := ScanKeywordsWithOptions(KeywordScanOptions{
+		Branch:  branch,
+		Lore:    lore,
+		Effects: &futureEffects,
+	})
+	if res.Step != nil {
+		t.Fatalf("expected future-start sticky entry to be dropped, got %v", stepIDs(res))
+	}
+	if _, ok := res.NextEffects.Entries[1]; ok {
+		t.Fatalf("expected NextEffects.Entries to drop entry 1, got %+v", res.NextEffects.Entries)
 	}
 }
 

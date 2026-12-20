@@ -28,13 +28,15 @@ const (
 
 var reKeySlashLiteral = regexp.MustCompile(`(?s)^/(.+)/([gimsuy]*)$`)
 
-// WIEntryEffect tracks per-entry timed effect expiration turns.
+// WIEntryEffect tracks per-entry timed effect expiration floors.
 type WIEntryEffect struct {
+	Start         int `json:"start,omitempty"`
 	StickyUntil   int `json:"sticky_until,omitempty"`
 	CooldownUntil int `json:"cooldown_until,omitempty"`
 }
 
 // WIEffectsState persists World Info timed effects across turns in scoped variables ("wi_effects").
+// Turn records the branch floor count (message count) as of the last scan.
 type WIEffectsState struct {
 	Turn    int                      `json:"turn"`
 	Entries map[uint64]WIEntryEffect `json:"entries,omitempty"`
@@ -105,16 +107,14 @@ func ScanKeywordsWithPT(branch, dedupWindow []model.Message, lore []model.LoreEn
 // probability, inclusion groups, recursive scanning, timed effects, and ignore_budget)
 // and returns matched entries as a synthetic lore_read ToolStep plus updated WIEffectsState.
 func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
-	currentTurn := 1
+	currentTurn := len(opts.Branch)
 	nextEffects := WIEffectsState{
 		Turn:    currentTurn,
 		Entries: make(map[uint64]WIEntryEffect),
 	}
 	if opts.Effects != nil {
-		currentTurn = opts.Effects.Turn + 1
-		nextEffects.Turn = currentTurn
 		for id, eff := range opts.Effects.Entries {
-			if id == 0 {
+			if id == 0 || eff.Start >= currentTurn {
 				continue
 			}
 			if currentTurn <= eff.StickyUntil || currentTurn <= eff.CooldownUntil {
@@ -247,18 +247,19 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 	}
 
 	isStickyNow := func(e model.LoreEntry) bool {
-		if opts.Effects == nil || e.ID == 0 {
+		if e.ID == 0 {
 			return false
 		}
-		return currentTurn <= opts.Effects.Entries[e.ID].StickyUntil
+		eff, ok := nextEffects.Entries[e.ID]
+		return ok && currentTurn <= eff.StickyUntil
 	}
 
 	isOnCooldownNow := func(e model.LoreEntry) bool {
-		if opts.Effects == nil || e.ID == 0 {
+		if e.ID == 0 {
 			return false
 		}
-		eff := opts.Effects.Entries[e.ID]
-		if currentTurn <= eff.StickyUntil {
+		eff, ok := nextEffects.Entries[e.ID]
+		if !ok || currentTurn <= eff.StickyUntil {
 			return false
 		}
 		return currentTurn <= eff.CooldownUntil
@@ -608,7 +609,7 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 			continue
 		}
 		stickyEnd := currentTurn + stickyDur
-		eff := WIEntryEffect{}
+		eff := WIEntryEffect{Start: currentTurn}
 		if stickyDur > 0 {
 			eff.StickyUntil = stickyEnd
 		}
