@@ -1,8 +1,10 @@
 import { api, ApiError } from '../lib/api.ts';
 import { compatReport } from '../lib/compatReport.ts';
-import { applyDisplayMacros } from '../lib/display/regex.ts';
+import { prepareDisplayText } from '../lib/display/pipeline.ts';
+import { applyDisplayMacros, applyTavernRegexFormat } from '../lib/display/regex.ts';
 import type { CompatGlobal, CompatInjectPrompt } from '../lib/display/compatLoader.ts';
 import type { RegexScript } from '../lib/types.ts';
+import { createAudioManager } from './audio.ts';
 import {
 	CompatSyncCache,
 	deepClone,
@@ -11,12 +13,42 @@ import {
 	mergeDeep,
 	setByPath
 } from './cache.ts';
+import { createEjsTemplateGlobal } from './ejsTemplate.ts';
 import { CompatEventBus, iframe_events, tavern_events, type EventListenerFn } from './events.ts';
-import { createMvuGlobal, MVU_EVENTS, normalizeMvuData, type MvuData } from './mvu.ts';
+import { CompatGenerateRunner } from './generate.ts';
+import {
+	createMvuGlobal,
+	maybeAutoParseMvuMessage,
+	MVU_EVENTS,
+	normalizeMvuData,
+	registerMvuExportedEventListeners,
+	type ExtraAnalysisLock,
+	type ExtraGenerateOptions,
+	type MvuData
+} from './mvu.ts';
 import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 import { wrapWithCompatProxy } from './proxy.ts';
-import { executeSlashCommand, type SlashExecContext } from './slash.ts';
-import { st_event_types, TopSillyTavern } from './stContext.ts';
+import {
+	executeSlashCommand,
+	type EjsEvalSlashOptions,
+	type SlashExecContext,
+	type XbGenSlashOptions
+} from './slash.ts';
+import {
+	buildIframeSTContext,
+	emptySlashCommandResult,
+	evaluateRegisteredMacros,
+	TopSillyTavern
+} from './stContext.ts';
+import { createThCrudApis } from './thCrud.ts';
+import {
+	createThMiscApis,
+	sortRegexScripts,
+	toTavernRegex,
+	type TavernRegex,
+	type TavernRegexOption
+} from './thMisc.ts';
+import { createThSystemBindings } from './thSystem.ts';
 import {
 	DEFAULT_LOREBOOK_SETTINGS,
 	diffLoreEntryPatch,
@@ -31,6 +63,7 @@ import {
 	type WorldbookEntry,
 	type WorldbookEntryInput
 } from './worldbook.ts';
+import { XiaobaixStreamingManager } from './xbStreaming.ts';
 import type {
 	CallGenerateOptions,
 	CompatChatMessage,
@@ -42,8 +75,18 @@ import type {
 	ScriptButton,
 	ScriptPromptInjection,
 	SetChatMessagesOption,
+	ThResourceDeps,
 	VariableOption
 } from './types.ts';
+
+export { createAudioManager } from './audio.ts';
+export { createThSystemBindings } from './thSystem.ts';
+export { createThCrudApis } from './thCrud.ts';
+export { createThMiscApis } from './thMisc.ts';
+
+export interface CompatRuntimeHooks extends CompatHostHooks {
+	onRefreshOneMessage?: (messageId: number) => Promise<void>;
+}
 
 export interface IframeBindingRequest {
 	iframeId: string;
@@ -111,79 +154,16 @@ function parseMessageIdFromIframeName(iframeName: string): number {
 	return id;
 }
 
-interface TavernRegex {
-	id: string;
-	script_name: string;
-	enabled: boolean;
-	find_regex: string;
-	replace_string: string;
-	trim_strings: string[];
-	source: {
-		user_input: boolean;
-		ai_output: boolean;
-		slash_command: boolean;
-		world_info: boolean;
-		reasoning: boolean;
-	};
-	destination: {
-		display: boolean;
-		prompt: boolean;
-	};
-	run_on_edit: boolean;
-	min_depth: number | null;
-	max_depth: number | null;
-}
-
-type TavernRegexOption =
-	{ type: 'global' } | { type: 'character'; name?: string } | { type: 'preset'; name?: string };
-
-const REGEX_SCOPE_RANK: Record<string, number> = {
-	global: 0,
-	preset: 1,
-	character: 2
-};
-
-function sortRegexScripts(list: readonly RegexScript[]): RegexScript[] {
-	return [...list].sort((a, b) => {
-		const ra = REGEX_SCOPE_RANK[a.scope] ?? 99;
-		const rb = REGEX_SCOPE_RANK[b.scope] ?? 99;
-		if (ra !== rb) return ra - rb;
-		if (a.order !== b.order) return a.order - b.order;
-		return a.id - b.id;
-	});
-}
-
-function toTavernRegex(r: RegexScript): TavernRegex {
-	const placement = Array.isArray(r.placement) ? r.placement : [];
-	return {
-		id: String(r.id),
-		script_name: r.name,
-		enabled: !r.disabled,
-		find_regex: r.find_regex,
-		replace_string: r.replace_string,
-		trim_strings: Array.isArray(r.trim_strings) ? [...r.trim_strings] : [],
-		source: {
-			user_input: placement.includes(1),
-			ai_output: placement.includes(2),
-			slash_command: placement.includes(3),
-			world_info: placement.includes(5),
-			reasoning: placement.includes(6)
-		},
-		destination: {
-			display: r.display_only || !r.prompt_only,
-			prompt: r.prompt_only || !r.display_only
-		},
-		run_on_edit: Boolean(r.run_on_edit),
-		min_depth: r.min_depth ?? null,
-		max_depth: r.max_depth ?? null
-	};
-}
-
 class CompatHostRuntime implements CompatGlobal {
 	readonly cache = new CompatSyncCache();
 	readonly bus = new CompatEventBus();
-	private hooks: CompatHostHooks = {};
+	private hooks: CompatRuntimeHooks = {};
 	private scriptButtonsMap = new Map<string, ScriptButton[]>();
+	private messageElements = new Map<number, HTMLElement>();
+	private macroLikeEntries: Array<{
+		regex: RegExp;
+		replace: string | ((...args: string[]) => string);
+	}> = [];
 	private injectedPrompts = new Map<
 		string,
 		{
@@ -192,35 +172,167 @@ class CompatHostRuntime implements CompatGlobal {
 			content: string;
 			position: string;
 			depth: number;
+			order?: number;
+			filter?: string | ((...args: unknown[]) => boolean);
 			once: boolean;
 			inFlight?: boolean;
 		}
 	>();
 	private initPromise: Promise<void> | null = null;
 	private loadedChatId = 0;
-	private activeGenerations = new Map<string, AbortController>();
+	lastStubApis: string[] = [];
+	private readonly duringExtraAnalysis: ExtraAnalysisLock = { active: false };
+
+	private registerMacroLikeEntry = (
+		regex: RegExp,
+		replace: string | ((...args: string[]) => string)
+	): void => {
+		if (!(regex instanceof RegExp)) return;
+		const idx = this.macroLikeEntries.findIndex(
+			(e) => e.regex.source === regex.source && e.regex.flags === regex.flags
+		);
+		const entry = { regex, replace };
+		if (idx !== -1) {
+			this.macroLikeEntries[idx] = entry;
+		} else {
+			this.macroLikeEntries.push(entry);
+		}
+	};
+
+	private unregisterMacroLikeEntry = (regex: RegExp): void => {
+		if (!(regex instanceof RegExp)) return;
+		this.macroLikeEntries = this.macroLikeEntries.filter(
+			(e) => !(e.regex.source === regex.source && e.regex.flags === regex.flags)
+		);
+	};
+
+	private readonly thDeps: ThResourceDeps = {
+		getCardName: () => this.getCardName(),
+		getChatId: () => this.cache.chatId,
+		getCharacterId: () => this.cache.characterId,
+		getActivePresetId: () => this.cache.activePresetId,
+		getBootstrap: () => this.cache.bootstrap,
+		refreshBootstrap: () => this.cache.refreshBootstrap(),
+		getFloors: () => this.cache.floors,
+		getRegexes: () => this.cache.regexes,
+		setRegexesCache: (scope, list) => this.cache.setRegexesCache(scope, list),
+		getWorldbookOps: () => ({
+			createWorldbook: this.createWorldbook,
+			deleteWorldbook: this.deleteWorldbook,
+			getCharWorldbookNames: this.getCharWorldbookNames,
+			rebindChatWorldbook: this.rebindChatWorldbook
+		}),
+		getScriptButtonsAll: () => this.getAllScriptButtons(),
+		formatDisplayText: (raw, opts) => {
+			const charName =
+				this.cache.chatDetail?.display?.char_name ?? this.cache.chatDetail?.character_name ?? '';
+			const userName =
+				this.cache.chatDetail?.display?.user_name ?? this.cache.chatDetail?.persona_name ?? 'User';
+			const cached = this.cache.regexes ?? { global: [], character: [], preset: [] };
+			const regexes = sortRegexScripts([...cached.global, ...cached.preset, ...cached.character]);
+			return prepareDisplayText(raw, {
+				role: opts.role,
+				depth: opts.depth,
+				regexes,
+				macros: { charName, userName }
+			});
+		},
+		applyTavernRegex: (text, opts) => {
+			const charName =
+				this.cache.chatDetail?.display?.char_name ?? this.cache.chatDetail?.character_name ?? '';
+			const userName =
+				this.cache.chatDetail?.display?.user_name ?? this.cache.chatDetail?.persona_name ?? 'User';
+			const cached = this.cache.regexes ?? { global: [], character: [], preset: [] };
+			const regexes = sortRegexScripts([...cached.global, ...cached.preset, ...cached.character]);
+			return applyTavernRegexFormat(text, regexes, opts, { charName, userName });
+		},
+		retrieveMessageElement: (messageId) => this.messageElements.get(messageId) ?? null,
+		refreshMessageView: async (messageId) => {
+			if (this.hooks.onRefreshOneMessage) {
+				await this.hooks.onRefreshOneMessage(messageId);
+			} else {
+				await this.hooks.onRefreshChat?.();
+			}
+		},
+		emitEvent: (event, ...args) => this.bus.emit(event, ...args),
+		emitStickyEvent: (event, ...args) => this.bus.emitSticky(event, ...args),
+		registerMacroLikeEntry: this.registerMacroLikeEntry,
+		unregisterMacroLikeEntry: this.unregisterMacroLikeEntry,
+		onChatListChanged: async () => {
+			await this.hooks.onRefreshChat?.();
+		}
+	};
+
+	readonly audioManager = createAudioManager();
+	readonly thSystem = createThSystemBindings(this.thDeps);
+	readonly thCrud = createThCrudApis(this.thDeps);
+	readonly thMisc = createThMiscApis(this.thDeps);
+	readonly generateRunner = new CompatGenerateRunner({
+		getChatId: () => this.cache.chatId,
+		emitEvent: (event, ...args) => this.bus.emit(event, ...args),
+		getActiveInjects: () => this.consumeInjectedPrompts(),
+		onStopMainGeneration: () => Boolean(this.hooks.onStopGeneration?.())
+	});
+	readonly xbStreaming = new XiaobaixStreamingManager();
+	readonly ejsTemplate = createEjsTemplateGlobal({
+		getChatId: () => this.cache.chatId,
+		renderChatEjs: (chatId, req) => api.renderChatEjs(chatId, req),
+		flushWrites: () => this.cache.flushWrites(),
+		getVariables: (scope, messageId) => {
+			if (scope === 'message') {
+				return this.cache.getMessageVars(messageId ?? 'latest', {
+					skipSystem: messageId === undefined
+				});
+			}
+			return this.cache.getScopedVars(scope);
+		},
+		getInitialVariables: () => this.cache.getMessageVars(0),
+		getCharName: () =>
+			this.cache.chatDetail?.display?.char_name ?? this.cache.chatDetail?.character_name ?? '',
+		getUserName: () =>
+			this.cache.chatDetail?.display?.user_name ?? this.cache.chatDetail?.persona_name ?? 'User',
+		getCardName: () => this.getCardName()
+	});
+
+	private readonly runExtraGenerate = async (opts: ExtraGenerateOptions): Promise<string> => {
+		const res = await this.generateRunner.runGenerate({
+			user_input: opts.user_input,
+			preset_name: opts.preset_name ?? this.cache.bootstrap.background_profile,
+			should_silence: opts.should_silence ?? true,
+			...(opts.prompts ? { ordered_prompts: opts.prompts } : {})
+		});
+		return typeof res === 'string' ? res : res.text;
+	};
+
 	readonly topMvu = createMvuGlobal(this.cache, this.bus, () => undefined, {
-		substituteMacros: (text) => this.substitudeMacros(text)
+		substituteMacros: (text) => this.substitudeMacros(text),
+		runExtraGenerate: this.runExtraGenerate,
+		duringExtraAnalysis: this.duringExtraAnalysis,
+		getBackgroundProfile: () => this.cache.bootstrap.background_profile || undefined
 	});
 	readonly topST = new TopSillyTavern(this.bus, this.cache, {
-		generateRaw: (prompts) => this.runGenerateRaw({ ordered_prompts: prompts }),
+		generateRaw: async (prompts) => {
+			const res = await this.generateRunner.runGenerateRaw({ ordered_prompts: prompts });
+			return typeof res === 'string' ? res : res.text;
+		},
 		runSlash: (text) => executeSlashCommand(text, this.buildSlashContext(undefined)),
 		substituteParams: (text) => this.substitudeMacros(text),
 		generate: async (type) => {
 			if (!this.hooks.onGenerate) throw new Error('generate is unavailable outside a chat');
 			await this.hooks.onGenerate(type);
-		}
+		},
+		stopGeneration: () => this.stopAllGeneration()
 	});
 
 	[key: string]: unknown;
 
-	setHooks(hooks: CompatHostHooks) {
+	setHooks(hooks: CompatRuntimeHooks) {
 		this.hooks = hooks;
 		this.cache.onVariablesChanged = hooks.onVariablesChanged;
 		this.cache.onStateChanged = hooks.onStateChanged;
 	}
 
-	async initChat(chatId: number, hooks?: CompatHostHooks): Promise<void> {
+	async initChat(chatId: number, hooks?: CompatRuntimeHooks): Promise<void> {
 		if (hooks) {
 			this.setHooks(hooks);
 		}
@@ -229,6 +341,7 @@ class CompatHostRuntime implements CompatGlobal {
 		}
 		if (this.loadedChatId !== chatId) {
 			this.injectedPrompts.clear();
+			this.messageElements.clear();
 		}
 		this.loadedChatId = chatId;
 		this.initPromise = Promise.all([this.topST.setChat(chatId), this.cache.load(chatId)])
@@ -241,6 +354,14 @@ class CompatHostRuntime implements CompatGlobal {
 			});
 		return this.initPromise;
 	}
+
+	registerMessageElement = (floor: number, el: HTMLElement): void => {
+		this.messageElements.set(floor, el);
+	};
+
+	unregisterMessageElement = (floor: number): void => {
+		this.messageElements.delete(floor);
+	};
 
 	/** Sets the preset that top-level scripts see as SillyTavern's chat-completion preset. */
 	async setActivePreset(presetId: number | null): Promise<void> {
@@ -294,8 +415,61 @@ class CompatHostRuntime implements CompatGlobal {
 	async emitHostEvent(event: string, ...args: unknown[]): Promise<void> {
 		if (event === tavern_events.CHAT_CHANGED) {
 			this.injectedPrompts.clear();
+			this.messageElements.clear();
 		}
 		await this.bus.emit(event, ...args);
+	}
+
+	async emitStickyHostEvent(event: string, ...args: unknown[]): Promise<void> {
+		if (event === tavern_events.CHAT_CHANGED) {
+			this.injectedPrompts.clear();
+			this.messageElements.clear();
+		}
+		await this.bus.emitSticky(event, ...args);
+	}
+
+	async maybeAutoParseMvu(floor?: number): Promise<boolean> {
+		const floors = this.cache.floors;
+		if (floors.length === 0) return false;
+
+		const targets: number[] = [];
+		if (floor !== undefined) {
+			const idx = this.cache.resolveFloorIndex(floor);
+			if (idx !== -1) targets.push(idx);
+		} else {
+			for (let i = 0; i < floors.length; i++) {
+				const extra = floors[i].extra as { mvu?: { status?: unknown } } | undefined;
+				if (extra?.mvu?.status === 'pending') {
+					targets.push(i);
+				}
+			}
+		}
+
+		let anyCommitted = false;
+		for (const idx of targets) {
+			const f = floors[idx];
+			const parentFloor = idx > 0 ? floors[idx - 1] : undefined;
+			const parentMvuData = parentFloor ? this.mvuDataAtFloor(parentFloor.message_id) : null;
+			const committed = await maybeAutoParseMvuMessage({
+				bus: this.bus,
+				cache: this.cache,
+				floor: f.message_id,
+				messageDbId: f.dbId,
+				messageContent: f.message,
+				extra: f.extra,
+				parentMvuData,
+				substituteMacros: this.substitudeMacros
+			});
+			if (committed) {
+				anyCommitted = true;
+			}
+		}
+
+		if (anyCommitted) {
+			await this.refreshCache();
+			await this.hooks.onRefreshChat?.();
+		}
+		return anyCommitted;
 	}
 
 	injectPrompts = (
@@ -324,6 +498,12 @@ class CompatHostRuntime implements CompatGlobal {
 					content,
 					position: typeof item.position === 'string' && item.position ? item.position : 'in_chat',
 					depth: typeof item.depth === 'number' && Number.isFinite(item.depth) ? item.depth : 0,
+					...(typeof item.order === 'number' && Number.isFinite(item.order)
+						? { order: item.order }
+						: {}),
+					...(typeof item.filter === 'function' || typeof item.filter === 'string'
+						? { filter: item.filter }
+						: {}),
 					once: once || Boolean(item.once),
 					inFlight: false
 				});
@@ -356,6 +536,15 @@ class CompatHostRuntime implements CompatGlobal {
 			}
 			// position 'none' only feeds lorebook scanning in ST, which we don't do, so it never reaches the prompt.
 			if (entry.position === 'none') continue;
+			if (typeof entry.filter === 'function') {
+				let allowed = false;
+				try {
+					allowed = Boolean(entry.filter());
+				} catch {
+					allowed = false;
+				}
+				if (!allowed) continue;
+			}
 			if (
 				(entry.role === 'system' || entry.role === 'user' || entry.role === 'assistant') &&
 				entry.content.trim() !== ''
@@ -364,7 +553,8 @@ class CompatHostRuntime implements CompatGlobal {
 					role: entry.role,
 					content: entry.content,
 					position: entry.position,
-					depth: entry.depth
+					depth: entry.depth,
+					...(entry.order !== undefined ? { order: entry.order } : {})
 				});
 			}
 		}
@@ -427,11 +617,19 @@ class CompatHostRuntime implements CompatGlobal {
 
 	substitudeMacros = (text: string): string => {
 		if (!text) return '';
+		let out = evaluateRegisteredMacros(text);
+		for (const entry of this.macroLikeEntries) {
+			const re = new RegExp(entry.regex.source, entry.regex.flags);
+			out =
+				typeof entry.replace === 'function'
+					? out.replace(re, entry.replace as (...args: string[]) => string)
+					: out.replace(re, entry.replace);
+		}
 		const charName =
 			this.cache.chatDetail?.display?.char_name ?? this.cache.chatDetail?.character_name ?? '';
 		const userName =
 			this.cache.chatDetail?.display?.user_name ?? this.cache.chatDetail?.persona_name ?? 'User';
-		let out = applyDisplayMacros(text, { charName, userName });
+		out = applyDisplayMacros(out, { charName, userName });
 		out = out.replace(/\{\{lastMessageId\}\}/gi, String(this.getLastMessageId()));
 		out = out.replace(/\{\{getvar::([^}]+)\}\}/gi, (_m, name: string) => {
 			const v = this.cache.variables.chat[name.trim()];
@@ -485,7 +683,7 @@ class CompatHostRuntime implements CompatGlobal {
 	getTavernRegexes = (option?: TavernRegexOption): TavernRegex[] => {
 		const cached = this.cache.regexes ?? { global: [], character: [], preset: [] };
 		let filtered: RegexScript[];
-		if (!option || typeof option !== 'object') {
+		if (!option || typeof option !== 'object' || option.type === 'all') {
 			filtered = [...cached.global, ...cached.preset, ...cached.character];
 		} else if (option.type === 'global') {
 			filtered = cached.global;
@@ -512,30 +710,10 @@ class CompatHostRuntime implements CompatGlobal {
 		return sortRegexScripts(filtered).map(toTavernRegex);
 	};
 
-	stopGenerationById = (generationId: string): boolean => {
-		if (!generationId) return false;
-		const ctrl = this.activeGenerations.get(generationId);
-		if (!ctrl) return false;
-		this.activeGenerations.delete(generationId);
-		ctrl.abort();
-		return true;
-	};
+	stopGenerationById = (generationId: string): boolean =>
+		this.generateRunner.stopGenerationById(generationId);
 
-	stopAllGeneration = (): boolean => {
-		let stopped = false;
-		if (this.activeGenerations.size > 0) {
-			const ctrls = [...this.activeGenerations.values()];
-			this.activeGenerations.clear();
-			for (const ctrl of ctrls) {
-				ctrl.abort();
-			}
-			stopped = true;
-		}
-		if (this.hooks.onStopGeneration?.()) {
-			stopped = true;
-		}
-		return stopped;
-	};
+	stopAllGeneration = (): boolean => this.generateRunner.stopAllGeneration();
 
 	getCharData = () => {
 		const ch = this.cache.characterDetail;
@@ -768,13 +946,6 @@ class CompatHostRuntime implements CompatGlobal {
 
 	getGlobalWorldbookNames = (): string[] => [];
 
-	rebindCharWorldbooks = async (
-		_charName: string,
-		_worldbooks: Partial<CharWorldbookNames>
-	): Promise<void> => {
-		compatReport.recordUnimplemented(this.getCardName(), 'rebindCharWorldbooks');
-	};
-
 	getOrCreateChatWorldbook = async (
 		_chatName: 'current',
 		worldbookName?: string
@@ -797,10 +968,6 @@ class CompatHostRuntime implements CompatGlobal {
 		selected_global_lorebooks: []
 	});
 
-	setLorebookSettings = (_settings: Partial<LorebookSettings>): void => {
-		compatReport.recordUnimplemented(this.getCardName(), 'setLorebookSettings');
-	};
-
 	getCharLorebooks = (option?: {
 		name?: string;
 		type?: 'all' | 'primary' | 'additional';
@@ -814,10 +981,6 @@ class CompatHostRuntime implements CompatGlobal {
 	};
 
 	getCurrentCharPrimaryLorebook = (): string | null => this.getCharWorldbookNames().primary;
-
-	setCurrentCharLorebooks = async (_lorebooks: Partial<CharWorldbookNames>): Promise<void> => {
-		compatReport.recordUnimplemented(this.getCardName(), 'setCurrentCharLorebooks');
-	};
 
 	getChatLorebook = (): string | null => this.getChatWorldbookName();
 
@@ -1028,18 +1191,20 @@ class CompatHostRuntime implements CompatGlobal {
 		option: GetChatMessagesOption = {}
 	): CompatChatMessage[] {
 		const floors = this.cache.floors;
-		if (floors.length === 0) return [];
 
-		let startIdx = 0;
-		let endIdx = floors.length - 1;
+		let startIdx: number;
+		let endIdx: number;
 
 		if (typeof range === 'number') {
+			if (!Number.isFinite(range) || !Number.isInteger(range)) {
+				throw new Error(`Invalid message range: ${String(range)}`);
+			}
 			const idx = range < 0 ? floors.length + range : range;
 			startIdx = idx;
 			endIdx = idx;
-		} else {
-			const normalized = String(range)
-				.replace(/\{\{lastMessageId\}\}/gi, String(floors.length - 1))
+		} else if (typeof range === 'string') {
+			const normalized = range
+				.replace(/\{\{lastMessageId\}\}/gi, String(Math.max(0, floors.length - 1)))
 				.trim();
 			const rangeMatch = /^(-?\d+)\s*-\s*(-?\d+)$/.exec(normalized);
 			if (rangeMatch) {
@@ -1052,10 +1217,14 @@ class CompatHostRuntime implements CompatGlobal {
 				const idx = single < 0 ? floors.length + single : single;
 				startIdx = idx;
 				endIdx = idx;
+			} else {
+				throw new Error(`Invalid message range: "${range}"`);
 			}
+		} else {
+			throw new Error(`Invalid message range: ${String(range)}`);
 		}
 
-		if (startIdx > endIdx || endIdx < 0 || startIdx >= floors.length) {
+		if (floors.length === 0 || startIdx > endIdx || endIdx < 0 || startIdx >= floors.length) {
 			return [];
 		}
 		startIdx = Math.max(0, startIdx);
@@ -1084,7 +1253,8 @@ class CompatHostRuntime implements CompatGlobal {
 						extra: f.extra,
 						swipe_id: f.swipe_id,
 						swipes: f.swipes,
-						swipes_data: f.swipes_data
+						swipes_data: f.swipes_data,
+						swipes_info: f.swipes_info
 					})
 				);
 			} else {
@@ -1118,23 +1288,82 @@ class CompatHostRuntime implements CompatGlobal {
 			if (idx === -1) continue;
 			const floor = this.cache.floors[idx];
 
+			const metaPatch: {
+				content?: string;
+				is_hidden?: boolean;
+				extra?: Record<string, unknown>;
+				source: 'script';
+			} = { source: 'script' };
+			let hasMetaPatch = false;
+
 			if (upd.message !== undefined && upd.message !== floor.message) {
 				floor.message = upd.message;
 				const swipeIdx = floor.swipe_id ?? 0;
 				if (Array.isArray(floor.swipes) && swipeIdx >= 0 && swipeIdx < floor.swipes.length) {
 					floor.swipes[swipeIdx] = upd.message;
 				}
+				metaPatch.content = upd.message;
+				hasMetaPatch = true;
+			}
+			if (upd.is_hidden !== undefined) {
+				const nextHidden = Boolean(upd.is_hidden);
+				if (nextHidden !== Boolean(floor.is_hidden)) {
+					metaPatch.is_hidden = nextHidden;
+					hasMetaPatch = true;
+					this.cache.setMessageMetaLocal(floor.message_id, { is_hidden: nextHidden });
+				}
+			}
+			if (upd.extra !== undefined) {
+				const nextExtra = isPlainObject(upd.extra) ? deepClone(upd.extra) : {};
+				metaPatch.extra = nextExtra;
+				hasMetaPatch = true;
+				this.cache.setMessageMetaLocal(floor.message_id, { extra: nextExtra });
+			}
+			if (hasMetaPatch) {
 				try {
-					await api.patchMessage(floor.dbId, upd.message);
+					await api.patchMessageMeta(floor.dbId, metaPatch);
 				} catch (err) {
 					compatReport.recordWriteFailure(
-						`patchMessage(#${floor.message_id})`,
+						`patchMessageMeta(#${floor.message_id})`,
 						err instanceof ApiError ? err.message : String(err)
 					);
 				}
 			}
-			if (upd.data && typeof upd.data === 'object' && !Array.isArray(upd.data)) {
-				this.cache.setMessageVars(floor.message_id, upd.data as Record<string, unknown>);
+			if (upd.data && isPlainObject(upd.data)) {
+				this.cache.setMessageVars(floor.message_id, upd.data);
+			}
+			if (Array.isArray(upd.swipes_data)) {
+				const activeIdx = floor.swipe_id ?? 0;
+				floor.swipes_data = upd.swipes_data.map((entry) =>
+					isPlainObject(entry) ? deepClone(entry) : {}
+				);
+				for (let i = 0; i < upd.swipes_data.length; i++) {
+					const entry = upd.swipes_data[i];
+					if (!isPlainObject(entry)) continue;
+					if (i === activeIdx) {
+						if (!upd.data) {
+							this.cache.setMessageVars(floor.message_id, entry);
+						}
+						continue;
+					}
+					const siblingId = floor.siblingIds[i];
+					if (siblingId === undefined) continue;
+					const compatVars: Record<string, unknown> = {};
+					for (const [k, v] of Object.entries(entry)) {
+						if (k !== 'stat_data') compatVars[k] = deepClone(v);
+					}
+					try {
+						await api.putMessageCompatVars(siblingId, compatVars);
+						if (isPlainObject(entry.stat_data)) {
+							await api.putMessageRawState(siblingId, deepClone(entry.stat_data));
+						}
+					} catch (err) {
+						compatReport.recordWriteFailure(
+							`setSwipesData(#${floor.message_id}[${i}])`,
+							err instanceof ApiError ? err.message : String(err)
+						);
+					}
+				}
 			}
 			if (
 				typeof upd.swipe_id === 'number' &&
@@ -1182,6 +1411,8 @@ class CompatHostRuntime implements CompatGlobal {
 		items: Array<{
 			role: 'system' | 'assistant' | 'user';
 			message: string;
+			is_hidden?: boolean;
+			extra?: Record<string, unknown>;
 			data?: Record<string, unknown>;
 		}>,
 		option: CreateChatMessagesOption = {}
@@ -1191,17 +1422,60 @@ class CompatHostRuntime implements CompatGlobal {
 		const refresh = option.refresh ?? 'affected';
 		const createdIds: number[] = [];
 
-		for (const item of items) {
+		for (let i = 0; i < items.length; i++) {
+			const item = items[i];
 			try {
 				let compatVars: Record<string, unknown> | undefined;
-				if (item.data && typeof item.data === 'object' && !Array.isArray(item.data)) {
+				let statData: Record<string, unknown> | undefined;
+				if (item.data && isPlainObject(item.data)) {
 					const filtered: Record<string, unknown> = {};
 					for (const [k, v] of Object.entries(item.data)) {
-						if (k !== 'stat_data') filtered[k] = v;
+						if (k === 'stat_data') {
+							if (isPlainObject(v)) statData = deepClone(v);
+						} else {
+							filtered[k] = v;
+						}
 					}
 					if (Object.keys(filtered).length > 0) compatVars = filtered;
 				}
-				const msg = await api.appendChatMessage(chatId, item.role, item.message ?? '', compatVars);
+				const msgOptions: {
+					is_hidden?: boolean;
+					extra?: Record<string, unknown>;
+					insert_at?: number;
+					insert_before?: number;
+					leaf_id?: number;
+				} = {};
+				if (item.is_hidden !== undefined) {
+					msgOptions.is_hidden = Boolean(item.is_hidden);
+				}
+				if (item.extra !== undefined && isPlainObject(item.extra)) {
+					msgOptions.extra = deepClone(item.extra);
+				}
+				if (typeof option.insert_at === 'number' && Number.isInteger(option.insert_at)) {
+					msgOptions.insert_at = option.insert_at + i;
+					if (this.cache.currentLeafId !== null) {
+						msgOptions.leaf_id = this.cache.currentLeafId;
+					}
+				} else if (
+					typeof option.insert_before === 'number' &&
+					Number.isInteger(option.insert_before)
+				) {
+					msgOptions.insert_before = option.insert_before + i;
+					if (this.cache.currentLeafId !== null) {
+						msgOptions.leaf_id = this.cache.currentLeafId;
+					}
+				}
+				const hasMsgOptions = Object.keys(msgOptions).length > 0;
+				const msg = await api.appendChatMessage(
+					chatId,
+					item.role,
+					item.message ?? '',
+					compatVars,
+					hasMsgOptions ? msgOptions : undefined
+				);
+				if (statData) {
+					await api.putMessageRawState(msg.id, statData);
+				}
 				createdIds.push(msg.floor);
 			} catch (err) {
 				compatReport.recordWriteFailure(
@@ -1216,7 +1490,8 @@ class CompatHostRuntime implements CompatGlobal {
 			await this.hooks.onRefreshChat?.();
 		}
 		for (const id of createdIds) {
-			const f = this.cache.floors[id];
+			const idx = this.cache.resolveFloorIndex(id);
+			const f = idx !== -1 ? this.cache.floors[idx] : undefined;
 			if (f?.role === 'user') {
 				await this.bus.emit(tavern_events.MESSAGE_SENT, id, 'extension');
 			} else {
@@ -1229,150 +1504,40 @@ class CompatHostRuntime implements CompatGlobal {
 		ids: number[],
 		option: SetChatMessagesOption = {}
 	): Promise<void> {
+		const chatId = this.cache.chatId;
+		if (!chatId) return;
 		const refresh = option.refresh ?? 'affected';
-		const dbIds: Array<{ floor: number; dbId: number }> = [];
+		const floorSet = new Set<number>();
 		for (const rawId of ids) {
 			const idx = this.cache.resolveFloorIndex(rawId);
-			if (idx !== -1) {
-				dbIds.push({ floor: this.cache.floors[idx].message_id, dbId: this.cache.floors[idx].dbId });
-			}
+			if (idx === -1) continue;
+			const floor = this.cache.floors[idx].message_id;
+			if (floor === 0) continue;
+			floorSet.add(floor);
 		}
-		// Delete highest floors first so earlier IDs aren't removed as descendants prematurely
-		dbIds.sort((a, b) => b.floor - a.floor);
-		const deletedFloors: number[] = [];
-		for (const item of dbIds) {
-			if (item.floor === 0) continue;
-			try {
-				await api.deleteMessage(item.dbId);
-				deletedFloors.push(item.floor);
-			} catch (err) {
-				compatReport.recordWriteFailure(
-					`deleteMessage(#${item.floor})`,
-					err instanceof ApiError ? err.message : String(err)
-				);
-			}
+		const targetFloors = [...floorSet];
+		if (targetFloors.length === 0) return;
+
+		let deletedFloors: number[] = [];
+		try {
+			const res = await api.spliceDeleteMessages(chatId, {
+				leaf_id: this.cache.currentLeafId ?? 0,
+				floors: targetFloors
+			});
+			deletedFloors = Array.isArray(res?.deleted_floors) ? res.deleted_floors : [];
+		} catch (err) {
+			compatReport.recordWriteFailure(
+				`spliceDeleteMessages(${targetFloors.join(',')})`,
+				err instanceof ApiError ? err.message : String(err)
+			);
 		}
-		await this.refreshCache(this.cache.chatId);
+		await this.refreshCache(chatId);
 		if (refresh !== 'none') {
 			await this.hooks.onRefreshChat?.();
 		}
 		for (const floor of deletedFloors) {
 			await this.bus.emit(tavern_events.MESSAGE_DELETED, floor);
 		}
-	}
-
-	private async runGenerate(config: GenerateOptions): Promise<string> {
-		const chatId = this.cache.chatId;
-		if (!chatId) throw new Error('no active chat');
-		const genId =
-			config.generation_id || `gen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-		const ctrl = new AbortController();
-		this.activeGenerations.set(genId, ctrl);
-		await this.bus.emit(iframe_events.GENERATION_STARTED, genId);
-		try {
-			const res = await api.generateCompatText(
-				chatId,
-				{
-					mode: 'generate',
-					user_input: config.user_input ?? ''
-				},
-				ctrl.signal
-			);
-			await this.bus.emit(iframe_events.GENERATION_ENDED, res.text, genId);
-			return res.text;
-		} catch (err) {
-			await this.bus.emit(iframe_events.GENERATION_ENDED, '', genId);
-			throw err;
-		} finally {
-			if (this.activeGenerations.get(genId) === ctrl) {
-				this.activeGenerations.delete(genId);
-			}
-		}
-	}
-
-	private async runGenerateRaw(config: GenerateOptions): Promise<string> {
-		const chatId = this.cache.chatId;
-		if (!chatId) throw new Error('no active chat');
-		const genId =
-			config.generation_id || `genraw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-		const ctrl = new AbortController();
-		this.activeGenerations.set(genId, ctrl);
-		await this.bus.emit(iframe_events.GENERATION_STARTED, genId);
-
-		const prompts: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
-		const ch = this.cache.characterDetail;
-		for (const item of config.ordered_prompts ?? []) {
-			if (typeof item === 'string') {
-				switch (item) {
-					case 'char_description':
-						if (ch?.description) prompts.push({ role: 'system', content: ch.description });
-						break;
-					case 'char_personality':
-						if (ch?.personality) prompts.push({ role: 'system', content: ch.personality });
-						break;
-					case 'scenario':
-						if (ch?.scenario) prompts.push({ role: 'system', content: ch.scenario });
-						break;
-					case 'chat_history':
-						for (const f of this.cache.floors) {
-							prompts.push({ role: f.role, content: f.message });
-						}
-						break;
-					case 'user_input':
-						if (config.user_input) {
-							prompts.push({ role: 'user', content: config.user_input });
-						}
-						break;
-				}
-			} else if (item && typeof item === 'object' && 'content' in item) {
-				prompts.push({ role: item.role, content: item.content });
-			}
-		}
-
-		try {
-			const res = await api.generateCompatText(
-				chatId,
-				{
-					mode: 'raw',
-					user_input: prompts.length === 0 ? (config.user_input ?? '') : '',
-					prompts
-				},
-				ctrl.signal
-			);
-			await this.bus.emit(iframe_events.GENERATION_ENDED, res.text, genId);
-			return res.text;
-		} catch (err) {
-			await this.bus.emit(iframe_events.GENERATION_ENDED, '', genId);
-			throw err;
-		} finally {
-			if (this.activeGenerations.get(genId) === ctrl) {
-				this.activeGenerations.delete(genId);
-			}
-		}
-	}
-
-	private async runCallGenerate(opts: CallGenerateOptions) {
-		const chatId = this.cache.chatId;
-		if (!chatId) throw new Error('no active chat');
-		const sessionId = `xb-${Date.now()}`;
-		const prompts = [...(opts.orderedPrompts ?? []), ...(opts.injections ?? [])].filter(
-			(p): p is { role: 'system' | 'user' | 'assistant'; content: string } =>
-				typeof p === 'object' && p !== null && 'role' in p && 'content' in p
-		);
-		const res = await api.generateCompatText(chatId, {
-			mode: prompts.length > 0 ? 'raw' : 'generate',
-			user_input: opts.userInput ?? '',
-			prompts: prompts.length > 0 ? prompts : undefined
-		});
-		if (opts.streaming?.onChunk) {
-			opts.streaming.onChunk(res.text, res.text);
-		}
-		return {
-			success: true,
-			result: res.text,
-			sessionId,
-			metadata: {}
-		};
 	}
 
 	private buildSlashContext(boundFloor: number | undefined): SlashExecContext {
@@ -1382,6 +1547,18 @@ class CompatHostRuntime implements CompatGlobal {
 				const cur = this.cache.getScopeVars(scope);
 				cur[name] = value;
 				this.cache.setScopeVars(scope, cur);
+			},
+			getChatVarPath: (path) => getByPath(this.cache.variables.chat, path),
+			setChatVarPath: (path, val) => {
+				const cur = this.cache.getScopeVars('chat');
+				setByPath(cur, path, val);
+				this.cache.setScopeVars('chat', cur);
+			},
+			deleteChatVarPath: (path) => {
+				const cur = this.cache.getScopeVars('chat');
+				if (deleteByPath(cur, path)) {
+					this.cache.setScopeVars('chat', cur);
+				}
 			},
 			getMessageVar: (path) => {
 				const targetFloor = boundFloor !== undefined ? boundFloor : 'latest';
@@ -1400,6 +1577,62 @@ class CompatHostRuntime implements CompatGlobal {
 				deleteByPath(stat, path);
 				this.cache.setMessageStateData(targetFloor, stat);
 			},
+			startXbGen: (opts: XbGenSlashOptions) =>
+				this.xbStreaming.start(
+					{
+						id: opts.id,
+						prompt: opts.prompt,
+						originalPrompt: opts.prompt,
+						nonstream: opts.nonstream
+					},
+					() => {
+						const orderedPrompts: Array<
+							string | { role: 'system' | 'user' | 'assistant'; content: string }
+						> = [];
+						if (opts.system) {
+							orderedPrompts.push({ role: 'system', content: opts.system });
+						}
+						if (opts.top) {
+							orderedPrompts.push({ role: 'system', content: opts.top });
+						}
+						if (opts.mode === 'raw' && opts.position === 'history') {
+							orderedPrompts.push('chat_history');
+						}
+						if (opts.prompt) {
+							orderedPrompts.push({ role: 'user', content: opts.prompt });
+						}
+						if (opts.bottom) {
+							orderedPrompts.push({ role: 'system', content: opts.bottom });
+						}
+						const injects = (opts.addon ?? []).map((content) => ({
+							role: 'system' as const,
+							content
+						}));
+						const genCfg: GenerateOptions = {
+							generation_id: opts.id,
+							user_input: opts.prompt,
+							should_stream: !opts.nonstream,
+							should_silence: opts.quiet,
+							...(opts.mode === 'raw' && orderedPrompts.length > 0
+								? { ordered_prompts: orderedPrompts }
+								: {}),
+							...(injects.length > 0 ? { injects } : {}),
+							...(opts.model || opts.temperature !== undefined || opts.max_tokens !== undefined
+								? {
+										custom_api: {
+											...(opts.model ? { model: opts.model } : {}),
+											...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+											...(opts.max_tokens !== undefined ? { max_tokens: opts.max_tokens } : {})
+										}
+									}
+								: {})
+						};
+						return this.generateRunner.startStream(opts.mode, genCfg);
+					}
+				),
+			evalEjs: (code: string, opts: EjsEvalSlashOptions) =>
+				this.ejsTemplate.evalTemplate(code, opts.ctx),
+			refreshEjs: () => this.ejsTemplate.refreshWorldInfo(),
 			echo: (text) => {
 				this.hooks.onToast?.('info', text);
 			},
@@ -1420,13 +1653,15 @@ class CompatHostRuntime implements CompatGlobal {
 				}
 			},
 			gen: async (prompt) => {
-				return this.runGenerate({ user_input: prompt });
+				const res = await this.generateRunner.runGenerate({ user_input: prompt });
+				return typeof res === 'string' ? res : res.text;
 			},
 			genraw: async (prompt) => {
-				return this.runGenerateRaw({
+				const res = await this.generateRunner.runGenerateRaw({
 					user_input: prompt,
 					ordered_prompts: ['user_input']
 				});
+				return typeof res === 'string' ? res : res.text;
 			},
 			substitudeMacros: this.substitudeMacros,
 			reportUnknown: (cmd) => {
@@ -1553,57 +1788,62 @@ class CompatHostRuntime implements CompatGlobal {
 			executeSlashCommand(cmd, this.buildSlashContext(boundFloor));
 		const STscript = triggerSlash;
 
-		const generate = (cfg: GenerateOptions = {}) => this.runGenerate(cfg);
-		const generateRaw = (cfg: GenerateOptions = {}) => this.runGenerateRaw(cfg);
-		const callGenerate = (opts: CallGenerateOptions = {}) => this.runCallGenerate(opts);
+		const generate = (cfg: GenerateOptions = {}) => this.generateRunner.runGenerate(cfg);
+		const generateRaw = (cfg: GenerateOptions = {}) => this.generateRunner.runGenerateRaw(cfg);
+		const callGenerate = (opts: CallGenerateOptions = {}) =>
+			this.generateRunner.runCallGenerate(opts);
 
 		const Mvu = createMvuGlobal(this.cache, this.bus, () => boundFloor, {
 			getScriptKey: () => stableScriptKey,
-			substituteMacros: this.substitudeMacros
+			substituteMacros: this.substitudeMacros,
+			runExtraGenerate: this.runExtraGenerate,
+			duringExtraAnalysis: this.duringExtraAnalysis,
+			getBackgroundProfile: () => this.cache.bootstrap.background_profile || undefined
 		});
 
 		const waitGlobalInitialized = async (name: string): Promise<unknown> => {
 			if (name === 'Mvu') return Mvu;
+			if (name === 'EjsTemplate') return this.ejsTemplate;
+			if (name === 'xiaobaixStreamingGeneration') return this.xbStreaming;
 			const win = req.iframeWindow as unknown as Record<string, unknown> | undefined;
 			if (win && name in win) return win[name];
+			const gt = globalThis as Record<string, unknown>;
+			if (name in gt) return gt[name];
 			return baseBindings[name];
 		};
 
 		const SillyTavern = {
-			getContext: () => ({
-				chat: this.cache.floors.map((f) => ({
-					name: f.name,
-					is_user: f.role === 'user',
-					is_system: f.role === 'system',
-					mes: f.message,
-					swipe_id: f.swipe_id ?? 0,
-					swipes: f.swipes ?? [f.message],
-					variables: f.swipes_data?.length ? deepClone(f.swipes_data) : [deepClone(f.data)]
-				})),
-				name1:
-					this.cache.chatDetail?.display?.user_name ??
-					this.cache.chatDetail?.persona_name ??
-					'User',
-				name2:
-					this.cache.chatDetail?.display?.char_name ?? this.cache.chatDetail?.character_name ?? '',
-				characters: this.cache.stCharacter ? [this.cache.stCharacter] : [],
-				characterId: this.cache.stCharacter ? '0' : undefined,
-				chatId: String(this.cache.chatId),
-				eventSource: {
-					on: eventOn,
-					once: eventOnce,
-					off: eventRemoveListener,
-					removeListener: eventRemoveListener,
-					emit: eventEmit,
-					emitAndWait: eventEmitAndWait
-				},
-				eventTypes: st_event_types,
-				event_types: st_event_types,
-				substituteParams: this.substitudeMacros
-			})
+			getContext: () =>
+				buildIframeSTContext({
+					cache: this.cache,
+					chatId: String(this.cache.chatId || ''),
+					substituteParams: this.substitudeMacros,
+					executeSlashCommandsWithOptions: async (text) => {
+						const result = emptySlashCommandResult();
+						try {
+							result.pipe = await triggerSlash(text);
+						} catch (err) {
+							result.isError = true;
+							result.errorMessage = err instanceof Error ? err.message : String(err);
+						}
+						return result;
+					},
+					eventSource: {
+						on: eventOn,
+						once: eventOnce,
+						off: eventRemoveListener,
+						removeListener: eventRemoveListener,
+						emit: eventEmit,
+						emitAndWait: eventEmitAndWait
+					}
+				})
 		};
 
 		const baseBindings: Record<string, unknown> = {
+			...this.audioManager,
+			...this.thSystem,
+			...this.thCrud,
+			...this.thMisc,
 			getVariables,
 			getAllVariables,
 			replaceVariables,
@@ -1618,7 +1858,13 @@ class CompatHostRuntime implements CompatGlobal {
 				opt?: SetChatMessagesOption
 			) => this.setChatMessages(msgs, opt),
 			createChatMessages: (
-				msgs: Array<{ role: 'system' | 'assistant' | 'user'; message: string }>,
+				msgs: Array<{
+					role: 'system' | 'assistant' | 'user';
+					message: string;
+					is_hidden?: boolean;
+					extra?: Record<string, unknown>;
+					data?: Record<string, unknown>;
+				}>,
 				opt?: CreateChatMessagesOption
 			) => this.createChatMessages(msgs, opt),
 			deleteChatMessages: (ids: number[], opt?: SetChatMessagesOption) =>
@@ -1664,7 +1910,6 @@ class CompatHostRuntime implements CompatGlobal {
 			getCharAvatarPath: this.getCharAvatarPath,
 			getCharWorldbookNames: this.getCharWorldbookNames,
 			getGlobalWorldbookNames: this.getGlobalWorldbookNames,
-			rebindCharWorldbooks: this.rebindCharWorldbooks,
 			getWorldbookNames: this.getWorldbookNames,
 			getChatWorldbookName: this.getChatWorldbookName,
 			rebindChatWorldbook: this.rebindChatWorldbook,
@@ -1679,10 +1924,8 @@ class CompatHostRuntime implements CompatGlobal {
 			deleteWorldbookEntries: this.deleteWorldbookEntries,
 			getLorebooks: this.getLorebooks,
 			getLorebookSettings: this.getLorebookSettings,
-			setLorebookSettings: this.setLorebookSettings,
 			getCharLorebooks: this.getCharLorebooks,
 			getCurrentCharPrimaryLorebook: this.getCurrentCharPrimaryLorebook,
-			setCurrentCharLorebooks: this.setCurrentCharLorebooks,
 			getChatLorebook: this.getChatLorebook,
 			setChatLorebook: this.setChatLorebook,
 			getOrCreateChatLorebook: this.getOrCreateChatLorebook,
@@ -1705,6 +1948,8 @@ class CompatHostRuntime implements CompatGlobal {
 			getScriptId: () => req.scriptId || ownerId,
 			SillyTavern,
 			Mvu,
+			EjsTemplate: this.ejsTemplate,
+			xiaobaixStreamingGeneration: this.xbStreaming,
 			waitGlobalInitialized
 		};
 
@@ -1712,14 +1957,17 @@ class CompatHostRuntime implements CompatGlobal {
 		// Known-but-unimplemented APIs become reporting stubs so bare calls show
 		// up in the compat panel instead of throwing a (often swallowed) ReferenceError.
 		const stubs: Record<string, unknown> = {};
+		const stubNames: string[] = [];
 		for (const name of KNOWN_TAVERN_HELPER_APIS) {
 			if (!(name in baseBindings)) {
+				stubNames.push(name);
 				stubs[name] = (..._args: unknown[]) => {
 					compatReport.recordUnimplemented(this.getCardName(), name);
 					return undefined;
 				};
 			}
 		}
+		this.lastStubApis = stubNames;
 		return {
 			...stubs,
 			...baseBindings,
@@ -1734,14 +1982,26 @@ export function installCompatHost(): CompatHostRuntime {
 	const w = window as unknown as {
 		AgenTavernCompat?: CompatHostRuntime;
 		Mvu?: ReturnType<typeof createMvuGlobal>;
+		EjsTemplate?: ReturnType<typeof createEjsTemplateGlobal>;
+		xiaobaixStreamingGeneration?: XiaobaixStreamingManager;
 	};
 	if (!singleton) {
 		singleton = new CompatHostRuntime();
 		singleton.topST.install();
+		registerMvuExportedEventListeners(singleton.bus, singleton.cache, {
+			substituteMacros: singleton.substitudeMacros,
+			mvu: singleton.topMvu
+		});
 	}
 	w.AgenTavernCompat = singleton;
 	if (!w.Mvu) {
 		w.Mvu = singleton.topMvu;
+	}
+	if (!w.EjsTemplate) {
+		w.EjsTemplate = singleton.ejsTemplate;
+	}
+	if (!w.xiaobaixStreamingGeneration) {
+		w.xiaobaixStreamingGeneration = singleton.xbStreaming;
 	}
 	return singleton;
 }

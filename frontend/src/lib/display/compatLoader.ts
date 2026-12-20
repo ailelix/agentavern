@@ -10,6 +10,7 @@ export interface CompatInjectPrompt {
 	content: string;
 	position?: string;
 	depth?: number;
+	order?: number;
 }
 
 export interface CompatGlobal {
@@ -17,6 +18,10 @@ export interface CompatGlobal {
 	setHooks?: (hooks: Record<string, unknown>) => void;
 	refreshCache?: (chatId?: number) => Promise<void>;
 	emitHostEvent?: (event: string, ...args: unknown[]) => Promise<void>;
+	emitStickyHostEvent?: (event: string, ...args: unknown[]) => Promise<void>;
+	maybeAutoParseMvu?: (floor?: number) => Promise<boolean>;
+	registerMessageElement?: (floor: number, el: HTMLElement) => void;
+	unregisterMessageElement?: (floor: number) => void;
 	captureMvuData?: (floors: number[]) => Record<number, MvuData>;
 	emitMvuVariableUpdates?: (oldData: Record<number, MvuData>) => Promise<void>;
 	getAllScriptButtons?: () => Array<{ scriptId: string; buttons: ScriptButtonView[] }>;
@@ -51,6 +56,27 @@ export function getLoadedCompat(): CompatGlobal | null {
 
 export async function emitIfCompatLoaded(event: string, ...args: unknown[]): Promise<void> {
 	await loadedCompat?.emitHostEvent?.(event, ...args);
+}
+
+export async function emitStickyHostEventIfLoaded(
+	event: string,
+	...args: unknown[]
+): Promise<void> {
+	await loadedCompat?.emitStickyHostEvent?.(event, ...args);
+}
+
+export async function maybeAutoParseMvuMessageIfLoaded(floor?: number): Promise<boolean> {
+	if (!loadedCompat?.maybeAutoParseMvu) return false;
+	return loadedCompat.maybeAutoParseMvu(floor);
+}
+
+export function registerMessageElementIfLoaded(floor: number, el: HTMLElement | null): void {
+	if (!loadedCompat) return;
+	if (el) {
+		loadedCompat.registerMessageElement?.(floor, el);
+	} else {
+		loadedCompat.unregisterMessageElement?.(floor);
+	}
 }
 
 export function captureMvuDataIfLoaded(floors: number[]): Record<number, MvuData> | null {

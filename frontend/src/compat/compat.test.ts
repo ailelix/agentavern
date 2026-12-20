@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { compatReport } from '../lib/compatReport.ts';
 import { tavern_events } from './events.ts';
+import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 
 // router.svelte.ts uses Svelte 5 $state runes that Node cannot execute directly.
 registerHooks({
@@ -316,26 +317,38 @@ describe('A2: variable scope safety, swipe cache, and message ops', () => {
 		host.unregisterIframe('iframe-a2-set');
 	});
 
-	it('deleteChatMessages emits MESSAGE_DELETED only for actually deleted floors', async () => {
+	it('deleteChatMessages uses splice-delete (never DELETE /api/messages) and emits MESSAGE_DELETED only for deleted_floors', async () => {
 		const host = installCompatHost();
 		setupMockChat(host, [
 			{ id: 10, floor: 0, role: 'assistant', content: 'greeting' },
 			{ id: 11, floor: 1, role: 'user', content: 'ok' },
-			{ id: 12, floor: 2, role: 'assistant', content: 'fail delete' }
+			{ id: 12, floor: 2, role: 'assistant', content: 'keep' }
 		]);
+		host.cache.currentLeafId = 12;
 
+		let legacyDeleteCalls = 0;
+		const splicePayloads: Array<{ leaf_id: number; floors: number[] }> = [];
 		fetchHandler = (url, init) => {
-			if (url === '/api/messages/11' && init?.method === 'DELETE') {
+			if (url.startsWith('/api/messages/') && init?.method === 'DELETE') {
+				legacyDeleteCalls++;
 				return new Response(null, { status: 204 });
 			}
-			if (url === '/api/messages/12' && init?.method === 'DELETE') {
-				return jsonResponse({ error: 'boom' }, 500);
+			if (url === '/api/chats/1/messages/splice-delete' && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body ?? '{}')) as {
+					leaf_id: number;
+					floors: number[];
+				};
+				splicePayloads.push(body);
+				if (body.floors.includes(99)) {
+					return jsonResponse({ error: 'boom' }, 500);
+				}
+				return jsonResponse({ deleted_floors: [1], current_leaf_id: 12 });
 			}
 			if (url.startsWith('/api/chats/1')) {
 				return jsonResponse(
 					makeSampleChat([
 						{ id: 10, floor: 0, role: 'assistant', content: 'greeting' },
-						{ id: 12, floor: 1, role: 'assistant', content: 'fail delete' }
+						{ id: 12, floor: 1, role: 'assistant', content: 'keep' }
 					])
 				);
 			}
@@ -357,6 +370,25 @@ describe('A2: variable scope safety, swipe cache, and message ops', () => {
 		) => Promise<void>;
 		await deleteChatMessages([0, 1, 2], { refresh: 'none' });
 
+		assert.equal(legacyDeleteCalls, 0);
+		assert.deepEqual(splicePayloads, [{ leaf_id: 12, floors: [1, 2] }]);
+		assert.deepEqual(deleted, [1]);
+
+		// Verify 500 failure records a writeFailure without emitting MESSAGE_DELETED
+		fetchHandler = (url, init) => {
+			if (url === '/api/chats/1/messages/splice-delete' && init?.method === 'POST') {
+				return jsonResponse({ error: 'boom' }, 500);
+			}
+			if (url.startsWith('/api/chats/1')) {
+				return jsonResponse(makeSampleChat([{ id: 10, floor: 0, role: 'assistant', content: 'g' }]));
+			}
+			if (url.startsWith('/api/variables')) return jsonResponse({});
+			if (url.includes('/state/raw')) return jsonResponse({ data: {}, schema: null });
+			if (url.includes('/lorebooks')) return jsonResponse([]);
+			if (url.startsWith('/api/characters/')) return jsonResponse({ id: 10, name: 'Alice' });
+			return jsonResponse({});
+		};
+		await deleteChatMessages([1], { refresh: 'none' });
 		assert.deepEqual(deleted, [1]);
 		assert.equal(compatReport.snapshot().writeFailures.length, 1);
 		host.unregisterIframe('iframe-a2-del');
@@ -1328,8 +1360,11 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		});
 		const unimpl = compatReport.snapshot().unimplemented.map((u) => u.api);
 		assert.ok(unimpl.includes('setLorebookSettings'));
-		assert.ok(unimpl.includes('rebindCharWorldbooks'));
-		assert.ok(unimpl.includes('setCurrentCharLorebooks'));
+		assert.ok(
+			unimpl.some((name) => name.startsWith('rebindCharWorldbooks (additional binds to current chat only')),
+			`Expected ADR-0004 note for rebindCharWorldbooks additional, got: ${JSON.stringify(unimpl)}`
+		);
+		assert.ok(!unimpl.includes('setCurrentCharLorebooks'));
 
 		host.unregisterIframe('script-legacy-lb');
 	});
@@ -1816,5 +1851,242 @@ describe('W4 11a: CompatSyncCache bootstrap, metadata, swipes_info, and currentL
 		assert.equal(cache.regexes.preset[0].name, 'TestRule');
 		assert.deepEqual(cache.regexes.global, []);
 		assert.deepEqual(cache.regexes.character, []);
+	});
+});
+
+describe('W4 11b: full Wave 3 wiring, 135/135 APIs, globals, macros, and CRUD contracts', () => {
+	it('implements all 135 KNOWN_TAVERN_HELPER_APIS in baseBindings with zero reporting stubs', () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 1, floor: 0, role: 'assistant', content: 'hello' }]);
+
+		assert.equal(KNOWN_TAVERN_HELPER_APIS.length, 135);
+		const bindings = host.createIframeBindings({ iframeId: 'iframe-11b-all' });
+
+		assert.deepEqual(host.lastStubApis, []);
+		for (const name of KNOWN_TAVERN_HELPER_APIS) {
+			assert.equal(
+				typeof bindings[name],
+				'function',
+				`Expected KNOWN_TAVERN_HELPER_APIS entry "${name}" to be a bound function`
+			);
+		}
+		assert.ok(bindings.EjsTemplate);
+		assert.ok(bindings.xiaobaixStreamingGeneration);
+		host.unregisterIframe('iframe-11b-all');
+	});
+
+	it('installs window globals and replays sticky global_Mvu_initialized to late eventOnce listeners', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 1, floor: 0, role: 'assistant', content: 'hello' }]);
+
+		assert.ok(windowObj.SillyTavern, 'window.SillyTavern should be installed');
+		assert.ok(windowObj.Mvu, 'window.Mvu should be installed');
+		assert.ok(windowObj.EjsTemplate, 'window.EjsTemplate should be installed');
+		assert.ok(
+			windowObj.xiaobaixStreamingGeneration,
+			'window.xiaobaixStreamingGeneration should be installed'
+		);
+
+		const bindings = host.createIframeBindings({ iframeId: 'iframe-11b-sticky' });
+		const eventOnce = bindings.eventOnce as (ev: string, fn: (...args: unknown[]) => void) => void;
+		const received = await new Promise<unknown[]>((resolve) => {
+			eventOnce('global_Mvu_initialized', (...args) => resolve(args));
+		});
+		assert.equal(received[0], windowObj.Mvu);
+		host.unregisterIframe('iframe-11b-sticky');
+	});
+
+	it('throws on invalid getChatMessages range and returns is_hidden, extra, and swipes_info', () => {
+		const host = installCompatHost();
+		setupMockChat(host, [
+			{ id: 10, floor: 0, role: 'assistant', content: 'first' },
+			{ id: 11, floor: 1, role: 'user', content: 'second' }
+		]);
+		host.cache.floors[1].is_hidden = true;
+		host.cache.floors[1].extra = { mvu: { status: 'pending', content_hash: 'abc' } };
+		host.cache.floors[1].swipes_info = [{ send_date: '2026-01-01T00:00:00Z', extra: { tag: 'v1' } }];
+
+		const bindings = host.createIframeBindings({ iframeId: 'iframe-11b-get' });
+		const getChatMessages = bindings.getChatMessages as (
+			range: unknown,
+			opt?: { include_swipes?: boolean }
+		) => Array<Record<string, unknown>>;
+
+		assert.throws(() => getChatMessages('invalid'));
+		assert.throws(() => getChatMessages('1-abc'));
+		assert.throws(() => getChatMessages(NaN));
+		assert.throws(() => getChatMessages(1.5));
+		assert.throws(() => getChatMessages(null));
+
+		const msgs = getChatMessages('1', { include_swipes: true });
+		assert.equal(msgs.length, 1);
+		assert.equal(msgs[0].is_hidden, true);
+		assert.deepEqual(msgs[0].extra, { mvu: { status: 'pending', content_hash: 'abc' } });
+		assert.deepEqual(msgs[0].swipes_info, [
+			{ send_date: '2026-01-01T00:00:00Z', extra: { tag: 'v1' } }
+		]);
+		host.unregisterIframe('iframe-11b-get');
+	});
+
+	it('sends patchMessageMeta with source=script on setChatMessages and updates local meta cache', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 50, floor: 0, role: 'assistant', content: 'old text' }]);
+
+		const patchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+		fetchHandler = (url, init) => {
+			if (url === '/api/messages/50' && init?.method === 'PATCH') {
+				patchCalls.push({ url, body: JSON.parse(String(init.body ?? '{}')) });
+				return jsonResponse({ id: 50, floor: 0, role: 'assistant', content: 'new text' });
+			}
+			return jsonResponse({});
+		};
+
+		const bindings = host.createIframeBindings({ iframeId: 'iframe-11b-set' });
+		const setChatMessages = bindings.setChatMessages as (
+			updates: Array<Record<string, unknown>>,
+			opt?: { refresh?: string }
+		) => Promise<void>;
+
+		await setChatMessages(
+			[
+				{
+					message_id: 0,
+					message: 'new text',
+					is_hidden: true,
+					extra: { note: 'patched' }
+				}
+			],
+			{ refresh: 'none' }
+		);
+
+		assert.deepEqual(patchCalls, [
+			{
+				url: '/api/messages/50',
+				body: {
+					content: 'new text',
+					is_hidden: true,
+					extra: { note: 'patched' },
+					source: 'script'
+				}
+			}
+		]);
+		assert.equal(host.cache.floors[0].is_hidden, true);
+		assert.deepEqual(host.cache.floors[0].extra, { note: 'patched' });
+		assert.equal(host.cache.floors[0].message, 'new text');
+		host.unregisterIframe('iframe-11b-set');
+	});
+
+	it('passes insert_at, leaf_id, is_hidden, extra and separates stat_data in createChatMessages', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [
+			{ id: 10, floor: 0, role: 'assistant', content: 'g' },
+			{ id: 11, floor: 1, role: 'user', content: 'u' }
+		]);
+		host.cache.currentLeafId = 11;
+
+		const createPayloads: Array<Record<string, unknown>> = [];
+		const statePayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
+		fetchHandler = (url, init) => {
+			if (url === '/api/chats/1/messages' && init?.method === 'POST') {
+				createPayloads.push(JSON.parse(String(init.body ?? '{}')));
+				return jsonResponse({ id: 99, floor: 1, role: 'system', content: 'inserted' });
+			}
+			if (url === '/api/messages/99/state/raw' && init?.method === 'PUT') {
+				statePayloads.push({ url, body: JSON.parse(String(init.body ?? '{}')) });
+				return jsonResponse({ ok: true });
+			}
+			if (url.startsWith('/api/chats/1')) {
+				return jsonResponse(
+					makeSampleChat([
+						{ id: 10, floor: 0, role: 'assistant', content: 'g' },
+						{ id: 99, floor: 1, role: 'system', content: 'inserted' },
+						{ id: 11, floor: 2, role: 'user', content: 'u' }
+					])
+				);
+			}
+			if (url.startsWith('/api/variables')) return jsonResponse({});
+			if (url.includes('/state/raw')) return jsonResponse({ data: {}, schema: null });
+			if (url.includes('/lorebooks')) return jsonResponse([]);
+			if (url.startsWith('/api/characters/')) return jsonResponse({ id: 10, name: 'Alice' });
+			return jsonResponse({});
+		};
+
+		const bindings = host.createIframeBindings({ iframeId: 'iframe-11b-create' });
+		const createChatMessages = bindings.createChatMessages as (
+			items: Array<Record<string, unknown>>,
+			opt?: Record<string, unknown>
+		) => Promise<void>;
+
+		await createChatMessages(
+			[
+				{
+					role: 'system',
+					message: 'inserted',
+					is_hidden: true,
+					extra: { src: 'script' },
+					data: { stat_data: { hp: 80 }, custom: 'yes' }
+				}
+			],
+			{ insert_at: 1, refresh: 'none' }
+		);
+
+		assert.deepEqual(createPayloads, [
+			{
+				role: 'system',
+				content: 'inserted',
+				compat_vars: { custom: 'yes' },
+				is_hidden: true,
+				extra: { src: 'script' },
+				insert_at: 1,
+				leaf_id: 11
+			}
+		]);
+		assert.deepEqual(statePayloads, [{ url: '/api/messages/99/state/raw', body: { data: { hp: 80 } } }]);
+		host.unregisterIframe('iframe-11b-create');
+	});
+
+	it('expands stContext.macros.register and registerMacroLike in substitudeMacros and applies injectPrompts order/filter', () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 1, floor: 0, role: 'assistant', content: 'hi' }]);
+		const bindings = host.createIframeBindings({ iframeId: 'iframe-11b-macro' });
+		const ctx = (
+			bindings.SillyTavern as {
+				getContext: () => {
+					macros: {
+						register: (name: string, handler: string | ((...a: string[]) => string)) => void;
+						unregister: (name: string) => void;
+					};
+				};
+			}
+		).getContext();
+
+		const registerMacroLike = bindings.registerMacroLike as (
+			regex: RegExp,
+			replace: string | ((...a: string[]) => string)
+		) => void;
+		const unregisterMacroLike = bindings.unregisterMacroLike as (regex: RegExp) => void;
+		const substitudeMacros = bindings.substitudeMacros as (text: string) => string;
+
+		const customRe = /<TAG:(\w+)>/g;
+		ctx.macros.register('greet', (who = 'world') => `hi ${who} from {{char}}`);
+		registerMacroLike(customRe, (_m, k) => `[${k.toUpperCase()}]`);
+
+		assert.equal(substitudeMacros('{{greet::Bob}} <TAG:ok>'), 'hi Bob from Alice [OK]');
+
+		ctx.macros.unregister('greet');
+		unregisterMacroLike(customRe);
+		assert.equal(substitudeMacros('{{greet::Bob}} <TAG:ok>'), '{{greet::Bob}} <TAG:ok>');
+
+		// injectPrompts retains order and applies function filter
+		const h = host.injectPrompts([
+			{ id: 'keep', role: 'system', content: 'allowed', order: 42, filter: () => true },
+			{ id: 'drop', role: 'system', content: 'blocked', order: 1, filter: () => false }
+		]);
+		const consumed = host.consumeInjectedPrompts();
+		assert.deepEqual(consumed, [
+			{ role: 'system', content: 'allowed', position: 'in_chat', depth: 0, order: 42 }
+		]);
+		h.uninject();
+		host.unregisterIframe('iframe-11b-macro');
 	});
 });
