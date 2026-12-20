@@ -17,6 +17,7 @@ import (
 const (
 	webFetchChunkRunes = 6000
 	defaultHTTPTimeout = 15 * time.Second
+	wikiRequestTimeout = 8 * time.Second
 )
 
 // Config configures the web search and wiki aggregation service.
@@ -34,10 +35,11 @@ type Service struct {
 	version   string
 	siteInfos map[string]siteInfo
 
-	wikiClient *http.Client
-	ddgsClient *ddgs.DDGS
-	limiter    *hostLimiter
-	cache      *lruCache
+	wikiClient  *http.Client
+	wikiTimeout time.Duration
+	ddgsClient  *ddgs.DDGS
+	limiter     *hostLimiter
+	cache       *lruCache
 }
 
 // New constructs a Service with SSRF protection enabled.
@@ -68,19 +70,20 @@ func newWithGuard(cfg Config, guard func(context.Context, netip.Addr) error, mer
 		DialGuard:   guard,
 	}
 	wikiOpts := ddgs.ClientOptions{
-		Timeout:     defaultHTTPTimeout,
+		Timeout:     wikiRequestTimeout,
 		Impersonate: false,
 		DialGuard:   guard,
 	}
 	return &Service{
-		sites:      sites,
-		contact:    strings.TrimSpace(cfg.Contact),
-		version:    strings.TrimSpace(cfg.Version),
-		siteInfos:  make(map[string]siteInfo),
-		wikiClient: ddgs.NewHTTPClient(wikiOpts),
-		ddgsClient: ddgs.New(ddgs.Options{Client: clientOpts}),
-		limiter:    newHostLimiter(),
-		cache:      newLRUCache(defaultCacheCap, defaultCacheTTL),
+		sites:       sites,
+		contact:     strings.TrimSpace(cfg.Contact),
+		version:     strings.TrimSpace(cfg.Version),
+		siteInfos:   make(map[string]siteInfo),
+		wikiClient:  ddgs.NewHTTPClient(wikiOpts),
+		wikiTimeout: wikiRequestTimeout,
+		ddgsClient:  ddgs.New(ddgs.Options{Client: clientOpts}),
+		limiter:     newHostLimiter(),
+		cache:       newLRUCache(defaultCacheCap, defaultCacheTTL),
 	}
 }
 
@@ -138,7 +141,14 @@ func (s *Service) WikiSearch(ctx context.Context, query string) (string, error) 
 				}
 			}
 
-			info, err := s.getSiteInfo(ctx, site, ua)
+			siteTimeout := s.wikiTimeout
+			if siteTimeout <= 0 {
+				siteTimeout = wikiRequestTimeout
+			}
+			siteCtx, cancelSite := context.WithTimeout(ctx, siteTimeout)
+			defer cancelSite()
+
+			info, err := s.getSiteInfo(siteCtx, site, ua)
 			if err != nil {
 				if errors.Is(err, errHostCooldown) {
 					outcomes[i] = siteOutcome{
@@ -147,13 +157,18 @@ func (s *Service) WikiSearch(ctx context.Context, query string) (string, error) 
 					}
 					return
 				}
-				outcomes[i] = siteOutcome{
-					block: fmt.Sprintf("%s：查询失败（%v）", site.Name, err),
+				if siteCtx.Err() != nil {
+					outcomes[i] = siteOutcome{
+						block: fmt.Sprintf("%s：查询失败（%v）", site.Name, err),
+					}
+					return
 				}
-				return
+				// Fall back to api_url-derived article links and unknown license so siteinfo
+				// failures do not block searching (unless the host is rate-limited/cooldown).
+				info = fallbackSiteInfo(site)
 			}
 
-			hits, err := s.mediaWikiSearch(ctx, site, info, query, ua)
+			hits, err := s.mediaWikiSearch(siteCtx, site, info, query, ua)
 			if err != nil {
 				if errors.Is(err, errHostCooldown) {
 					outcomes[i] = siteOutcome{

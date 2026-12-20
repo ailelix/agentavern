@@ -268,6 +268,31 @@ func buildArticleURL(info siteInfo, title string) string {
 	return info.server + strings.Replace(info.articlePath, "$1", escaped, 1)
 }
 
+// fallbackSiteInfo derives article URLs from api_url (api.php -> index.php?title=$1)
+// when siteinfo fails. It is not cached so future calls can retry siteinfo.
+func fallbackSiteInfo(site Site) siteInfo {
+	apiParsed, err := url.Parse(site.APIURL)
+	if err != nil || apiParsed.Scheme == "" || apiParsed.Host == "" {
+		return siteInfo{
+			articlePath: "/index.php?title=$1",
+			license:     "未知",
+		}
+	}
+	server := apiParsed.Scheme + "://" + apiParsed.Host
+	path := apiParsed.Path
+	if idx := strings.LastIndex(strings.ToLower(path), "api.php"); idx >= 0 {
+		path = path[:idx] + "index.php?title=$1"
+	} else {
+		path = "/index.php?title=$1"
+	}
+	return siteInfo{
+		server:      server,
+		serverHost:  strings.ToLower(apiParsed.Hostname()),
+		articlePath: path,
+		license:     "未知",
+	}
+}
+
 func matchArticleTitle(u *url.URL, info siteInfo) (string, bool) {
 	if u == nil || info.articlePath == "" {
 		return "", false

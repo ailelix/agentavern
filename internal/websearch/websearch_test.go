@@ -282,6 +282,116 @@ func TestWebFetchRejectsPrivate(t *testing.T) {
 	}
 }
 
+func TestMediaWikiSiteinfoFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case q.Get("meta") == "siteinfo":
+			http.Error(w, "siteinfo unavailable", http.StatusInternalServerError)
+		case q.Get("list") == "search":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"query": map[string]any{
+					"search": []map[string]any{
+						{
+							"title":   "阿米娅",
+							"snippet": "Fallback search hit",
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	svc := newForTest(Config{
+		Sites: []Site{{
+			ID:      "fbwiki",
+			Name:    "兜底百科",
+			APIURL:  srv.URL + "/w/api.php",
+			Enabled: true,
+		}},
+		Version: "1.0.0",
+	}, true)
+
+	out, err := svc.WikiSearch(context.Background(), "阿米娅")
+	if err != nil {
+		t.Fatalf("WikiSearch failed: %v", err)
+	}
+	wantURL := srv.URL + "/w/index.php?title=" + url.PathEscape("阿米娅")
+	for _, want := range []string{"【兜底百科】（未知）", wantURL, "Fallback search hit"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("WikiSearch fallback output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestWikiPerSiteTimeout(t *testing.T) {
+	svcDefault := New(Config{Version: "1.0.0"})
+	if svcDefault.wikiClient.Timeout != 8*time.Second {
+		t.Fatalf("wikiClient.Timeout = %v, want 8s", svcDefault.wikiClient.Timeout)
+	}
+
+	block := make(chan struct{})
+	defer close(block)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowSrv.Close()
+
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query()
+		if q.Get("meta") == "siteinfo" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"query": map[string]any{
+					"general":    map[string]any{"server": "", "articlepath": "/wiki/$1"},
+					"rightsinfo": map[string]any{"text": "CC BY-SA 4.0"},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"query": map[string]any{
+				"search": []map[string]any{{"title": "Amiya", "snippet": "Fast hit"}},
+			},
+		})
+	}))
+	defer fastSrv.Close()
+
+	svc := newForTest(Config{
+		Sites: []Site{
+			{ID: "slow", Name: "慢速百科", APIURL: slowSrv.URL + "/api.php", Enabled: true},
+			{ID: "fast", Name: "快速百科", APIURL: fastSrv.URL + "/api.php", Enabled: true},
+		},
+		Version: "1.0.0",
+	}, true)
+	svc.wikiClient.Timeout = 150 * time.Millisecond
+	svc.wikiTimeout = 150 * time.Millisecond
+	svc.limiter.sleep = func(context.Context, time.Duration) error { return nil }
+
+	start := time.Now()
+	out, err := svc.WikiSearch(context.Background(), "Amiya")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("WikiSearch failed: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("WikiSearch took %v, slow site should have timed out quickly", elapsed)
+	}
+	if !strings.Contains(out, "慢速百科：查询失败") {
+		t.Fatalf("expected slow site failure line, got:\n%s", out)
+	}
+	if !strings.Contains(out, "【快速百科】") || !strings.Contains(out, "Fast hit") {
+		t.Fatalf("expected fast site results, got:\n%s", out)
+	}
+}
+
 func TestLiveWikiSearch(t *testing.T) {
 	if os.Getenv("AGENTAVERN_LIVE") != "1" {
 		t.Skip("set AGENTAVERN_LIVE=1 to run live tests")
