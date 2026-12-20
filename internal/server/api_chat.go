@@ -1454,12 +1454,19 @@ func summarizeToolStep(c llm.ToolCall, r llm.ToolResult, loreTitles map[uint64]s
 				return "lore_read：" + strings.Join(labels, "、")
 			}
 		}
-	case "lore_search", "history_search":
+	case "lore_search", "history_search", "wiki_search", "web_search":
 		var args struct {
 			Query string `json:"query"`
 		}
 		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.Query) != "" {
 			return c.Name + "：" + strings.TrimSpace(args.Query)
+		}
+	case "web_fetch":
+		var args struct {
+			URL string `json:"url"`
+		}
+		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.URL) != "" {
+			return "web_fetch：" + strings.TrimSpace(args.URL)
 		}
 	case "history_read":
 		var args struct {

@@ -89,6 +89,7 @@ type TurnInput struct {
 	Model            string
 	State            *WorkingState
 	StateView        string
+	Web              WebTools
 	Render           func(tpl string) (string, error)
 	Renderer         *ejs.Renderer
 	ChatVars         map[string]any
@@ -317,6 +318,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Lore:         in.Lore,
 		Branch:       in.Branch,
 		State:        in.State,
+		Web:          in.Web,
 		StaticMacros: staticMacros,
 		Render:       renderFn,
 		InContext:    inContext,
@@ -766,6 +768,8 @@ func isRetainedToolName(name string) bool {
 	return strings.HasPrefix(name, "lore_") ||
 		strings.HasPrefix(name, "history_") ||
 		strings.HasPrefix(name, "state_") ||
+		strings.HasPrefix(name, "wiki_") ||
+		strings.HasPrefix(name, "web_") ||
 		name == "dice_roll"
 }
 

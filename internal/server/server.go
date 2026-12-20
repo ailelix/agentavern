@@ -22,6 +22,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/skill"
 	"github.com/ailelix/AgenTavern/internal/store"
 	"github.com/ailelix/AgenTavern/internal/version"
+	"github.com/ailelix/AgenTavern/internal/websearch"
 )
 
 // Deps supplies all dependencies required by the HTTP server.
@@ -37,6 +38,7 @@ type Deps struct {
 	Password        string
 	SPA             fs.FS
 	SkillHTTPClient *http.Client
+	Web             *websearch.Service
 }
 
 // Server serves the REST/SSE API and embedded Svelte SPA.
@@ -52,6 +54,7 @@ type Server struct {
 	password    string
 	spa         fs.FS
 	skillClient *http.Client
+	web         *websearch.Service
 
 	secretMu sync.Mutex
 	secret   []byte
@@ -79,6 +82,7 @@ func New(deps Deps) *Server {
 		password:    deps.Password,
 		spa:         deps.SPA,
 		skillClient: skillClient,
+		web:         deps.Web,
 	}
 }
 

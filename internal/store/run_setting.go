@@ -21,6 +21,9 @@ const (
 	SettingRenderDepth        = "render_depth"
 	SettingUserProfileEnabled = "user_profile_enabled"
 	SettingUserProfileBatch   = "user_profile_batch"
+	SettingWebSearchEnabled   = "web_search_enabled"
+	SettingWikiSites          = "wiki_sites"
+	SettingWebContact         = "web_contact"
 )
 
 // CreateAgentRun creates a new AgentRun record.

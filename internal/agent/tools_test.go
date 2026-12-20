@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
 )
@@ -294,5 +295,60 @@ func TestLoreReadBatchAndInContextNotice(t *testing.T) {
 	}
 	if !strings.Contains(searchOut, "[2] Clocktower（已在上文）：") {
 		t.Fatalf("expected （已在上文） annotation in lore_search, got %q", searchOut)
+	}
+}
+
+type fakeWebTools struct {
+	wikiFn  func(context.Context, string) (string, error)
+	webFn   func(context.Context, string) (string, error)
+	fetchFn func(context.Context, string, int) (string, error)
+}
+
+func (f *fakeWebTools) WikiSearch(ctx context.Context, q string) (string, error) {
+	if f.wikiFn != nil {
+		return f.wikiFn(ctx, q)
+	}
+	return "wiki-ok:" + q, nil
+}
+func (f *fakeWebTools) WebSearch(ctx context.Context, q string) (string, error) {
+	if f.webFn != nil {
+		return f.webFn(ctx, q)
+	}
+	return "web-ok:" + q, nil
+}
+func (f *fakeWebTools) WebFetch(ctx context.Context, u string, offset int) (string, error) {
+	if f.fetchFn != nil {
+		return f.fetchFn(ctx, u, offset)
+	}
+	return "fetch-ok:" + u, nil
+}
+
+func TestMainTurnToolsWebToggle(t *testing.T) {
+	hasName := func(tools []llm.Tool, name string) bool {
+		for _, tool := range tools {
+			if tool.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	offTB := &Toolbox{}
+	offTools := offTB.MainTurnTools()
+	for _, name := range []string{"wiki_search", "web_search", "web_fetch"} {
+		if hasName(offTools, name) {
+			t.Errorf("MainTurnTools with Web==nil unexpectedly contains %s", name)
+		}
+	}
+
+	onTB := &Toolbox{Web: &fakeWebTools{}}
+	onTools := onTB.MainTurnTools()
+	for _, name := range []string{"wiki_search", "web_search", "web_fetch"} {
+		if !hasName(onTools, name) {
+			t.Errorf("MainTurnTools with Web!=nil missing %s", name)
+		}
+		if hasName(onTB.ReviewTools(), name) {
+			t.Errorf("ReviewTools should not contain %s", name)
+		}
 	}
 }

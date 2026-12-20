@@ -30,6 +30,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 	"github.com/ailelix/AgenTavern/internal/userprofile"
+	"github.com/ailelix/AgenTavern/internal/websearch"
 )
 
 const (
@@ -77,6 +78,7 @@ type BuildFunc func(in prompt.Input) (prompt.Built, error)
 type Service struct {
 	store         *store.Store
 	catalog       *catalog.Service
+	web           *websearch.Service
 	log           *slog.Logger
 	jobs          *jobs.Queue
 	stream        StreamFunc
@@ -102,6 +104,19 @@ func New(st *store.Store, log *slog.Logger) *Service {
 // SetCatalog attaches the model catalog service for resolving Target metadata and pricing.
 func (s *Service) SetCatalog(cat *catalog.Service) {
 	s.catalog = cat
+}
+
+// SetWebSearch attaches the web search and wiki aggregation service.
+func (s *Service) SetWebSearch(w *websearch.Service) {
+	s.web = w
+}
+
+func (s *Service) webSearchEnabled(ctx context.Context) bool {
+	val, err := s.store.GetSetting(ctx, store.SettingWebSearchEnabled)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(val) == "1"
 }
 
 // Jobs returns the background job queue used by the service.
@@ -1182,6 +1197,11 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 		return nil, err
 	}
 
+	var webTools agent.WebTools
+	if s.web != nil && s.webSearchEnabled(ctx) {
+		webTools = s.web
+	}
+
 	out := make(chan Event, 64)
 	go func() {
 		defer close(out)
@@ -1213,6 +1233,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			Model:            tc.target.Model,
 			State:            ws,
 			StateView:        stateView,
+			Web:              webTools,
 			Render:           renderer.Render,
 			Renderer:         renderer,
 			ChatVars:         chatVars,

@@ -8,11 +8,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/store"
+	"github.com/ailelix/AgenTavern/internal/version"
+	"github.com/ailelix/AgenTavern/internal/websearch"
 )
 
 var allowedSettingsKeys = []string{
@@ -25,24 +28,34 @@ var allowedSettingsKeys = []string{
 	store.SettingAppearance,
 	store.SettingUserProfileEnabled,
 	store.SettingUserProfileBatch,
+	store.SettingWebSearchEnabled,
+	store.SettingWikiSites,
+	store.SettingWebContact,
 }
 
 type settingsDTO struct {
-	DefaultProfileID    *uint64         `json:"default_profile_id"`
-	BackgroundProfileID *uint64         `json:"background_profile_id"`
-	MemoryUpdateMode    string          `json:"memory_update_mode"`
-	MemoryCompactRatio  int             `json:"memory_compact_ratio"`
-	MemoryKeepRatio     int             `json:"memory_keep_ratio"`
-	RenderDepth         int             `json:"render_depth"`
-	Appearance          json.RawMessage `json:"appearance"`
-	UserProfileEnabled  bool            `json:"user_profile_enabled"`
-	UserProfileBatch    int             `json:"user_profile_batch"`
+	DefaultProfileID    *uint64          `json:"default_profile_id"`
+	BackgroundProfileID *uint64          `json:"background_profile_id"`
+	MemoryUpdateMode    string           `json:"memory_update_mode"`
+	MemoryCompactRatio  int              `json:"memory_compact_ratio"`
+	MemoryKeepRatio     int              `json:"memory_keep_ratio"`
+	RenderDepth         int              `json:"render_depth"`
+	Appearance          json.RawMessage  `json:"appearance"`
+	UserProfileEnabled  bool             `json:"user_profile_enabled"`
+	UserProfileBatch    int              `json:"user_profile_batch"`
+	WebSearchEnabled    bool             `json:"web_search_enabled"`
+	WikiSites           []websearch.Site `json:"wiki_sites"`
+	WebContact          string           `json:"web_contact"`
 }
 
 func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
 	appearance := json.RawMessage(`{}`)
 	if raw := strings.TrimSpace(m[store.SettingAppearance]); raw != "" && json.Valid([]byte(raw)) {
 		appearance = json.RawMessage(raw)
+	}
+	var savedSites []websearch.Site
+	if raw := strings.TrimSpace(m[store.SettingWikiSites]); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &savedSites)
 	}
 	dto := settingsDTO{
 		DefaultProfileID:    parseOptionalUint(m[store.SettingDefaultProfile]),
@@ -52,6 +65,9 @@ func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
 		Appearance:          appearance,
 		UserProfileEnabled:  strings.TrimSpace(m[store.SettingUserProfileEnabled]) == "1",
 		UserProfileBatch:    parseIntInRangeOr(m[store.SettingUserProfileBatch], 5, 200, 20),
+		WebSearchEnabled:    strings.TrimSpace(m[store.SettingWebSearchEnabled]) == "1",
+		WikiSites:           websearch.MergeSites(savedSites),
+		WebContact:          strings.TrimSpace(m[store.SettingWebContact]),
 	}
 	ratios := memory.ParseRatios(m[store.SettingMemoryCompactRatio], m[store.SettingMemoryKeepRatio])
 	dto.MemoryCompactRatio = int(math.Round(ratios.Compact * 100))
@@ -105,7 +121,19 @@ func (s *Server) putSettings(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, s.buildSettingsDTO(m))
+	dto := s.buildSettingsDTO(m)
+	if s.web != nil {
+		_, updatedSites := updates[store.SettingWikiSites]
+		_, updatedContact := updates[store.SettingWebContact]
+		if updatedSites || updatedContact {
+			s.web.SetConfig(websearch.Config{
+				Sites:   dto.WikiSites,
+				Contact: dto.WebContact,
+				Version: version.Version,
+			})
+		}
+	}
+	c.JSON(http.StatusOK, dto)
 }
 
 func (s *Server) validateSettingValue(ctx context.Context, key string, val any) (string, error) {
@@ -199,6 +227,58 @@ func (s *Server) validateSettingValue(ctx context.Context, key string, val any) 
 
 	case store.SettingUserProfileBatch:
 		return validateIntSetting(key, val, 5, 200)
+
+	case store.SettingWebSearchEnabled:
+		b, ok := val.(bool)
+		if !ok {
+			return "", fmt.Errorf("%s 必须为布尔值", key)
+		}
+		if b {
+			return "1", nil
+		}
+		return "0", nil
+
+	case store.SettingWebContact:
+		if val == nil {
+			return "", nil
+		}
+		str, ok := val.(string)
+		if !ok {
+			return "", fmt.Errorf("%s 必须为字符串", key)
+		}
+		str = strings.TrimSpace(str)
+		if utf8.RuneCountInString(str) > 200 {
+			return "", fmt.Errorf("%s 最长 200 字", key)
+		}
+		return str, nil
+
+	case store.SettingWikiSites:
+		raw, err := json.Marshal(val)
+		if err != nil {
+			return "", fmt.Errorf("%s 序列化失败", key)
+		}
+		var sites []websearch.Site
+		if err := json.Unmarshal(raw, &sites); err != nil {
+			return "", fmt.Errorf("%s 必须为站点数组", key)
+		}
+		builtinIDs := make(map[string]bool)
+		for _, d := range websearch.DefaultSites() {
+			builtinIDs[d.ID] = true
+		}
+		for _, site := range sites {
+			if builtinIDs[site.ID] || site.Builtin {
+				continue
+			}
+			if err := websearch.ValidateSite(site); err != nil {
+				return "", fmt.Errorf("自定义站点无效：%w", err)
+			}
+		}
+		merged := websearch.MergeSites(sites)
+		encoded, err := json.Marshal(merged)
+		if err != nil {
+			return "", fmt.Errorf("%s 序列化失败", key)
+		}
+		return string(encoded), nil
 
 	default:
 		return "", fmt.Errorf("不允许修改设置项 %q", key)

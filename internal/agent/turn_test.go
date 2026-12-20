@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -791,5 +792,144 @@ func TestReviewInstructionWithoutSkills(t *testing.T) {
 	lastRevText := lastRevMsg.Parts[len(lastRevMsg.Parts)-1].Text
 	if lastRevText != reviewInstruction {
 		t.Fatalf("review instruction = %q, want %q", lastRevText, reviewInstruction)
+	}
+}
+
+func TestWebToolErrorsDoNotFailTurn(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "查一下资料。", Status: "committed"}
+	if err := st.AppendMessage(ctx, u); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	branch, _ := st.Branch(ctx, u.ID)
+
+	webErr := errors.New("network unreachable")
+	fakeWeb := &fakeWebTools{
+		webFn: func(context.Context, string) (string, error) {
+			return "", webErr
+		},
+	}
+
+	var toolOut string
+	var toolIsErr bool
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 8)
+		go func() {
+			defer close(out)
+			var webTool *llm.Tool
+			for i := range tools {
+				if tools[i].Name == "web_search" {
+					webTool = &tools[i]
+					break
+				}
+			}
+			callIn := json.RawMessage(`{"query":"test"}`)
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "w1", Name: "web_search", Input: callIn}}
+			resText, err := webTool.Execute(context.Background(), callIn)
+			toolOut, toolIsErr = resText, err != nil
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "w1", Name: "web_search", Output: resText, IsError: err != nil}}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+			out <- llm.Event{Kind: llm.EventText, Step: 2, Text: "Recovered reply."}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false, Text: "Recovered reply."}
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	var doneMsg *model.Message
+	var runErr error
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       fakeRun,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      branch,
+		Target:      conn,
+		ParentMsgID: u.ID,
+		Web:         fakeWeb,
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+		if ev.Kind == "error" {
+			runErr = ev.Err
+		}
+	})
+
+	if runErr != nil {
+		t.Fatalf("turn failed on web tool error: %v", runErr)
+	}
+	if doneMsg == nil || doneMsg.Content != "Recovered reply." {
+		t.Fatalf("unexpected doneMsg: %+v", doneMsg)
+	}
+	if toolIsErr || !strings.Contains(toolOut, webErr.Error()) {
+		t.Fatalf("expected error text result without failing Execute, got out=%q isErr=%v", toolOut, toolIsErr)
+	}
+}
+
+func TestRetainedWebToolSteps(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "阿米娅是谁？", Status: "committed"}
+	if err := st.AppendMessage(ctx, u); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	branch, _ := st.Branch(ctx, u.ID)
+
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 8)
+		go func() {
+			defer close(out)
+			var wikiTool *llm.Tool
+			for i := range tools {
+				if tools[i].Name == "wiki_search" {
+					wikiTool = &tools[i]
+					break
+				}
+			}
+			callIn := json.RawMessage(`{"query":"阿米娅"}`)
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "wk1", Name: "wiki_search", Input: callIn}}
+			resText, err := wikiTool.Execute(context.Background(), callIn)
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "wk1", Name: "wiki_search", Output: resText, IsError: err != nil}}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+			out <- llm.Event{Kind: llm.EventText, Step: 2, Text: "阿米娅是罗德岛的公开领袖。"}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false, Text: "阿米娅是罗德岛的公开领袖。"}
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	var doneMsg *model.Message
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       fakeRun,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      branch,
+		Target:      conn,
+		ParentMsgID: u.ID,
+		Web:         &fakeWebTools{},
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	})
+
+	if doneMsg == nil {
+		t.Fatal("expected done message")
+	}
+	var te llm.ToolEvents
+	if err := json.Unmarshal([]byte(doneMsg.ToolEvents), &te); err != nil {
+		t.Fatalf("unmarshal ToolEvents: %v", err)
+	}
+	if len(te.Steps) != 1 || len(te.Steps[0].Calls) != 1 || te.Steps[0].Calls[0].Name != "wiki_search" {
+		t.Fatalf("expected wiki_search retained in ToolEvents, got %+v", te)
 	}
 }

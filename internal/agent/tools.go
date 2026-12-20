@@ -26,12 +26,20 @@ const (
 	maxHistoryReadRunes     = 12000
 )
 
+// WebTools provides wiki search, web search, and web page fetching to the main Agent.
+type WebTools interface {
+	WikiSearch(ctx context.Context, query string) (string, error)
+	WebSearch(ctx context.Context, query string) (string, error)
+	WebFetch(ctx context.Context, rawURL string, offset int) (string, error)
+}
+
 // Toolbox holds the per-turn state and builds llm.Tool definitions for the Agent.
 type Toolbox struct {
 	Character    *model.Character
 	Lore         []model.LoreEntry
 	Branch       []model.Message
 	State        *WorkingState
+	Web          WebTools
 	StaticMacros prompt.StaticMacros
 	Render       func(tpl string) (string, error)
 	InContext    map[uint64]bool
@@ -74,6 +82,9 @@ func (tb *Toolbox) MainTurnTools() []llm.Tool {
 	}
 	if tb.State != nil && tb.State.HasState() {
 		tools = append(tools, tb.stateGetTool(), tb.statePatchTool())
+	}
+	if tb.Web != nil {
+		tools = append(tools, tb.wikiSearchTool(), tb.webSearchTool(), tb.webFetchTool())
 	}
 	return tools
 }
@@ -536,6 +547,70 @@ func (tb *Toolbox) statePatchTool() llm.Tool {
 				return "", err
 			}
 			return string(b), nil
+		},
+	}
+}
+
+func (tb *Toolbox) wikiSearchTool() llm.Tool {
+	return llm.Tool{
+		Name:        "wiki_search",
+		Description: "查询百科（维基百科、萌娘百科、PRTS 等）上的条目，适合查同人原作的人物、设定和剧情",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"查询关键词"}},"required":["query"]}`),
+		Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				Query string `json:"query"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return fmt.Sprintf("参数格式错误：%v", err), nil
+			}
+			out, err := tb.Web.WikiSearch(ctx, args.Query)
+			if err != nil {
+				return fmt.Sprintf("查百科失败：%v", err), nil
+			}
+			return out, nil
+		},
+	}
+}
+
+func (tb *Toolbox) webSearchTool() llm.Tool {
+	return llm.Tool{
+		Name:        "web_search",
+		Description: "用搜索引擎搜索网页，返回标题、链接和摘要",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"搜索关键词"}},"required":["query"]}`),
+		Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				Query string `json:"query"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return fmt.Sprintf("参数格式错误：%v", err), nil
+			}
+			out, err := tb.Web.WebSearch(ctx, args.Query)
+			if err != nil {
+				return fmt.Sprintf("搜索网页失败：%v", err), nil
+			}
+			return out, nil
+		},
+	}
+}
+
+func (tb *Toolbox) webFetchTool() llm.Tool {
+	return llm.Tool{
+		Name:        "web_fetch",
+		Description: "读取网页或百科条目的正文，长文用 offset 分段读取",
+		Schema:      json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"网页或百科条目 URL"},"offset":{"type":"integer","description":"可选，从第几个字开始读取"}},"required":["url"]}`),
+		Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
+			var args struct {
+				URL    string `json:"url"`
+				Offset int    `json:"offset"`
+			}
+			if err := json.Unmarshal(input, &args); err != nil {
+				return fmt.Sprintf("参数格式错误：%v", err), nil
+			}
+			out, err := tb.Web.WebFetch(ctx, args.URL, args.Offset)
+			if err != nil {
+				return fmt.Sprintf("读取网页失败：%v", err), nil
+			}
+			return out, nil
 		},
 	}
 }

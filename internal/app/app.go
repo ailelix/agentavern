@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,8 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/server"
 	"github.com/ailelix/AgenTavern/internal/store"
+	"github.com/ailelix/AgenTavern/internal/version"
+	"github.com/ailelix/AgenTavern/internal/websearch"
 	"github.com/ailelix/AgenTavern/web"
 )
 
@@ -48,8 +51,19 @@ func Run(ctx context.Context, cfg conf.Config) error {
 	catalogSvc := catalog.New(stStore, nil, log)
 	catalogSvc.Start(ctx)
 	imp := importer.New(stStore, assetStore, log)
+	webSettings, _ := stStore.ListSettings(ctx, []string{store.SettingWikiSites, store.SettingWebContact})
+	var savedWikiSites []websearch.Site
+	if raw := webSettings[store.SettingWikiSites]; raw != "" {
+		_ = json.Unmarshal([]byte(raw), &savedWikiSites)
+	}
+	webSvc := websearch.New(websearch.Config{
+		Sites:   savedWikiSites,
+		Contact: webSettings[store.SettingWebContact],
+		Version: version.Version,
+	})
 	chatSvc := chat.New(stStore, log)
 	chatSvc.SetCatalog(catalogSvc)
+	chatSvc.SetWebSearch(webSvc)
 	jobsQueue := chatSvc.Jobs()
 
 	srvHandler := server.New(server.Deps{
@@ -63,6 +77,7 @@ func Run(ctx context.Context, cfg conf.Config) error {
 		Log:      log,
 		Password: cfg.Server.Password,
 		SPA:      web.FS(),
+		Web:      webSvc,
 	}).Handler(cfg.Log.Level == "debug")
 
 	srv := &http.Server{
