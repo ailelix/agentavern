@@ -67,6 +67,7 @@ type xpathEngine struct {
 	elementsXPath map[string]string
 
 	buildRequest func(ctx context.Context, c *http.Client, q Query) (reqURL string, values url.Values, cookies []*http.Cookie, err error)
+	extractHref  func(item *html.Node, rawHref string) string
 	postProcess  func(results []Result) []Result
 }
 
@@ -146,10 +147,14 @@ func (e *xpathEngine) Search(ctx context.Context, c *http.Client, q Query) ([]Re
 	if err != nil {
 		return nil, err
 	}
-	return e.parseHTML(string(raw))
+	return e.parseHTMLWithBase(string(raw), reqURL)
 }
 
 func (e *xpathEngine) parseHTML(htmlText string) ([]Result, error) {
+	return e.parseHTMLWithBase(htmlText, e.searchURL)
+}
+
+func (e *xpathEngine) parseHTMLWithBase(htmlText, baseURL string) ([]Result, error) {
 	doc, err := htmlquery.Parse(strings.NewReader(htmlText))
 	if err != nil {
 		return nil, err
@@ -169,6 +174,9 @@ func (e *xpathEngine) parseHTML(htmlText string) ([]Result, error) {
 		if expr := e.elementsXPath["href"]; expr != "" {
 			r.Href = extractXPathText(item, expr)
 		}
+		if e.extractHref != nil {
+			r.Href = e.extractHref(item, r.Href)
+		}
 		if expr := e.elementsXPath["body"]; expr != "" {
 			r.Body = extractXPathText(item, expr)
 		}
@@ -177,7 +185,37 @@ func (e *xpathEngine) parseHTML(htmlText string) ([]Result, error) {
 	if e.postProcess != nil {
 		results = e.postProcess(results)
 	}
-	return results, nil
+	return resolveAndFilterResults(results, baseURL), nil
+}
+
+func resolveAndFilterResults(results []Result, baseURL string) []Result {
+	var base *url.URL
+	if baseURL != "" {
+		if u, err := url.Parse(baseURL); err == nil {
+			base = u
+		}
+	}
+	out := make([]Result, 0, len(results))
+	for _, r := range results {
+		rawHref := strings.TrimSpace(r.Href)
+		if rawHref == "" {
+			continue
+		}
+		u, err := url.Parse(rawHref)
+		if err != nil {
+			continue
+		}
+		if base != nil && !u.IsAbs() {
+			u = base.ResolveReference(u)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
+			continue
+		}
+		r.Href = u.String()
+		out = append(out, r)
+	}
+	return out
 }
 
 func extractXPathText(node *html.Node, expr string) string {
@@ -281,6 +319,7 @@ func newBraveEngine() *xpathEngine {
 			}
 			return searchURL, vals, cookies, nil
 		},
+		extractHref: extractBraveTargetURL,
 		postProcess: func(results []Result) []Result {
 			out := make([]Result, 0, len(results))
 			for _, r := range results {
@@ -292,6 +331,60 @@ func newBraveEngine() *xpathEngine {
 			return out
 		},
 	}
+}
+
+func extractBraveTargetURL(item *html.Node, rawHref string) string {
+	trimmed := strings.TrimSpace(rawHref)
+	if !strings.HasPrefix(trimmed, "/go/") && !strings.Contains(trimmed, "://search.brave.com/go/") {
+		return trimmed
+	}
+	for _, expr := range []string{".//cite//text()", ".//div[contains(@class,'url')]//text()"} {
+		candidate := extractXPathText(item, expr)
+		if parsed, ok := parseBraveDisplayURL(candidate); ok {
+			return parsed
+		}
+	}
+	return trimmed
+}
+
+func parseBraveDisplayURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "...") || strings.Contains(s, "…") {
+		return "", false
+	}
+	if strings.Contains(s, "›") {
+		parts := strings.Split(s, "›")
+		segs := make([]string, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" || strings.ContainsAny(p, " \t\r\n") {
+				return "", false
+			}
+			segs = append(segs, p)
+		}
+		if len(segs) == 0 {
+			return "", false
+		}
+		s = strings.Join(segs, "/")
+	} else if strings.ContainsAny(s, " \t\r\n") {
+		return "", false
+	}
+	if !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", false
+	}
+	host := u.Hostname()
+	if host == "" || !strings.Contains(host, ".") {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	return u.String(), true
 }
 
 func newMojeekEngine() *xpathEngine {

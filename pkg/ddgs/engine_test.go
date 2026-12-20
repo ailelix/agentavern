@@ -26,7 +26,8 @@ func TestEngineParsers(t *testing.T) {
 			file: "brave.html",
 			want: []Result{
 				{Title: "Brave Result One", Href: "https://example.com/brave-1", Body: "First brave snippet text.", Engine: "brave"},
-				{Title: "Brave Result Two", Href: "https://example.com/brave-2", Body: "Second brave snippet text.", Engine: "brave"},
+				{Title: "Brave Cite Target", Href: "https://arknights.wiki.gg/wiki/Amiya", Body: "Uses real target URL from cite.", Engine: "brave"},
+				{Title: "Brave Relative Fallback", Href: "https://search.brave.com/go/v1/token-truncated", Body: "Falls back to absolute redirect URL.", Engine: "brave"},
 			},
 		},
 		{
@@ -102,4 +103,33 @@ func TestEngineParsers(t *testing.T) {
 			t.Fatalf("got:\n%+v\nwant:\n%+v", got, want)
 		}
 	})
+}
+
+func TestResolveRelativeAndFilterNonHTTP(t *testing.T) {
+	eng := &xpathEngine{
+		name:      "generic",
+		searchURL: "https://example.org/search",
+		itemsXPath: "//div[@class='item']",
+		elementsXPath: map[string]string{
+			"title": ".//a//text()",
+			"href":  ".//a/@href",
+		},
+	}
+	raw := `<html><body>
+		<div class="item"><a href="/page/1">Rel</a></div>
+		<div class="item"><a href="javascript:alert(1)">JS</a></div>
+		<div class="item"><a href="mailto:test@example.org">Mail</a></div>
+		<div class="item"><a href="https://other.example/2">Abs</a></div>
+	</body></html>`
+	got, err := eng.parseHTML(raw)
+	if err != nil {
+		t.Fatalf("parseHTML: %v", err)
+	}
+	want := []Result{
+		{Title: "Rel", Href: "https://example.org/page/1", Engine: "generic"},
+		{Title: "Abs", Href: "https://other.example/2", Engine: "generic"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got:\n%+v\nwant:\n%+v", got, want)
+	}
 }

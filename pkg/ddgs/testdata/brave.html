@@ -12,11 +12,29 @@
     </div>
   </div>
   <div data-type="web" class="snippet">
-    <a href="https://example.com/brave-2">
-      <div class="title">Brave Result Two</div>
+    <a href="/go/v1/token-with-cite">
+      <div class="title">Brave Cite Target</div>
+      <cite class="snippet-url">arknights.wiki.gg › wiki › Amiya</cite>
     </a>
     <div class="snippet">
-      <div class="content">Second brave snippet text.</div>
+      <div class="content">Uses real target URL from cite.</div>
+    </div>
+  </div>
+  <div data-type="web" class="snippet">
+    <a href="/go/v1/token-truncated">
+      <div class="title">Brave Relative Fallback</div>
+      <cite class="snippet-url">example.com › path › ...</cite>
+    </a>
+    <div class="snippet">
+      <div class="content">Falls back to absolute redirect URL.</div>
+    </div>
+  </div>
+  <div data-type="web" class="snippet">
+    <a href="javascript:void(0)">
+      <div class="title">Brave Invalid Scheme</div>
+    </a>
+    <div class="snippet">
+      <div class="content">Should be dropped.</div>
     </div>
   </div>
 </div>
