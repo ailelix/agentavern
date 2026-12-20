@@ -412,7 +412,7 @@ export const zhCN: Record<string, string> = {
 	'settings.userProfileSaved': 'USER.md 已保存',
 	'settings.userProfileClear': '清空画像',
 	'settings.userProfileClearConfirm': '确认清空',
-	'settings.userProfileCleared': '画像与信号已清空',
+	'settings.userProfileCleared': '画像已清空，已分析的信号会重新排队',
 	'settings.userProfileRunNow': '立即分析',
 	'settings.userProfileRunQueued': '已提交后台分析任务',
 	'settings.userProfileExpand': '展开聊天列表',

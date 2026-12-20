@@ -65,15 +65,89 @@ func TestUserProfileAPIRoundTrip(t *testing.T) {
 		t.Fatalf("after PUT: got %+v", updated)
 	}
 
-	// DELETE clears content and signals.
+	// DELETE clears content and resets signals to unprocessed.
 	code, raw = doJSON(t, env.client, http.MethodDelete, env.ts.URL+"/api/user-profile", nil)
 	if code != http.StatusNoContent {
 		t.Fatalf("DELETE /api/user-profile status=%d body=%s", code, raw)
 	}
 
 	cleared := get()
-	if cleared.Content != userprofile.Template || cleared.Unprocessed != 0 {
+	if cleared.Content != userprofile.Template || cleared.Unprocessed != 1 {
 		t.Fatalf("after DELETE: got %+v", cleared)
+	}
+}
+
+func TestPutEmptyUserProfileResetsSignals(t *testing.T) {
+	ctx := context.Background()
+	env := setupTestServer(t, "")
+
+	type profileResp struct {
+		Content     string `json:"content"`
+		Unprocessed int64  `json:"unprocessed"`
+	}
+	get := func() profileResp {
+		t.Helper()
+		code, raw := doJSON(t, env.client, http.MethodGet, env.ts.URL+"/api/user-profile", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET /api/user-profile status=%d body=%s", code, raw)
+		}
+		var out profileResp
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal profile: %v (%s)", err, raw)
+		}
+		return out
+	}
+
+	sigs := []*model.UserSignal{
+		{Kind: "user_message", ChatID: 1, CharacterID: 1, MessageID: 1},
+		{Kind: "edit", ChatID: 1, CharacterID: 1, MessageID: 2, Before: "a", After: "b"},
+		{Kind: "swipe_choice", ChatID: 1, CharacterID: 1, MessageID: 3},
+	}
+	for _, sig := range sigs {
+		if err := env.store.AddUserSignal(ctx, sig); err != nil {
+			t.Fatalf("AddUserSignal: %v", err)
+		}
+	}
+	markTwo := func() {
+		t.Helper()
+		if err := env.store.MarkSignalsProcessed(ctx, []uint64{sigs[0].ID, sigs[1].ID}); err != nil {
+			t.Fatalf("MarkSignalsProcessed: %v", err)
+		}
+	}
+
+	// Non-empty custom content must NOT reset signals.
+	markTwo()
+	code, raw := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/user-profile", map[string]string{
+		"content": "## 偏好\n慢热",
+	})
+	if code != http.StatusNoContent {
+		t.Fatalf("PUT custom status=%d body=%s", code, raw)
+	}
+	if got := get(); got.Unprocessed != 1 {
+		t.Fatalf("after PUT custom: unprocessed=%d, want 1", got.Unprocessed)
+	}
+
+	// Empty content resets signals.
+	code, raw = doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/user-profile", map[string]string{
+		"content": "",
+	})
+	if code != http.StatusNoContent {
+		t.Fatalf("PUT empty status=%d body=%s", code, raw)
+	}
+	if got := get(); got.Unprocessed != 3 {
+		t.Fatalf("after PUT empty: unprocessed=%d, want 3", got.Unprocessed)
+	}
+
+	// Template content also resets signals.
+	markTwo()
+	code, raw = doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/user-profile", map[string]string{
+		"content": userprofile.Template,
+	})
+	if code != http.StatusNoContent {
+		t.Fatalf("PUT template status=%d body=%s", code, raw)
+	}
+	if got := get(); got.Unprocessed != 3 {
+		t.Fatalf("after PUT template: unprocessed=%d, want 3", got.Unprocessed)
 	}
 }
 

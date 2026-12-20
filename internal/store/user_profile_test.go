@@ -107,8 +107,8 @@ func TestSignalsLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CountUnprocessedSignals after clear: %v", err)
 	}
-	if cnt != 0 {
-		t.Fatalf("count after clear = %d, want 0", cnt)
+	if cnt != 3 {
+		t.Fatalf("count after clear = %d, want 3", cnt)
 	}
 	p, err := s.GetUserProfile(ctx)
 	if err != nil {
@@ -116,6 +116,53 @@ func TestSignalsLifecycle(t *testing.T) {
 	}
 	if p.Content != "" {
 		t.Fatalf("content after clear = %q, want empty", p.Content)
+	}
+}
+
+func TestClearUserProfileResetsSignals(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+
+	if err := s.SaveUserProfileContent(ctx, "## 偏好\n克制\n"); err != nil {
+		t.Fatalf("SaveUserProfileContent: %v", err)
+	}
+	sigs := []*model.UserSignal{
+		{Kind: "user_message", ChatID: 1, CharacterID: 10, MessageID: 200},
+		{Kind: "edit", ChatID: 1, CharacterID: 10, MessageID: 201, Before: "a", After: "b"},
+		{Kind: "swipe_choice", ChatID: 1, CharacterID: 10, MessageID: 202},
+	}
+	for _, sig := range sigs {
+		if err := s.AddUserSignal(ctx, sig); err != nil {
+			t.Fatalf("AddUserSignal(%s): %v", sig.Kind, err)
+		}
+	}
+	if err := s.MarkSignalsProcessed(ctx, []uint64{sigs[0].ID, sigs[1].ID}); err != nil {
+		t.Fatalf("MarkSignalsProcessed: %v", err)
+	}
+	if err := s.ClearUserProfile(ctx); err != nil {
+		t.Fatalf("ClearUserProfile: %v", err)
+	}
+
+	cnt, err := s.CountUnprocessedSignals(ctx)
+	if err != nil {
+		t.Fatalf("CountUnprocessedSignals: %v", err)
+	}
+	if cnt != 3 {
+		t.Fatalf("CountUnprocessedSignals = %d, want 3", cnt)
+	}
+	p, err := s.GetUserProfile(ctx)
+	if err != nil {
+		t.Fatalf("GetUserProfile: %v", err)
+	}
+	if p.Content != "" {
+		t.Fatalf("GetUserProfile().Content = %q, want empty", p.Content)
+	}
+	var total int64
+	if err := s.db.Model(&model.UserSignal{}).Count(&total).Error; err != nil {
+		t.Fatalf("count user_signals: %v", err)
+	}
+	if total != 3 {
+		t.Fatalf("total user_signals = %d, want 3", total)
 	}
 }
 

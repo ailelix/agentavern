@@ -94,13 +94,21 @@ func (s *Store) MarkSignalsProcessed(ctx context.Context, ids []uint64) error {
 		Update("processed", true).Error
 }
 
-// ClearUserProfile empties the global UserProfile content and deletes all UserSignal rows.
+// ResetUserSignals marks all user signals as unprocessed so they will be re-queued.
+func (s *Store) ResetUserSignals(ctx context.Context) error {
+	return s.db.WithContext(ctx).
+		Model(&model.UserSignal{}).
+		Where("1 = 1").
+		Update("processed", false).Error
+}
+
+// ClearUserProfile empties the global UserProfile content and resets all UserSignal rows to unprocessed.
 func (s *Store) ClearUserProfile(ctx context.Context) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&model.UserProfile{}).Where("1 = 1").Update("content", "").Error; err != nil {
 			return err
 		}
-		if err := tx.Where("1 = 1").Delete(&model.UserSignal{}).Error; err != nil {
+		if err := tx.Model(&model.UserSignal{}).Where("1 = 1").Update("processed", false).Error; err != nil {
 			return err
 		}
 		return nil

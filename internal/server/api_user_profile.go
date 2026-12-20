@@ -100,9 +100,17 @@ func (s *Server) putUserProfile(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "必须提供 content 字段")
 		return
 	}
-	if err := s.store.SaveUserProfileContent(c.Request.Context(), *req.Content); err != nil {
+	ctx := c.Request.Context()
+	if err := s.store.SaveUserProfileContent(ctx, *req.Content); err != nil {
 		s.mapAndWriteErr(c, err)
 		return
+	}
+	trimmed := strings.TrimSpace(*req.Content)
+	if trimmed == "" || trimmed == strings.TrimSpace(userprofile.Template) {
+		if err := s.store.ResetUserSignals(ctx); err != nil {
+			s.mapAndWriteErr(c, err)
+			return
+		}
 	}
 	c.Status(http.StatusNoContent)
 }

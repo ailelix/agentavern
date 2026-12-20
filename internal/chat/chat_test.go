@@ -714,8 +714,14 @@ func TestSignalSwipeChoice(t *testing.T) {
 	r3 := drainTurn(t, evCh)
 	_ = svc.WaitJobs(ctx, chatObj.ID)
 
-	// Clear earlier user_message signal so we inspect only the turn after selecting r2.
-	_ = st.ClearUserProfile(ctx)
+	// Mark earlier user_message signal processed so we inspect only the turn after selecting r2.
+	if earlier, err := st.ListUnprocessedSignals(ctx, 10); err == nil {
+		ids := make([]uint64, 0, len(earlier))
+		for _, sig := range earlier {
+			ids = append(ids, sig.ID)
+		}
+		_ = st.MarkSignalsProcessed(ctx, ids)
+	}
 
 	// Select r2 and send a new message.
 	if err := st.SetCurrentLeaf(ctx, chatObj.ID, &r2.ID); err != nil {
