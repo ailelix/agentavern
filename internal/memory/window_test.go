@@ -61,3 +61,22 @@ func TestSelectChunkAndRawWindow(t *testing.T) {
 		t.Fatalf("expected window starting at ID=4, got %+v", win)
 	}
 }
+
+func TestEstimateMessageTokensHiddenAndCompactPrompt(t *testing.T) {
+	hidden := model.Message{Role: "assistant", Content: "这是一段很长的隐藏内容", ToolEvents: `{"steps":[]}`, IsHidden: true}
+	if got := EstimateMessageTokens(hidden); got != 0 {
+		t.Fatalf("EstimateMessageTokens(hidden) = %d, want 0", got)
+	}
+
+	promptText := buildMemoryUserPrompt(nil, []model.Message{
+		{Role: "user", Content: "floor0"},
+		{Role: "assistant", Content: "secret_hidden", IsHidden: true},
+		{Role: "user", Content: "floor2"},
+	}, 0, false)
+	if strings.Contains(promptText, "secret_hidden") || strings.Contains(promptText, "#1 ") {
+		t.Fatalf("hidden message leaked into memory prompt:\n%s", promptText)
+	}
+	if !strings.Contains(promptText, "#0 user：floor0") || !strings.Contains(promptText, "#2 user：floor2") {
+		t.Fatalf("expected unrenumbered floors #0 and #2 in memory prompt:\n%s", promptText)
+	}
+}

@@ -534,11 +534,16 @@ func buildMemoryUserPrompt(prev *model.MemoryVersion, msgs []model.Message, star
 	}
 
 	b.WriteString("\n\n【本段对话原文】\n")
+	wrote := false
 	for i, m := range msgs {
-		if i > 0 {
+		if m.IsHidden {
+			continue
+		}
+		if wrote {
 			b.WriteString("\n\n")
 		}
 		b.WriteString(fmt.Sprintf("#%d %s：%s", startFloor+i, m.Role, string(m.Content)))
+		wrote = true
 	}
 	return b.String()
 }

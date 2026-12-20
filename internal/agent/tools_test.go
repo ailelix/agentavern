@@ -103,6 +103,37 @@ func TestHistoryReadTruncation(t *testing.T) {
 	}
 }
 
+func TestHistoryToolsSkipHidden(t *testing.T) {
+	tb := &Toolbox{
+		Branch: []model.Message{
+			{Role: "user", Content: "floor zero"},
+			{Role: "assistant", Content: "floor one"},
+			{Role: "assistant", Content: "unique_hidden_word", IsHidden: true},
+			{Role: "user", Content: "floor three"},
+			{Role: "assistant", Content: "floor four"},
+		},
+	}
+
+	readOut, err := tb.historyReadTool().Execute(context.Background(), json.RawMessage(`{"from":0,"to":4}`))
+	if err != nil {
+		t.Fatalf("history_read failed: %v", err)
+	}
+	if strings.Contains(readOut, "unique_hidden_word") || strings.Contains(readOut, "#2 ") {
+		t.Fatalf("history_read leaked hidden #2:\n%s", readOut)
+	}
+	if !strings.Contains(readOut, "#1 assistant：floor one") || !strings.Contains(readOut, "#3 user：floor three") {
+		t.Fatalf("history_read must keep unrenumbered floors:\n%s", readOut)
+	}
+
+	searchOut, err := tb.historySearchTool().Execute(context.Background(), json.RawMessage(`{"query":"unique_hidden_word"}`))
+	if err != nil {
+		t.Fatalf("history_search failed: %v", err)
+	}
+	if searchOut != "没有匹配的历史消息" {
+		t.Fatalf("history_search leaked hidden message: %q", searchOut)
+	}
+}
+
 func TestLoreSearchFallbackAndRead(t *testing.T) {
 	tb := &Toolbox{
 		Lore: []model.LoreEntry{

@@ -973,12 +973,29 @@ func formatMemory(m *model.MemoryVersion) string {
 }
 
 func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Macros, eng *macro.Engine, sections Sections) ([]llm.Message, error) {
-	var turns []model.Message
+	var candidates []model.Message
 	for _, m := range branch {
 		if m.Role == "system" {
 			continue
 		}
 		if m.Role != "user" && m.Role != "assistant" {
+			continue
+		}
+		candidates = append(candidates, m)
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("prompt: branch has no user or assistant messages")
+	}
+
+	// Never skip the trailing message (or the user message right before a trailing kw placeholder).
+	keepFrom := len(candidates) - 1
+	lastCand := candidates[len(candidates)-1]
+	if lastCand.Role == "assistant" && lastCand.Content == "" && lastCand.ToolEvents != "" && len(candidates) >= 2 {
+		keepFrom = len(candidates) - 2
+	}
+	turns := make([]model.Message, 0, len(candidates))
+	for i, m := range candidates {
+		if m.IsHidden && i < keepFrom {
 			continue
 		}
 		turns = append(turns, m)

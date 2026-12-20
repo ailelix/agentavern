@@ -282,6 +282,9 @@ func (tb *Toolbox) historySearchTool() llm.Tool {
 
 			var results []string
 			for floor, m := range tb.Branch {
+				if m.IsHidden {
+					continue
+				}
 				content := string(m.Content)
 				lowerC := strings.ToLower(content)
 				byteIdx := strings.Index(lowerC, lowerQ)
@@ -333,6 +336,9 @@ func (tb *Toolbox) historyReadTool() llm.Tool {
 			totalRunes := 0
 			nextFloor := -1
 			for floor := from; floor <= to; floor++ {
+				if tb.Branch[floor].IsHidden {
+					continue
+				}
 				if len(parts) >= maxHistoryReadCount {
 					nextFloor = floor
 					break

@@ -21,7 +21,11 @@ func EstimateTokens(s string) int {
 }
 
 // EstimateMessageTokens estimates tokens for a message's content and retained tool events.
+// Hidden messages are excluded from the LLM context and count as 0 tokens.
 func EstimateMessageTokens(m model.Message) int {
+	if m.IsHidden {
+		return 0
+	}
 	return EstimateTokens(string(m.Content)) + EstimateTokens(string(m.ToolEvents))
 }
 

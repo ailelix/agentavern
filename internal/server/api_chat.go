@@ -509,10 +509,11 @@ func (s *Server) patchMessage(c *gin.Context) {
 		}
 	}
 
-	if req.Content != nil {
-		if source != "script" && s.chat != nil {
-			s.chat.RecordEditSignal(ctx, msg, before, *req.Content)
-		}
+	hiddenChanged := req.IsHidden != nil && *req.IsHidden != prev.IsHidden
+	if req.Content != nil && source != "script" && s.chat != nil {
+		s.chat.RecordEditSignal(ctx, msg, before, *req.Content)
+	}
+	if req.Content != nil || hiddenChanged {
 		// Invalidate affected memory versions on the active branch and schedule compaction check.
 		if editIdx >= 0 {
 			invalidated, invErr := s.store.InvalidateBranchMemoriesFrom(ctx, msg.ChatID, branch, editIdx)

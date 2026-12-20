@@ -208,3 +208,36 @@ func TestCollectLoadedLoreIDsIgnoresHintAndErrorResults(t *testing.T) {
 		t.Fatalf("only entry 2 had its text returned, got %v", got)
 	}
 }
+
+func TestCollectLoadedLoreIDsSkipsHidden(t *testing.T) {
+	ev, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{{
+		Calls:   []llm.ToolCall{{ID: "a", Name: "lore_read", Input: json.RawMessage(`{"id":7}`)}},
+		Results: []llm.ToolResult{{CallID: "a", Name: "lore_read", Output: "lore 7"}},
+	}}})
+	got := CollectLoadedLoreIDs([]model.Message{
+		{Role: "assistant", IsHidden: true, ToolEvents: model.LongText(ev)},
+	})
+	if len(got) != 0 {
+		t.Fatalf("expected hidden message ToolEvents ignored, got %v", got)
+	}
+}
+
+func TestScanKeywordsSkipsHiddenMessages(t *testing.T) {
+	depth := 2
+	lore := []model.LoreEntry{
+		{ID: 1, Keys: []string{"visible_asst"}, Zone: "search", Enabled: true, Order: 1, Content: "v"},
+		{ID: 2, Keys: []string{"hidden_asst"}, Zone: "search", Enabled: true, Order: 2, Content: "h"},
+		{ID: 3, Keys: []string{"depth_visible"}, Zone: "search", Enabled: true, Order: 3, Content: "d", STConfig: &model.LoreSTConfig{ScanDepth: &depth}},
+	}
+	branch := []model.Message{
+		{ID: 1, Role: "assistant", Content: "visible_asst depth_visible"},
+		{ID: 2, Role: "assistant", Content: "hidden_asst", IsHidden: true},
+		{ID: 3, Role: "user", Content: "plain latest"},
+	}
+	res := ScanKeywordsWithOptions(KeywordScanOptions{Branch: branch, Lore: lore})
+	got := res.ActivatedIDs
+	// Entry 1 hits via nearest non-hidden assistant; entry 2 skipped (hidden); entry 3 hits because depth=2 counts visible messages (msg 3 and msg 1).
+	if len(got) != 2 || got[0] != 1 || got[1] != 3 {
+		t.Fatalf("got ActivatedIDs %v, want [1 3]", got)
+	}
+}

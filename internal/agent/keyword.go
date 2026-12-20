@@ -148,9 +148,19 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 	}
 	alreadyLoaded := CollectLoadedLoreIDs(dedupWindow)
 
+	prevAsstIdx := -1
+	for i := len(branch) - 2; i >= 0; i-- {
+		if branch[i].IsHidden {
+			continue
+		}
+		if branch[i].Role == "assistant" {
+			prevAsstIdx = i
+		}
+		break
+	}
 	scanCache := make(map[int]string)
 	buildScanText := func(cfg *model.LoreSTConfig) string {
-		// Key -1 represents the default scan window (previous assistant + last msg + preText).
+		// Key -1 represents the default scan window (previous non-hidden assistant + last msg + preText).
 		depthKey := -1
 		if cfg != nil && cfg.ScanDepth != nil {
 			depthKey = *cfg.ScanDepth
@@ -167,8 +177,8 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 			out = ""
 		case depthKey < 0:
 			var buf strings.Builder
-			if len(branch) >= 2 && branch[len(branch)-2].Role == "assistant" {
-				buf.WriteString(string(branch[len(branch)-2].Content))
+			if prevAsstIdx >= 0 {
+				buf.WriteString(string(branch[prevAsstIdx].Content))
 				buf.WriteByte('\n')
 			}
 			buf.WriteString(string(lastMsg.Content))
@@ -178,16 +188,19 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 			}
 			out = buf.String()
 		default:
-			start := len(branch) - depthKey
-			if start < 0 {
-				start = 0
+			var selected []string
+			for i := len(branch) - 1; i >= 0 && len(selected) < depthKey; i-- {
+				if i != len(branch)-1 && branch[i].IsHidden {
+					continue
+				}
+				selected = append(selected, string(branch[i].Content))
 			}
 			var buf strings.Builder
-			for i := start; i < len(branch); i++ {
+			for i := len(selected) - 1; i >= 0; i-- {
 				if buf.Len() > 0 {
 					buf.WriteByte('\n')
 				}
-				buf.WriteString(string(branch[i].Content))
+				buf.WriteString(selected[i])
 			}
 			if strings.TrimSpace(preText) != "" {
 				if buf.Len() > 0 {
@@ -207,11 +220,11 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 		content string
 	}
 	var regexWindow []scanCandidate
-	if len(branch) >= 2 && branch[len(branch)-2].Role == "assistant" {
+	if prevAsstIdx >= 0 {
 		regexWindow = append(regexWindow, scanCandidate{
-			index:   len(branch) - 2,
+			index:   prevAsstIdx,
 			role:    "assistant",
-			content: string(branch[len(branch)-2].Content),
+			content: string(branch[prevAsstIdx].Content),
 		})
 	}
 	regexWindow = append(regexWindow, scanCandidate{
@@ -1019,7 +1032,7 @@ func renderLoreEntryWithLocals(e model.LoreEntry, macros prompt.StaticMacros, re
 func CollectLoadedLoreIDs(branch []model.Message) map[uint64]bool {
 	loaded := make(map[uint64]bool)
 	for _, m := range branch {
-		if m.ToolEvents == "" {
+		if m.IsHidden || m.ToolEvents == "" {
 			continue
 		}
 		var te llm.ToolEvents

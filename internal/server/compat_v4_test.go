@@ -1557,3 +1557,61 @@ func TestCompatV4MVUCommitEnhanced(t *testing.T) {
 		t.Fatalf("expected merged compat_vars {existing_key:keep, delta:updated}, got %s", rawCV)
 	}
 }
+
+func TestPatchHiddenInvalidatesMemory(t *testing.T) {
+	ctx := context.Background()
+	env := setupTestServer(t, "")
+
+	ch := &model.Character{Name: "Alice", FirstMes: "Hello"}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	_ = env.store.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = env.store.ApplyUserProfileScope(ctx, map[uint64]bool{ch.ID: true}, nil)
+
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	rootID := *chatObj.CurrentLeafID
+	u1 := &model.Message{ChatID: chatObj.ID, ParentID: &rootID, Role: "user", Content: "question", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, u1)
+	a1 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: "answer", Status: "committed"}
+	_ = env.store.AppendMessage(ctx, a1)
+	_ = env.store.SetCurrentLeaf(ctx, chatObj.ID, &a1.ID)
+
+	mv := &model.MemoryVersion{
+		ChatID:          chatObj.ID,
+		AnchorMessageID: a1.ID,
+		Pending:         false,
+		Abstract:        "compacted before hide",
+	}
+	if err := env.store.SaveMemoryVersion(ctx, mv); err != nil {
+		t.Fatalf("SaveMemoryVersion: %v", err)
+	}
+	if err := env.store.UpdateMessageMemoryVersion(ctx, a1.ID, &mv.ID); err != nil {
+		t.Fatalf("UpdateMessageMemoryVersion: %v", err)
+	}
+
+	_, memBefore := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d/memory", env.ts.URL, chatObj.ID), nil)
+	if !strings.Contains(string(memBefore), "compacted before hide") {
+		t.Fatalf("expected active memory before hide, got %s", memBefore)
+	}
+
+	code, raw := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/messages/%d", env.ts.URL, u1.ID), map[string]any{
+		"is_hidden": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH is_hidden status=%d body=%s", code, raw)
+	}
+
+	_, memAfter := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d/memory", env.ts.URL, chatObj.ID), nil)
+	if strings.Contains(string(memAfter), "compacted before hide") {
+		t.Fatalf("expected memory invalidated after hiding u1, got %s", memAfter)
+	}
+
+	cnt, err := env.store.CountUnprocessedSignals(ctx)
+	if err != nil || cnt != 0 {
+		t.Fatalf("expected 0 user_signals from toggling is_hidden, got cnt=%d err=%v", cnt, err)
+	}
+}

@@ -1499,3 +1499,94 @@ func TestBuildTailInjectSortingAndSkillsLast(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildHistorySkipsHidden(t *testing.T) {
+	te, _ := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{{
+		Calls:   []llm.ToolCall{{ID: "c1", Name: "lore_read", Input: json.RawMessage(`{"id":9}`)}},
+		Results: []llm.ToolResult{{CallID: "c1", Name: "lore_read", Output: "HIDDEN_TOOL_OUT"}},
+	}}})
+
+	// Case 1: hidden user2 + hidden asst2 (with ToolEvents) -> only user1, asst1, user3 remain.
+	branch := []model.Message{
+		{ID: 1, Role: "user", Content: "user1"},
+		{ID: 2, Role: "assistant", Content: "asst1"},
+		{ID: 3, Role: "user", Content: "user2_secret", IsHidden: true},
+		{ID: 4, Role: "assistant", Content: "asst2_secret", IsHidden: true, ToolEvents: model.LongText(te)},
+		{ID: 5, Role: "user", Content: "user3"},
+	}
+	res, err := prompt.Build(prompt.Input{
+		Character: &model.Character{Name: "Alice"},
+		Branch:    branch,
+	})
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	var allText strings.Builder
+	for _, m := range res.Request.Messages {
+		for _, p := range m.Parts {
+			allText.WriteString(p.Text)
+			allText.WriteByte('\n')
+			if p.ToolResult != nil {
+				allText.WriteString(p.ToolResult.Output)
+				allText.WriteByte('\n')
+			}
+		}
+	}
+	joined := allText.String()
+	for _, want := range []string{"user1", "asst1", "user3"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in prompt:\n%s", want, joined)
+		}
+	}
+	for _, forbid := range []string{"user2_secret", "asst2_secret", "HIDDEN_TOOL_OUT"} {
+		if strings.Contains(joined, forbid) {
+			t.Fatalf("hidden content %q leaked into prompt:\n%s", forbid, joined)
+		}
+	}
+
+	// Case 2: only user2 hidden -> consecutive asst1 and asst2 both kept without error.
+	branch2 := []model.Message{
+		{ID: 1, Role: "user", Content: "user1"},
+		{ID: 2, Role: "assistant", Content: "asst1"},
+		{ID: 3, Role: "user", Content: "user2_secret", IsHidden: true},
+		{ID: 4, Role: "assistant", Content: "asst2"},
+		{ID: 5, Role: "user", Content: "user3"},
+	}
+	res2, err := prompt.Build(prompt.Input{
+		Character: &model.Character{Name: "Alice"},
+		Branch:    branch2,
+	})
+	if err != nil {
+		t.Fatalf("Build with consecutive assistants failed: %v", err)
+	}
+	var allText2 strings.Builder
+	for _, m := range res2.Request.Messages {
+		for _, p := range m.Parts {
+			allText2.WriteString(p.Text)
+			allText2.WriteByte('\n')
+		}
+	}
+	j2 := allText2.String()
+	if !strings.Contains(j2, "asst1") || !strings.Contains(j2, "asst2") || strings.Contains(j2, "user2_secret") {
+		t.Fatalf("unexpected prompt for consecutive assistants:\n%s", j2)
+	}
+}
+
+func TestBuildHistoryKeepsHiddenLastMessage(t *testing.T) {
+	branch := []model.Message{
+		{ID: 1, Role: "user", Content: "earlier"},
+		{ID: 2, Role: "assistant", Content: "reply"},
+		{ID: 3, Role: "user", Content: "latest_hidden_flag", IsHidden: true},
+	}
+	res, err := prompt.Build(prompt.Input{
+		Character: &model.Character{Name: "Alice"},
+		Branch:    branch,
+	})
+	if err != nil {
+		t.Fatalf("Build failed when last message is hidden: %v", err)
+	}
+	last := res.Request.Messages[len(res.Request.Messages)-1]
+	if last.Role != "user" || len(last.Parts) == 0 || !strings.Contains(last.Parts[0].Text, "latest_hidden_flag") {
+		t.Fatalf("expected hidden last user message kept, got %+v", last)
+	}
+}
