@@ -6,6 +6,7 @@ declare module 'svelte/elements' {
 		mesid?: number | string;
 		is_user?: string;
 		is_system?: string;
+		is_hidden?: string;
 	}
 }
 
