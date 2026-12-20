@@ -464,3 +464,131 @@ func TestCompatFilesRejectsSymlinkEscape(t *testing.T) {
 		t.Errorf("DELETE symlink status = %d, body = %s; want 400", status, body)
 	}
 }
+
+func TestGetAssetSecurityHeaders(t *testing.T) {
+	env := setupCompatFilesEnv(t, "")
+	pngBytes := testWallpaperPNG(t)
+	jpegBytes := testJPEGBytes(t)
+	htmlBytes := []byte("<!doctype html><html><script>alert(1)</script></html>")
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>`)
+	jsBytes := []byte("alert(1)")
+
+	tests := []struct {
+		name           string
+		relPath        string
+		data           []byte
+		wantCSP        string
+		wantAttachment bool
+		wantCT         string
+	}{
+		{
+			name:           "card_assets html attachment sandbox",
+			relPath:        "card_assets/evil.html",
+			data:           htmlBytes,
+			wantCSP:        "sandbox",
+			wantAttachment: true,
+			wantCT:         "application/octet-stream",
+		},
+		{
+			name:           "card_assets svg attachment sandbox",
+			relPath:        "card_assets/evil.svg",
+			data:           svgBytes,
+			wantCSP:        "sandbox",
+			wantAttachment: true,
+			wantCT:         "application/octet-stream",
+		},
+		{
+			name:           "card_assets js attachment sandbox",
+			relPath:        "card_assets/evil.js",
+			data:           jsBytes,
+			wantCSP:        "sandbox",
+			wantAttachment: true,
+			wantCT:         "application/octet-stream",
+		},
+		{
+			name:           "card_assets fake png attachment sandbox",
+			relPath:        "card_assets/fake.png",
+			data:           htmlBytes,
+			wantCSP:        "sandbox",
+			wantAttachment: true,
+			wantCT:         "application/octet-stream",
+		},
+		{
+			name:           "card_assets valid png mismatched jpeg ext attachment sandbox",
+			relPath:        "card_assets/mismatch.jpg",
+			data:           pngBytes,
+			wantCSP:        "sandbox",
+			wantAttachment: true,
+			wantCT:         "application/octet-stream",
+		},
+		{
+			name:           "card_assets valid png inline with sandbox and nosniff",
+			relPath:        "card_assets/ok.png",
+			data:           pngBytes,
+			wantCSP:        "sandbox",
+			wantAttachment: false,
+			wantCT:         "image/png",
+		},
+		{
+			name:           "card_assets valid jpeg inline with sandbox and nosniff",
+			relPath:        "card_assets/ok.jpg",
+			data:           jpegBytes,
+			wantCSP:        "sandbox",
+			wantAttachment: false,
+			wantCT:         "image/jpeg",
+		},
+		{
+			name:           "avatars valid png inline with nosniff",
+			relPath:        "avatars/char.png",
+			data:           pngBytes,
+			wantCSP:        "",
+			wantAttachment: false,
+			wantCT:         "image/png",
+		},
+		{
+			name:           "wallpapers valid jpeg inline with nosniff",
+			relPath:        "wallpapers/bg.jpg",
+			data:           jpegBytes,
+			wantCSP:        "",
+			wantAttachment: false,
+			wantCT:         "image/jpeg",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			full := filepath.Join(env.assetsDir, filepath.FromSlash(tt.relPath))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", full, err)
+			}
+			if err := os.WriteFile(full, tt.data, 0o644); err != nil {
+				t.Fatalf("write %s: %v", full, err)
+			}
+
+			resp, got := doCompatGet(t, env.client, env.ts.URL+"/api/assets/"+tt.relPath)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status = %d, body = %s", tt.relPath, resp.StatusCode, got)
+			}
+			if !bytes.Equal(got, tt.data) {
+				t.Fatalf("GET %s body mismatch: got %d bytes, want %d", tt.relPath, len(got), len(tt.data))
+			}
+			if h := resp.Header.Get("X-Content-Type-Options"); h != "nosniff" {
+				t.Errorf("X-Content-Type-Options = %q, want nosniff", h)
+			}
+			if h := resp.Header.Get("Content-Security-Policy"); h != tt.wantCSP {
+				t.Errorf("Content-Security-Policy = %q, want %q", h, tt.wantCSP)
+			}
+			if ct := resp.Header.Get("Content-Type"); ct != tt.wantCT {
+				t.Errorf("Content-Type = %q, want %q", ct, tt.wantCT)
+			}
+			disp := resp.Header.Get("Content-Disposition")
+			if tt.wantAttachment {
+				if !strings.HasPrefix(disp, "attachment") {
+					t.Errorf("Content-Disposition = %q, want attachment", disp)
+				}
+			} else if disp != "" {
+				t.Errorf("Content-Disposition = %q, want empty (inline)", disp)
+			}
+		})
+	}
+}

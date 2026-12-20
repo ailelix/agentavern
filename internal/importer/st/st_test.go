@@ -3,6 +3,7 @@ package st
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -699,5 +700,76 @@ func TestParseChatImport(t *testing.T) {
 				t.Fatalf("ParseChatImport(%s) err = %v, want ErrInvalidChatImport", tc.name, err)
 			}
 		})
+	}
+}
+
+func buildTestPNGWithITXt(t *testing.T, keyword string, text []byte, compressed bool) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	var rawBuf bytes.Buffer
+	if err := png.Encode(&rawBuf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	raw := rawBuf.Bytes()
+	head := raw[:len(raw)-12]
+	iend := raw[len(raw)-12:]
+
+	var payload bytes.Buffer
+	payload.WriteString(keyword)
+	payload.WriteByte(0) // null terminator
+	if compressed {
+		payload.WriteByte(1) // compression flag
+	} else {
+		payload.WriteByte(0)
+	}
+	payload.WriteByte(0) // compression method (zlib)
+	payload.WriteByte(0) // language tag terminator
+	payload.WriteByte(0) // translated keyword terminator
+	if compressed {
+		var zbuf bytes.Buffer
+		zw := zlib.NewWriter(&zbuf)
+		if _, err := zw.Write(text); err != nil {
+			t.Fatalf("zlib write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("zlib close: %v", err)
+		}
+		payload.Write(zbuf.Bytes())
+	} else {
+		payload.Write(text)
+	}
+
+	var out bytes.Buffer
+	out.Write(head)
+	writePNGChunk(&out, "iTXt", payload.Bytes())
+	out.Write(iend)
+	return out.Bytes()
+}
+
+func TestParsePNGITXtDecompressionBombRejected(t *testing.T) {
+	// Valid small compressed iTXt chunk still parses cleanly.
+	v3 := []byte(`{"spec":"chara_card_v3","spec_version":"3.0","data":{"name":"ZlibAlice","first_mes":"Hi"}}`)
+	validPNG := buildTestPNGWithITXt(t, "ccv3", []byte(base64.StdEncoding.EncodeToString(v3)), true)
+	card, err := ParseCard("valid_itxt.png", validPNG)
+	if err != nil {
+		t.Fatalf("expected valid compressed iTXt PNG to parse, got err: %v", err)
+	}
+	if card.Name != "ZlibAlice" || card.SourceFormat != "png_v3" {
+		t.Fatalf("unexpected card from compressed iTXt: name=%q format=%q", card.Name, card.SourceFormat)
+	}
+
+	// Oversized compressed payload (> 20 MiB decompressed) compresses to ~20 KiB on wire
+	// but must be cleanly rejected with ErrInvalidCard.
+	bombPayload := bytes.Repeat([]byte("A"), int(maxPNGChunkDecodedBytes)+1)
+	bombPNG := buildTestPNGWithITXt(t, "chara", bombPayload, true)
+	_, err = ParseCard("bomb.png", bombPNG)
+	if err == nil {
+		t.Fatalf("expected oversized compressed iTXt chunk to be rejected")
+	}
+	if !errors.Is(err, ErrInvalidCard) {
+		t.Fatalf("err = %v, want wrapping ErrInvalidCard", err)
+	}
+	if !strings.Contains(err.Error(), "decompressed limit") {
+		t.Fatalf("expected clear limit error message, got: %v", err)
 	}
 }
