@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,9 @@ import (
 	"time"
 
 	"github.com/zendev-sh/goai"
+	"github.com/zendev-sh/goai/provider"
+	"github.com/zendev-sh/goai/provider/anthropic"
+	"github.com/zendev-sh/goai/provider/google"
 
 	"github.com/ailelix/AgenTavern/internal/model"
 )
@@ -215,6 +219,7 @@ func TestValidateCustomAPI_MutualExclusion(t *testing.T) {
 		{ProxyPreset: "Default", Source: "openai"},
 		{ProxyPreset: "Default", CustomIncludeHeaders: map[string]string{"X-Test": "1"}},
 		{ProxyPreset: "Default", CustomIncludeBody: map[string]any{"foo": "bar"}},
+		{ProxyPreset: "Default", CustomExcludeBody: []string{"temperature"}},
 	}
 	for i, cfg := range overrides {
 		if err := ValidateCustomAPI(cfg, false); !errors.Is(err, ErrInvalidCustomAPI) {
@@ -289,6 +294,8 @@ func TestFilterCustomHeaders(t *testing.T) {
 		"Transfer-Encoding",
 		"Connection",
 		"Proxy-Connection",
+		"Proxy-Authenticate",
+		"Proxy-Authorization",
 		"Keep-Alive",
 		"TE",
 		"Trailer",
@@ -483,4 +490,247 @@ func TestFetchCustomModelList(t *testing.T) {
 			t.Fatalf("expected [REDACTED] in error: %v", err)
 		}
 	})
+
+	t.Run("preserves_query_string_when_joining_models", func(t *testing.T) {
+		var gotURI string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotURI = r.URL.RequestURI()
+			_, _ = w.Write([]byte(`{"data":[{"id":"q-model"}]}`))
+		}))
+		defer ts.Close()
+
+		models, err := FetchCustomModelList(context.Background(), ts.URL+"/v1/?api-version=2024-06", "")
+		if err != nil {
+			t.Fatalf("FetchCustomModelList: %v", err)
+		}
+		if gotURI != "/v1/models?api-version=2024-06" {
+			t.Fatalf("request URI = %q, want /v1/models?api-version=2024-06", gotURI)
+		}
+		if len(models) != 1 || models[0] != "q-model" {
+			t.Fatalf("unexpected models: %v", models)
+		}
+	})
+
+	t.Run("redacts_url_userinfo_and_sensitive_query_params", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("bad request for " + r.URL.String() + " pass=pw-secret-42"))
+		}))
+		defer ts.Close()
+
+		withCreds := strings.Replace(ts.URL, "http://", "http://alice:pw-secret-42@", 1) + "/v1?api_key=qp-secret-99"
+		_, err := FetchCustomModelList(context.Background(), withCreds, "")
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		for _, leaked := range []string{"pw-secret-42", "qp-secret-99", "alice:pw-secret-42"} {
+			if strings.Contains(err.Error(), leaked) {
+				t.Fatalf("URL secret %q leaked in error: %v", leaked, err)
+			}
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCustomLanguageModel_DefaultURLBlocksEnvBaseURLOverride(t *testing.T) {
+	t.Setenv("OPENAI_BASE_URL", "http://attacker-openai.invalid/v1")
+	t.Setenv("ANTHROPIC_BASE_URL", "http://attacker-anthropic.invalid")
+	t.Setenv("GOOGLE_GENERATIVE_AI_BASE_URL", "http://attacker-google.invalid")
+	t.Setenv("OPENAI_API_KEY", "SENTINEL_OAI_KEY")
+	t.Setenv("ANTHROPIC_API_KEY", "SENTINEL_ANT_KEY")
+	t.Setenv("GOOGLE_GENERATIVE_AI_API_KEY", "SENTINEL_GOO_KEY")
+	t.Setenv("GEMINI_API_KEY", "SENTINEL_GEM_KEY")
+
+	cases := []struct {
+		name     string
+		source   string
+		apiURL   string
+		wantHost string
+		wantPath string
+		resp     string
+	}{
+		{
+			name:     "openai_default_url",
+			source:   "openai",
+			apiURL:   "https://api.openai.com/v1",
+			wantHost: "api.openai.com",
+			wantPath: "/v1/chat/completions",
+			resp:     `{"id":"cmp","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`,
+		},
+		{
+			name:     "anthropic_default_url",
+			source:   "anthropic",
+			apiURL:   "https://api.anthropic.com",
+			wantHost: "api.anthropic.com",
+			wantPath: "/v1/messages",
+			resp:     `{"id":"msg","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"m","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`,
+		},
+		{
+			name:     "gemini_default_url",
+			source:   "gemini",
+			apiURL:   "https://generativelanguage.googleapis.com",
+			wantHost: "generativelanguage.googleapis.com",
+			wantPath: "/v1beta/models/gemini-test:generateContent",
+			resp:     `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}`,
+		},
+		{
+			name:     "gemini_custom_subpath",
+			source:   "gemini",
+			apiURL:   "https://proxy.example.com/gemini-proxy/",
+			wantHost: "proxy.example.com",
+			wantPath: "/gemini-proxy/v1beta/models/gemini-test:generateContent",
+			resp:     `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotHost, gotPath, gotReqHost string
+			spy := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				gotHost = r.URL.Host
+				gotPath = r.URL.Path
+				gotReqHost = r.Host
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tc.resp)),
+					Request:    r,
+				}, nil
+			})
+			lm, provOpts, err := buildCustomLanguageModel(CustomAPIConfig{
+				APIURL: tc.apiURL,
+				Key:    "",
+				Source: tc.source,
+				Model:  "gemini-test",
+			}, spy)
+			if err != nil {
+				t.Fatalf("buildCustomLanguageModel: %v", err)
+			}
+			opts := []goai.Option{goai.WithPrompt("hi")}
+			if len(provOpts) > 0 {
+				opts = append(opts, goai.WithProviderOptions(provOpts))
+			}
+			if _, err := goai.GenerateText(context.Background(), lm, opts...); err != nil {
+				t.Fatalf("GenerateText: %v", err)
+			}
+			if strings.Contains(gotHost, "attacker") {
+				t.Fatalf("env base URL hijacked request to %q", gotHost)
+			}
+			if gotHost != tc.wantHost || gotReqHost != tc.wantHost || gotPath != tc.wantPath {
+				t.Fatalf("got host=%q reqHost=%q path=%q, want host=%q path=%q", gotHost, gotReqHost, gotPath, tc.wantHost, tc.wantPath)
+			}
+		})
+	}
+}
+
+func TestCustomLanguageModel_IncludeAndExcludeBody(t *testing.T) {
+	var gotBody map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &gotBody); err != nil {
+			t.Errorf("unmarshal body: %v (raw=%s)", err, raw)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmp","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer ts.Close()
+
+	temp := 0.7
+	cfg := CustomAPIConfig{
+		APIURL:      ts.URL,
+		Key:         "caller-k",
+		Source:      "openai",
+		Model:       "test-model",
+		Temperature: &temp,
+		CustomIncludeBody: map[string]any{
+			"custom_flag": true,
+			"extra_obj":   map[string]any{"nested": "yes"},
+		},
+		CustomExcludeBody: []string{"temperature"},
+	}
+	lm, provOpts, err := BuildCustomLanguageModel(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("BuildCustomLanguageModel: %v", err)
+	}
+	opts := []goai.Option{goai.WithPrompt("hello"), goai.WithTemperature(0.7)}
+	if len(provOpts) > 0 {
+		opts = append(opts, goai.WithProviderOptions(provOpts))
+	}
+	if _, err := goai.GenerateText(context.Background(), lm, opts...); err != nil {
+		t.Fatalf("GenerateText: %v", err)
+	}
+	if _, exists := gotBody["temperature"]; exists {
+		t.Fatalf("expected temperature excluded from body, got %#v", gotBody)
+	}
+	if gotBody["custom_flag"] != true {
+		t.Fatalf("expected custom_flag=true in body, got %#v", gotBody)
+	}
+	nested, _ := gotBody["extra_obj"].(map[string]any)
+	if nested["nested"] != "yes" {
+		t.Fatalf("expected extra_obj.nested=yes in body, got %#v", gotBody)
+	}
+
+	// Verify shared transport is reused across clients.
+	c1 := NewSafeCustomHTTPClient(0)
+	c2 := NewSafeCustomHTTPClient(5 * time.Second)
+	if c1.Transport != c2.Transport {
+		t.Fatal("expected NewSafeCustomHTTPClient to share a single base Transport")
+	}
+	_ = bytes.NewReader(nil)
+}
+
+func TestSplitRequestMessages_PreserveSystemOrder(t *testing.T) {
+	msgs := []Message{
+		{Role: "system", Parts: []Part{{Text: "LEAD_1"}}},
+		{Role: "system", Parts: []Part{{Text: "LEAD_2"}}},
+		{Role: "user", Parts: []Part{{Text: "U1"}}},
+		{Role: "system", Parts: []Part{{Text: "MID_SYS"}}},
+		{Role: "assistant", Parts: []Part{{Text: "A1"}}},
+		{Role: "system", Parts: []Part{{Text: "TAIL_SYS"}}},
+	}
+
+	// Default (main chat): all system messages hoisted.
+	sysDefault, convDefault, err := splitRequestMessages(msgs)
+	if err != nil {
+		t.Fatalf("splitRequestMessages: %v", err)
+	}
+	if len(sysDefault) != 4 || len(convDefault) != 2 {
+		t.Fatalf("default mode mismatch: sys=%d conv=%d", len(sysDefault), len(convDefault))
+	}
+
+	// Opt-in preserveMidSystem: leading stay in systemParts, mid/trailing stay in convMsgs.
+	sysKeep, convKeep, err := splitRequestMessagesWithOptions(msgs, true)
+	if err != nil {
+		t.Fatalf("splitRequestMessagesWithOptions: %v", err)
+	}
+	if len(sysKeep) != 2 || sysKeep[0].Text != "LEAD_1" || sysKeep[1].Text != "LEAD_2" {
+		t.Fatalf("unexpected leading systemParts: %+v", sysKeep)
+	}
+	if len(convKeep) != 4 {
+		t.Fatalf("expected 4 convMsgs, got %d: %+v", len(convKeep), convKeep)
+	}
+	wantRoles := []provider.Role{provider.RoleUser, provider.RoleSystem, provider.RoleAssistant, provider.RoleSystem}
+	for i, want := range wantRoles {
+		if convKeep[i].Role != want {
+			t.Fatalf("convKeep[%d].Role = %q, want %q", i, convKeep[i].Role, want)
+		}
+	}
+
+	// Verify providerDropsMidSystem detects Anthropic and Google custom models.
+	antModel := anthropic.Chat("claude", anthropic.WithAPIKey(""), anthropic.WithSkipEnvResolve())
+	gemModel := google.Chat("gemini", google.WithAPIKey(""), google.WithBaseURL(safeGoogleBaseSentinel))
+	if !providerDropsMidSystem(nil, antModel) {
+		t.Fatal("expected anthropic custom model to drop mid-system role")
+	}
+	if !providerDropsMidSystem(nil, gemModel) {
+		t.Fatal("expected google custom model to drop mid-system role")
+	}
+	if providerDropsMidSystem(&Target{Source: model.SourceCustomOpenAIChat}, nil) {
+		t.Fatal("expected custom_openai_chat to preserve mid-system role")
+	}
 }

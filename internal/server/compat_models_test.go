@@ -2,12 +2,17 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/ailelix/AgenTavern/internal/llm"
 )
 
 func TestCompatModelsEndpoint(t *testing.T) {
@@ -132,4 +137,70 @@ func TestCompatModelsEndpoint(t *testing.T) {
 			t.Fatalf("expected [REDACTED] in response: %s", body)
 		}
 	})
+
+	t.Run("error_redacts_url_userinfo_and_query_secret_without_key", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("denied for " + r.URL.String() + " secret-pass-xyz"))
+		}))
+		defer upstream.Close()
+
+		urlWithCreds := strings.Replace(upstream.URL, "http://", "http://bob:secret-pass-xyz@", 1) + "/v1?api_key=secret-qp-abc"
+		resp, body := postModels(map[string]any{"apiurl": urlWithCreds})
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502, body = %s", resp.StatusCode, body)
+		}
+		for _, secret := range []string{"secret-pass-xyz", "secret-qp-abc"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("URL secret %q leaked in response: %s", secret, body)
+			}
+		}
+	})
+}
+
+func TestGenerateChatText_NonStreamUpstreamErrorAndBodyLimit(t *testing.T) {
+	env := setupTestServer(t, "")
+	_, chatID, _ := seedCompatCharacterAndChat(t, env)
+	genURL := env.ts.URL + "/api/chats/" + strconv.FormatUint(chatID, 10) + "/generate"
+
+	// Non-streaming upstream error maps to 502 upstream_error with secret redacted.
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 1)
+		ch <- llm.Event{Kind: llm.EventError, Err: errors.New("upstream boom sk-caller-secret-88")}
+		close(ch)
+		return ch, nil
+	})
+	code, body := doJSON(t, env.client, http.MethodPost, genURL, map[string]any{
+		"mode":       "raw",
+		"user_input": "hello",
+		"custom_api": map[string]any{
+			"apiurl": "https://example.com/v1",
+			"key":    "sk-caller-secret-88",
+			"model":  "m1",
+		},
+	})
+	if code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502, body = %s", code, body)
+	}
+	if !strings.Contains(string(body), "upstream_error") {
+		t.Fatalf("expected upstream_error code in response, got %s", body)
+	}
+	if strings.Contains(string(body), "sk-caller-secret-88") {
+		t.Fatalf("secret leaked in 502 response: %s", body)
+	}
+
+	// Oversized request body (>20 MiB) is rejected with 413.
+	big := make([]byte, (20<<20)+1024)
+	for i := range big {
+		big[i] = 'a'
+	}
+	payload := append(append([]byte(`{"mode":"raw","user_input":"`), big...), []byte(`"}`)...)
+	resp, err := env.client.Post(genURL, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST oversized: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", resp.StatusCode)
+	}
 }
