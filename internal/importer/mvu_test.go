@@ -419,3 +419,62 @@ func applyImportedGreeting(t *testing.T, res mvuResult, greeting int) (*state.Or
 	}
 	return data, schema
 }
+
+func TestParseMVUReplyOps(t *testing.T) {
+	cases := []struct {
+		name      string
+		text      string
+		wantCount int
+		wantOps   []string
+	}{
+		{
+			name:      "update variable block with set and add",
+			text:      "Reply.\n<UpdateVariable>\n_.set('a.b', 1);\n_.add('c', 2);\n</UpdateVariable>",
+			wantCount: 2,
+			wantOps:   []string{"set", "add"},
+		},
+		{
+			name:      "ignores update variable inside think blocks",
+			text:      "<think>\n<UpdateVariable>_.set('bad', 1);</UpdateVariable>\n</think>\n<reasoning><UpdateVariable>_.set('bad2', 2);</UpdateVariable></reasoning>\nHello.\n<UpdateVariable>_.set('good', 3);</UpdateVariable>",
+			wantCount: 1,
+			wantOps:   []string{"set"},
+		},
+		{
+			name:      "ignores unclosed think block to end",
+			text:      "Hi.<analysis>unclosed <UpdateVariable>_.set('bad', 1);</UpdateVariable>",
+			wantCount: 0,
+		},
+		{
+			name:      "standalone json patch block",
+			text:      `Done.\n<JSONPatch>[{"op":"replace","path":"/a/b","value":3}]</JSONPatch>`,
+			wantCount: 1,
+			wantOps:   []string{"set"},
+		},
+		{
+			name:      "recognizes insert and delete aliases",
+			text:      "<UpdateVariable>\n_.insert('items', 'k', 'v');\n_.delete('old');\n</UpdateVariable>",
+			wantCount: 2,
+			wantOps:   []string{"assign", "remove"},
+		},
+		{
+			name:      "preserves appearance order across UpdateVariable and JSONPatch",
+			text:      `<UpdateVariable>_.set('first', 1);</UpdateVariable><JSONPatch>[{"op":"delta","path":"/second","value":2}]</JSONPatch>`,
+			wantCount: 2,
+			wantOps:   []string{"set", "add"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops, warns := ParseMVUReplyOps(tc.text)
+			if len(ops) != tc.wantCount {
+				t.Fatalf("len(ops) = %d, want %d (ops=%+v, warns=%v)", len(ops), tc.wantCount, ops, warns)
+			}
+			for i, wantOp := range tc.wantOps {
+				if ops[i].Op != wantOp {
+					t.Fatalf("ops[%d].Op = %q, want %q", i, ops[i].Op, wantOp)
+				}
+			}
+		})
+	}
+}

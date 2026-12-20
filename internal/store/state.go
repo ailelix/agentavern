@@ -86,6 +86,67 @@ func (s *Store) CountSnapshotRefs(ctx context.Context, chatID, snapshotID uint64
 	return cnt, err
 }
 
+// CommitResolvedMVU creates a new StateSnapshot for msgID, conditionally updates msgID's
+// state_snapshot_id and extra if extra still matches expectedExtra, and repoints repointIDs
+// to the new snapshot within a single transaction. Returns ErrConflict if extra changed.
+func (s *Store) CommitResolvedMVU(ctx context.Context, msgID uint64, expectedExtra model.LongText, data []byte, newExtra model.LongText, repointIDs []uint64) (uint64, error) {
+	var snapID uint64
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var msg model.Message
+		if err := tx.Select("id", "chat_id").First(&msg, msgID).Error; err != nil {
+			return err
+		}
+		snap := model.StateSnapshot{
+			ChatID:    msg.ChatID,
+			MessageID: msgID,
+			Data:      model.LongText(data),
+		}
+		if err := tx.Create(&snap).Error; err != nil {
+			return err
+		}
+		res := tx.Model(&model.Message{}).
+			Where("id = ? AND extra = ?", msgID, expectedExtra).
+			Updates(map[string]any{
+				"state_snapshot_id": snap.ID,
+				"extra":             newExtra,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return ErrConflict
+		}
+		if len(repointIDs) > 0 {
+			if err := tx.Model(&model.Message{}).
+				Where("id IN ?", repointIDs).
+				Update("state_snapshot_id", snap.ID).Error; err != nil {
+				return err
+			}
+		}
+		snapID = snap.ID
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return snapID, nil
+}
+
+// UpdateMessageExtraCAS updates a message's extra column only when it still equals expectedExtra.
+func (s *Store) UpdateMessageExtraCAS(ctx context.Context, msgID uint64, expectedExtra, newExtra model.LongText) error {
+	res := s.db.WithContext(ctx).
+		Model(&model.Message{}).
+		Where("id = ? AND extra = ?", msgID, expectedExtra).
+		Update("extra", newExtra)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
 // ErrRevisionConflict is returned by PutScopedVariables when expectedRevision does not match the stored revision.
 var ErrRevisionConflict = errors.New("variable revision conflict")
 

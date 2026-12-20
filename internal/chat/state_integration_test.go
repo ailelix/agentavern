@@ -584,3 +584,249 @@ func TestCreateChatAddsEveryGreetingAsFloorZeroSwipe(t *testing.T) {
 		t.Fatalf("chat schema should union every greeting's paths, got %+v", ss.Schema.Root)
 	}
 }
+
+func setupMVUCardForBackendResolve(t *testing.T, ctx context.Context) (*Service, *store.Store, *model.Chat) {
+	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "mvu_resolve.db")
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	st := store.New(db)
+	prov := &model.Provider{
+		Name:    "MainProv",
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-main"},
+	}
+	if err := st.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
+	}
+	prof := &model.ModelProfile{Name: "Main", ProviderID: prov.ID, ModelID: "gpt-main"}
+	if err := st.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
+		t.Fatalf("PutSetting: %v", err)
+	}
+	ch := &model.Character{
+		Name:     "Silver",
+		FirstMes: "Hello.",
+		Report:   model.ImportReport{MVU: &model.MVUReport{Signals: []string{"mvu"}}},
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{
+		Character: ch,
+		StateTemplate: &model.StateTemplate{
+			Schema: state.Schema{
+				Root: &state.Node{
+					Type:  "object",
+					Order: []string{"好感度"},
+					Properties: map[string]*state.Node{
+						"好感度": {Type: "number"},
+					},
+				},
+			},
+			Initial: model.LongText(`{"好感度":0}`),
+		},
+	}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	return svc, st, chatObj
+}
+
+func TestResolvePendingMVUWithoutBrowser(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatObj := setupMVUCardForBackendResolve(t, ctx)
+
+	stubSimpleReply(svc, "She nodded.\n<UpdateVariable>\n_.add('好感度', 5);\n</UpdateVariable>")
+
+	// Turn 1
+	ev1, err := svc.Send(ctx, chatObj.ID, "turn 1")
+	if err != nil {
+		t.Fatalf("Send 1: %v", err)
+	}
+	m1, err := drainChatEvents(t, ev1)
+	if err != nil || m1 == nil {
+		t.Fatalf("turn 1 failed: msg=%v err=%v", m1, err)
+	}
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	// Turn 2 (no browser commits m1)
+	ev2, err := svc.Send(ctx, chatObj.ID, "turn 2")
+	if err != nil {
+		t.Fatalf("Send 2: %v", err)
+	}
+	m2, err := drainChatEvents(t, ev2)
+	if err != nil || m2 == nil {
+		t.Fatalf("turn 2 failed: msg=%v err=%v", m2, err)
+	}
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	// Verify turn 2 startTurn already resolved m1 via backend, leaving m2 pending.
+	g, err := st.GetMessage(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("GetMessage m1: %v", err)
+	}
+	if !strings.Contains(string(g.Extra), `"status":"applied"`) || !strings.Contains(string(g.Extra), `"by":"backend"`) {
+		t.Fatalf("expected turn 2 to resolve m1 via backend, got extra=%s", g.Extra)
+	}
+
+	// Turn 3 resolves m2 (should be 10).
+	ev3, err := svc.Send(ctx, chatObj.ID, "turn 3")
+	if err != nil {
+		t.Fatalf("Send 3: %v", err)
+	}
+	m3, err := drainChatEvents(t, ev3)
+	if err != nil || m3 == nil {
+		t.Fatalf("turn 3 failed: msg=%v err=%v", m3, err)
+	}
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	checkAffection := func(msgID uint64, want float64) {
+		t.Helper()
+		m, err := st.GetMessage(ctx, msgID)
+		if err != nil {
+			t.Fatalf("GetMessage %d: %v", msgID, err)
+		}
+		var extra map[string]map[string]any
+		if err := json.Unmarshal([]byte(m.Extra), &extra); err != nil {
+			t.Fatalf("unmarshal extra %d: %v (%s)", msgID, err, m.Extra)
+		}
+		if extra["mvu"]["status"] != "applied" || extra["mvu"]["by"] != "backend" {
+			t.Fatalf("msg %d extra.mvu = %+v, want applied by backend", msgID, extra["mvu"])
+		}
+		if m.StateSnapshotID == nil {
+			t.Fatalf("msg %d has nil StateSnapshotID", msgID)
+		}
+		snap, err := st.GetSnapshotByID(ctx, *m.StateSnapshotID)
+		if err != nil {
+			t.Fatalf("GetSnapshotByID %d: %v", *m.StateSnapshotID, err)
+		}
+		var data map[string]any
+		if err := json.Unmarshal([]byte(snap.Data), &data); err != nil {
+			t.Fatalf("unmarshal snap %d: %v", snap.ID, err)
+		}
+		if data["好感度"] != want {
+			t.Fatalf("msg %d 好感度 = %v, want %v (snap=%s)", msgID, data["好感度"], want, snap.Data)
+		}
+	}
+
+	checkAffection(m1.ID, 5)
+	checkAffection(m2.ID, 10)
+}
+
+func TestResolvePendingMVUTwoConsecutiveAndUnparsed(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatObj := setupMVUCardForBackendResolve(t, ctx)
+
+	roots, err := st.Children(ctx, nil, chatObj.ID)
+	if err != nil || len(roots) == 0 {
+		t.Fatalf("Children: %v len=%d", err, len(roots))
+	}
+	baseSnapID := roots[0].StateSnapshotID
+
+	pendingExtra := model.LongText(`{"mvu":{"status":"pending","content_hash":"h1"}}`)
+	u1 := &model.Message{ChatID: chatObj.ID, ParentID: &roots[0].ID, Role: "user", Content: "u1", Status: "committed", StateSnapshotID: baseSnapID}
+	_ = st.AppendMessage(ctx, u1)
+	a1 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: "<UpdateVariable>_.add('好感度', 5);</UpdateVariable>", Status: "committed", StateSnapshotID: baseSnapID, Extra: pendingExtra}
+	_ = st.AppendMessage(ctx, a1)
+	u2 := &model.Message{ChatID: chatObj.ID, ParentID: &a1.ID, Role: "user", Content: "u2", Status: "committed", StateSnapshotID: baseSnapID}
+	_ = st.AppendMessage(ctx, u2)
+	a2 := &model.Message{ChatID: chatObj.ID, ParentID: &u2.ID, Role: "assistant", Content: "<UpdateVariable>_.add('好感度', 5);</UpdateVariable>", Status: "committed", StateSnapshotID: baseSnapID, Extra: pendingExtra}
+	_ = st.AppendMessage(ctx, a2)
+	a3 := &model.Message{ChatID: chatObj.ID, ParentID: &a2.ID, Role: "assistant", Content: "<UpdateVariable>not valid ops</UpdateVariable>", Status: "committed", StateSnapshotID: baseSnapID, Extra: pendingExtra}
+	_ = st.AppendMessage(ctx, a3)
+
+	tc, err := svc.loadTurnContext(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("loadTurnContext: %v", err)
+	}
+	if err := svc.resolvePendingMVU(ctx, tc, a3.ID); err != nil {
+		t.Fatalf("resolvePendingMVU: %v", err)
+	}
+
+	assertSnapAffection := func(msgID uint64, want float64, wantStatus string) {
+		t.Helper()
+		m, err := st.GetMessage(ctx, msgID)
+		if err != nil {
+			t.Fatalf("GetMessage %d: %v", msgID, err)
+		}
+		if wantStatus != "" && !strings.Contains(string(m.Extra), `"status":"`+wantStatus+`"`) {
+			t.Fatalf("msg %d extra = %s, want status %s", msgID, m.Extra, wantStatus)
+		}
+		snap, err := st.GetSnapshotByID(ctx, *m.StateSnapshotID)
+		if err != nil {
+			t.Fatalf("GetSnapshotByID: %v", err)
+		}
+		var data map[string]any
+		_ = json.Unmarshal([]byte(snap.Data), &data)
+		if data["好感度"] != want {
+			t.Fatalf("msg %d 好感度 = %v, want %v", msgID, data["好感度"], want)
+		}
+	}
+
+	assertSnapAffection(a1.ID, 5, "applied")
+	assertSnapAffection(u2.ID, 5, "")
+	assertSnapAffection(a2.ID, 10, "applied")
+	assertSnapAffection(a3.ID, 10, "unparsed")
+}
+
+func TestResolvePendingMVUSkipsAlreadyApplied(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatObj := setupMVUCardForBackendResolve(t, ctx)
+
+	stubSimpleReply(svc, "She nodded.\n<UpdateVariable>\n_.add('好感度', 5);\n</UpdateVariable>")
+	ev1, err := svc.Send(ctx, chatObj.ID, "turn 1")
+	if err != nil {
+		t.Fatalf("Send 1: %v", err)
+	}
+	m1, err := drainChatEvents(t, ev1)
+	if err != nil || m1 == nil {
+		t.Fatalf("turn 1 failed: msg=%v err=%v", m1, err)
+	}
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	// Simulate frontend already committing m1 with 好感度=99.
+	frontendSnap := &model.StateSnapshot{ChatID: chatObj.ID, MessageID: m1.ID, Data: `{"好感度":99}`}
+	if err := st.SaveSnapshot(ctx, frontendSnap); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	if err := st.UpdateMessageSnapshot(ctx, m1.ID, &frontendSnap.ID); err != nil {
+		t.Fatalf("UpdateMessageSnapshot: %v", err)
+	}
+	appliedExtra := model.LongText(`{"mvu":{"status":"applied","content_hash":"frontend"}}`)
+	if _, err := st.UpdateMessageMeta(ctx, m1.ID, nil, nil, &appliedExtra); err != nil {
+		t.Fatalf("UpdateMessageMeta: %v", err)
+	}
+
+	tc, err := svc.loadTurnContext(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("loadTurnContext: %v", err)
+	}
+	if err := svc.resolvePendingMVU(ctx, tc, m1.ID); err != nil {
+		t.Fatalf("resolvePendingMVU: %v", err)
+	}
+
+	got, err := st.GetMessage(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("GetMessage: %v", err)
+	}
+	if got.StateSnapshotID == nil || *got.StateSnapshotID != frontendSnap.ID {
+		t.Fatalf("expected frontend snapshot %d preserved, got %v", frontendSnap.ID, got.StateSnapshotID)
+	}
+	if string(got.Extra) != string(appliedExtra) {
+		t.Fatalf("expected extra %s preserved, got %s", appliedExtra, got.Extra)
+	}
+}

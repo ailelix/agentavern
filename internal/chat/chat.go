@@ -1152,6 +1152,9 @@ func (s *Service) resolveProfiles(ctx context.Context, ch *model.Chat) (main *re
 }
 
 func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (<-chan Event, error) {
+	if err := s.resolvePendingMVU(ctx, tc, parentMsgID); err != nil {
+		s.log.Warn("resolve pending MVU failed", "chat_id", tc.chat.ID, "leaf_id", parentMsgID, "err", err)
+	}
 	branch, err := s.store.Branch(ctx, parentMsgID)
 	if err != nil {
 		return nil, fmt.Errorf("load branch: %w", err)
