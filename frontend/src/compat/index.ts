@@ -1660,6 +1660,13 @@ class CompatHostRuntime implements CompatGlobal {
 				return this.ejsTemplate.evalTemplate(tpl, opts.ctx, { save: true });
 			},
 			refreshEjs: () => this.ejsTemplate.refreshWorldInfo(),
+			getLastFloor: () =>
+				this.cache.floors.length > 0
+					? this.cache.floors[this.cache.floors.length - 1].message_id
+					: undefined,
+			setMessageHidden: async (floor, hidden) => {
+				await this.setChatMessages([{ message_id: floor, is_hidden: hidden }], { refresh: 'all' });
+			},
 			echo: (text) => {
 				this.hooks.onToast?.('info', text);
 			},

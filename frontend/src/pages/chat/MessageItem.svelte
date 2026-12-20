@@ -40,6 +40,7 @@
 		oncancelEdit: () => void;
 		ondelete: () => void;
 		onbranch: () => void;
+		ontoggleHidden: () => void;
 		onregenerate: (type: 'swipe' | 'regenerate') => void;
 		onopenPrompt: (mode: 'polish' | 'fix') => void;
 		onsubmitPrompt: (mode: 'polish' | 'fix', instruction: string) => void;
@@ -69,6 +70,7 @@
 		oncancelEdit,
 		ondelete,
 		onbranch,
+		ontoggleHidden,
 		onregenerate,
 		onopenPrompt,
 		onsubmitPrompt,
@@ -236,6 +238,15 @@
 					</button>
 					<button type="button" class="act-btn" title={t('chat.actionBranch')} onclick={onbranch}>
 						<Icon name="branch" size={14} />
+					</button>
+					<button
+						type="button"
+						class="act-btn"
+						title={msg.is_hidden ? t('chat.actionUnhide') : t('chat.actionHide')}
+						aria-label={msg.is_hidden ? t('chat.actionUnhide') : t('chat.actionHide')}
+						onclick={ontoggleHidden}
+					>
+						<Icon name={msg.is_hidden ? 'eye' : 'eye-off'} size={14} />
 					</button>
 					{#if msg.role === 'assistant'}
 						<button

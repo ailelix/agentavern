@@ -511,6 +511,8 @@ export const zhCN: Record<string, string> = {
 	'chat.polishEdits': '修改（{count}）',
 	'chat.polishNoEdits': '无修改',
 	'chat.hiddenBadge': '已隐藏',
+	'chat.actionHide': '对 AI 隐藏',
+	'chat.actionUnhide': '取消隐藏',
 	'chat.showMessageBody': '展开',
 	'chat.hideMessageBody': '折叠',
 

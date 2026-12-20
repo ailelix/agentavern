@@ -187,6 +187,8 @@ export interface SlashExecContext {
 	startXbGen?: (opts: XbGenSlashOptions) => { sessionId: string; done: Promise<string> };
 	evalEjs?: (code: string, opts: EjsEvalSlashOptions) => Promise<string>;
 	refreshEjs?: () => Promise<void>;
+	getLastFloor?: () => number | undefined;
+	setMessageHidden?: (floor: number, hidden: boolean) => Promise<void>;
 	echo: (text: string) => void;
 	send: (text: string) => Promise<void>;
 	sendAs: (name: string, text: string) => Promise<void>;
@@ -251,7 +253,9 @@ const KNOWN_NAMED_KEYS: Record<string, Set<string>> = {
 	xbgen: new Set(XB_GEN_NAMED_KEYS),
 	xbgenraw: new Set(XB_GEN_NAMED_KEYS),
 	ejs: new Set(['ctx', 'block']),
-	'ejs-refresh': new Set()
+	'ejs-refresh': new Set(),
+	hide: new Set(),
+	unhide: new Set()
 };
 
 /** Split an STscript command string into pipeline stages on unquoted `|`. */
@@ -867,6 +871,39 @@ export async function executeSlashCommand(
 					throw new Error('EJS refresh is not available in this context');
 				}
 				await ctx.refreshEjs();
+				pipe = '';
+				break;
+			}
+			case 'hide':
+			case 'unhide': {
+				const hidden = stage.command === 'hide';
+				const rawRange = joinedOrPipe().trim();
+				let floors: number[] = [];
+				if (!rawRange) {
+					const last = ctx.getLastFloor?.();
+					if (last !== undefined) floors = [last];
+				} else {
+					const singleMatch = /^\d+$/.exec(rawRange);
+					const rangeMatch = /^(\d+)\s*-\s*(\d+)$/.exec(rawRange);
+					if (singleMatch) {
+						floors = [Number(singleMatch[0])];
+					} else if (rangeMatch) {
+						const start = Number(rangeMatch[1]);
+						const end = Number(rangeMatch[2]);
+						const lo = Math.min(start, end);
+						const hi = Math.max(start, end);
+						for (let f = lo; f <= hi; f++) {
+							floors.push(f);
+						}
+					} else {
+						throw new Error(`/${stage.command} expects a floor number or range like 3-7`);
+					}
+				}
+				if (ctx.setMessageHidden) {
+					for (const floor of floors) {
+						await ctx.setMessageHidden(floor, hidden);
+					}
+				}
 				pipe = '';
 				break;
 			}

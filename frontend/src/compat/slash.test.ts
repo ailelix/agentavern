@@ -522,6 +522,39 @@ describe('executeSlashCommand', () => {
 		assert.equal(res, 'hello');
 		assert.deepEqual(h.echoed, ['hello', 'hello']);
 	});
+
+	it('handles /hide and /unhide with single floor, closed range, and default last floor', async () => {
+		const calls: Array<{ floor: number; hidden: boolean }> = [];
+		const h = makeHarness({
+			getLastFloor: () => 5,
+			setMessageHidden: async (floor, hidden) => {
+				calls.push({ floor, hidden });
+			}
+		});
+
+		const r1 = await executeSlashCommand('/hide 1-2', h.ctx);
+		assert.equal(r1, '');
+		assert.deepEqual(calls, [
+			{ floor: 1, hidden: true },
+			{ floor: 2, hidden: true }
+		]);
+
+		const r2 = await executeSlashCommand('/unhide 2', h.ctx);
+		assert.equal(r2, '');
+		assert.deepEqual(calls, [
+			{ floor: 1, hidden: true },
+			{ floor: 2, hidden: true },
+			{ floor: 2, hidden: false }
+		]);
+
+		const r3 = await executeSlashCommand('/hide', h.ctx);
+		assert.equal(r3, '');
+		assert.deepEqual(calls[3], { floor: 5, hidden: true });
+
+		const r4 = await executeSlashCommand('/unhide', h.ctx);
+		assert.equal(r4, '');
+		assert.deepEqual(calls[4], { floor: 5, hidden: false });
+	});
 });
 
 describe('XiaobaixStreamingManager', () => {
