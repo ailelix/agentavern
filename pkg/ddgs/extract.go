@@ -50,10 +50,27 @@ func HTMLToText(r io.Reader) (title, text string, err error) {
 	return title, normalizeOutput(b.String()), nil
 }
 
-// Extract downloads rawURL and extracts readable text.
+// HTTPStatusError is returned when fetching a page yields a non-200 HTTP status.
+type HTTPStatusError struct {
+	URL        string
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("ddgs: fetch %s: HTTP %d", e.URL, e.StatusCode)
+}
+
+// Extract downloads rawURL and extracts readable text using BrowserHeaders.
 // It only accepts text/html, text/plain, and application/xhtml+xml, reads at most
 // maxBytes (default 2 MB when <= 0), and transcodes charsets via html/charset.
 func (d *DDGS) Extract(ctx context.Context, rawURL string, maxBytes int) (Page, error) {
+	return ExtractPage(ctx, d.client, rawURL, maxBytes, BrowserHeaders())
+}
+
+// ExtractPage downloads rawURL with client and headers and extracts readable text.
+// It only accepts text/html, text/plain, and application/xhtml+xml, reads at most
+// maxBytes (default 2 MB when <= 0), and transcodes charsets via html/charset.
+func ExtractPage(ctx context.Context, c *http.Client, rawURL string, maxBytes int, headers http.Header) (Page, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxExtractBytes
 	}
@@ -62,20 +79,20 @@ func (d *DDGS) Extract(ctx context.Context, rawURL string, maxBytes int) (Page, 
 	if err != nil {
 		return Page{}, err
 	}
-	for k, vs := range BrowserHeaders() {
+	for k, vs := range headers {
 		for _, v := range vs {
 			req.Header.Add(k, v)
 		}
 	}
 
-	resp, err := d.client.Do(req)
+	resp, err := c.Do(req)
 	if err != nil {
 		return Page{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return Page{}, fmt.Errorf("ddgs: fetch %s: HTTP %d", rawURL, resp.StatusCode)
+		return Page{}, &HTTPStatusError{URL: rawURL, StatusCode: resp.StatusCode}
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -142,15 +159,51 @@ func findTitle(root *html.Node) string {
 	return title
 }
 
+func hasClass(n *html.Node, target string) bool {
+	if n == nil || n.Type != html.ElementNode {
+		return false
+	}
+	for _, attr := range n.Attr {
+		if attr.Key == "class" {
+			for _, tok := range strings.Fields(attr.Val) {
+				if tok == target {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func shouldSkipNode(n *html.Node) bool {
+	if n == nil || n.Type != html.ElementNode {
+		return false
+	}
+	if skipTags[n.Data] {
+		return true
+	}
+	if n.Data == "sup" && hasClass(n, "reference") {
+		return true
+	}
+	if hasClass(n, "mw-editsection") || hasClass(n, "navbox") || hasClass(n, "toc") || hasClass(n, "mw-references-wrap") {
+		return true
+	}
+	return false
+}
+
 func pickMainRoot(doc *html.Node) *html.Node {
-	var articles, mains, bodies []*html.Node
+	var mwOutputs, articles, mains, bodies []*html.Node
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
-			if skipTags[n.Data] {
+			if shouldSkipNode(n) {
 				return
 			}
 			switch n.Data {
+			case "div":
+				if hasClass(n, "mw-parser-output") {
+					mwOutputs = append(mwOutputs, n)
+				}
 			case "article":
 				articles = append(articles, n)
 			case "main":
@@ -165,6 +218,9 @@ func pickMainRoot(doc *html.Node) *html.Node {
 	}
 	walk(doc)
 
+	if len(mwOutputs) > 0 {
+		return mwOutputs[0]
+	}
 	if len(articles) == 1 {
 		return articles[0]
 	}
@@ -198,7 +254,7 @@ func renderNode(b *strings.Builder, n *html.Node) {
 		return
 	}
 
-	if skipTags[n.Data] {
+	if shouldSkipNode(n) {
 		return
 	}
 
@@ -295,7 +351,7 @@ func renderInlineChildren(n *html.Node) string {
 		if cur.Type != html.ElementNode {
 			return
 		}
-		if skipTags[cur.Data] {
+		if shouldSkipNode(cur) {
 			return
 		}
 		if cur.Data == "br" {
@@ -320,7 +376,7 @@ func collectText(n *html.Node) string {
 			b.WriteString(cur.Data)
 			return
 		}
-		if cur.Type != html.ElementNode || skipTags[cur.Data] {
+		if cur.Type != html.ElementNode || shouldSkipNode(cur) {
 			return
 		}
 		for c := cur.FirstChild; c != nil; c = c.NextSibling {
@@ -339,7 +395,7 @@ func collectRawText(n *html.Node) string {
 			b.WriteString(cur.Data)
 			return
 		}
-		if cur.Type != html.ElementNode || skipTags[cur.Data] {
+		if cur.Type != html.ElementNode || shouldSkipNode(cur) {
 			return
 		}
 		for c := cur.FirstChild; c != nil; c = c.NextSibling {

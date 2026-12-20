@@ -136,3 +136,44 @@ func TestExtract(t *testing.T) {
 		}
 	})
 }
+
+func TestHTMLToTextMediaWiki(t *testing.T) {
+	raw := `<!DOCTYPE html>
+<html>
+<head><title>阿米娅 - 萌娘百科</title></head>
+<body>
+  <header>顶部导航</header>
+  <main>
+    <div id="siteNotice">站点公告</div>
+    <div id="mw-content-text">
+      <div class="mw-parser-output">
+        <div id="toc" class="toc">目录 1 简介</div>
+        <h2>简介<span class="mw-editsection">[编辑]</span></h2>
+        <p>阿米娅是罗德岛的公开领袖<sup class="reference"><a href="#cite_note-1">[1]</a></sup>。</p>
+        <div class="mw-references-wrap"><ol><li>注释一</li></ol></div>
+        <div class="navbox">导航模板内容</div>
+      </div>
+    </div>
+  </main>
+  <footer>底部版权</footer>
+</body>
+</html>`
+
+	title, text, err := HTMLToText(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("HTMLToText failed: %v", err)
+	}
+	if title != "阿米娅 - 萌娘百科" {
+		t.Fatalf("title = %q, want %q", title, "阿米娅 - 萌娘百科")
+	}
+	for _, forbidden := range []string{"顶部导航", "站点公告", "目录 1 简介", "[编辑]", "[1]", "注释一", "导航模板内容", "底部版权"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("text unexpectedly contains %q:\n%s", forbidden, text)
+		}
+	}
+	for _, wanted := range []string{"## 简介", "阿米娅是罗德岛的公开领袖。"} {
+		if !strings.Contains(text, wanted) {
+			t.Errorf("text missing %q:\n%s", wanted, text)
+		}
+	}
+}
