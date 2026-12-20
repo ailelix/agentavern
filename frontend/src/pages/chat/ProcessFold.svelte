@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { t } from '../../i18n/index.ts';
 	import type { ToolStep } from '../../lib/types.ts';
+	import { formatToolEventLine } from './stream.ts';
 
 	interface Props {
 		scratch: string;
@@ -33,7 +34,7 @@
 			{#if toolSteps.length > 0}
 				<ul class="step-list">
 					{#each toolSteps as step, i (i)}
-						<li>{step.summary || step.name}</li>
+						<li>{formatToolEventLine(step.name, step.summary)}</li>
 					{/each}
 				</ul>
 			{/if}
