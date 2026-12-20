@@ -2124,7 +2124,8 @@ function getQuickReplyData(setName, label) {
 	var s = (setName === undefined || setName === null) ? '' : String(setName);
 	var l = (label === undefined || label === null) ? '' : String(label);
 	var res = __getqrDataGo(s, l);
-	return res === undefined ? null : res;
+	if (res === undefined || res === null) return null;
+	return { label: res.label, message: res.message };
 }
 
 function execute(cmd) {
