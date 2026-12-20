@@ -4,18 +4,50 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/ailelix/AgenTavern/pkg/ddgs"
 )
 
-const maxWikiBodyBytes = 4 << 20 // 4 MB
+const (
+	maxWikiBodyBytes    = 4 << 20 // 4 MB
+	maxWikiSnippetRunes = 200
+)
+
+type siteFallbackCaps struct {
+	searchFallback bool
+	parseFallback  bool
+}
+
+func (s *Service) getSiteCaps(apiURL string) siteFallbackCaps {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.siteCaps[apiURL]
+}
+
+func (s *Service) markSearchFallback(apiURL string) {
+	s.mu.Lock()
+	caps := s.siteCaps[apiURL]
+	caps.searchFallback = true
+	s.siteCaps[apiURL] = caps
+	s.mu.Unlock()
+}
+
+func (s *Service) markParseFallback(apiURL string) {
+	s.mu.Lock()
+	caps := s.siteCaps[apiURL]
+	caps.parseFallback = true
+	s.siteCaps[apiURL] = caps
+	s.mu.Unlock()
+}
 
 var htmlTagRe = regexp.MustCompile(`<[^>]+>`)
 
@@ -180,6 +212,10 @@ func (s *Service) getSiteInfo(ctx context.Context, site Site, ua string) (siteIn
 }
 
 func (s *Service) mediaWikiSearch(ctx context.Context, site Site, info siteInfo, query, ua string) ([]wikiHit, error) {
+	if s.getSiteCaps(site.APIURL).searchFallback {
+		return s.mediaWikiGeneratorSearch(ctx, site, info, query, ua)
+	}
+
 	params := url.Values{
 		"action":        {"query"},
 		"list":          {"search"},
@@ -192,6 +228,10 @@ func (s *Service) mediaWikiSearch(ctx context.Context, site Site, info siteInfo,
 	reqURL := site.APIURL + "?" + params.Encode()
 
 	var resp struct {
+		Error *struct {
+			Code string `json:"code"`
+			Info string `json:"info"`
+		} `json:"error"`
 		Query struct {
 			Search []struct {
 				Title   string `json:"title"`
@@ -201,6 +241,10 @@ func (s *Service) mediaWikiSearch(ctx context.Context, site Site, info siteInfo,
 	}
 	if err := s.wikiGetJSON(ctx, reqURL, ua, &resp); err != nil {
 		return nil, err
+	}
+	if resp.Error != nil {
+		s.markSearchFallback(site.APIURL)
+		return s.mediaWikiGeneratorSearch(ctx, site, info, query, ua)
 	}
 
 	hits := make([]wikiHit, 0, len(resp.Query.Search))
@@ -215,7 +259,69 @@ func (s *Service) mediaWikiSearch(ctx context.Context, site Site, info siteInfo,
 	return hits, nil
 }
 
+func (s *Service) mediaWikiGeneratorSearch(ctx context.Context, site Site, info siteInfo, query, ua string) ([]wikiHit, error) {
+	params := url.Values{
+		"action":        {"query"},
+		"generator":     {"search"},
+		"gsrsearch":     {query},
+		"gsrlimit":      {"3"},
+		"prop":          {"extracts|info"},
+		"exintro":       {"1"},
+		"explaintext":   {"1"},
+		"exlimit":       {"3"},
+		"inprop":        {"url"},
+		"format":        {"json"},
+		"formatversion": {"2"},
+	}
+	reqURL := site.APIURL + "?" + params.Encode()
+
+	var resp struct {
+		Error *struct {
+			Code string `json:"code"`
+			Info string `json:"info"`
+		} `json:"error"`
+		Query struct {
+			Pages []struct {
+				Index   int    `json:"index"`
+				Title   string `json:"title"`
+				FullURL string `json:"fullurl"`
+				Extract string `json:"extract"`
+			} `json:"pages"`
+		} `json:"query"`
+	}
+	if err := s.wikiGetJSON(ctx, reqURL, ua, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("%s", resp.Error.Info)
+	}
+
+	pages := resp.Query.Pages
+	sort.Slice(pages, func(i, j int) bool {
+		return pages[i].Index < pages[j].Index
+	})
+
+	hits := make([]wikiHit, 0, len(pages))
+	for _, p := range pages {
+		pageURL := strings.TrimSpace(p.FullURL)
+		if pageURL == "" {
+			pageURL = buildArticleURL(info, p.Title)
+		}
+		snippet := truncateRunes(strings.Join(strings.Fields(p.Extract), " "), maxWikiSnippetRunes)
+		hits = append(hits, wikiHit{
+			title:   p.Title,
+			url:     pageURL,
+			snippet: snippet,
+		})
+	}
+	return hits, nil
+}
+
 func (s *Service) mediaWikiParse(ctx context.Context, site Site, info siteInfo, title, pageURL, ua string) (wikiPage, error) {
+	if s.getSiteCaps(site.APIURL).parseFallback {
+		return s.fetchWikiArticleHTML(ctx, info, pageURL, ua)
+	}
+
 	params := url.Values{
 		"action":        {"parse"},
 		"page":          {title},
@@ -241,7 +347,8 @@ func (s *Service) mediaWikiParse(ctx context.Context, site Site, info siteInfo, 
 		return wikiPage{}, err
 	}
 	if resp.Error != nil {
-		return wikiPage{}, fmt.Errorf("%s", resp.Error.Info)
+		s.markParseFallback(site.APIURL)
+		return s.fetchWikiArticleHTML(ctx, info, pageURL, ua)
 	}
 
 	_, text, err := ddgs.HTMLToText(strings.NewReader(resp.Parse.Text))
@@ -261,6 +368,48 @@ func (s *Service) mediaWikiParse(ctx context.Context, site Site, info siteInfo, 
 		text:    text,
 		license: info.license,
 	}, nil
+}
+
+func (s *Service) fetchWikiArticleHTML(ctx context.Context, info siteInfo, pageURL, ua string) (wikiPage, error) {
+	u, err := url.Parse(pageURL)
+	if err != nil {
+		return wikiPage{}, err
+	}
+	release, err := s.limiter.acquire(ctx, limiterHostKey(u))
+	if err != nil {
+		return wikiPage{}, err
+	}
+
+	headers := make(http.Header)
+	headers.Set("User-Agent", ua)
+	headers.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+
+	p, err := ddgs.ExtractPage(ctx, s.wikiClient, pageURL, 0, headers)
+	if err != nil {
+		var httpErr *ddgs.HTTPStatusError
+		if errors.As(err, &httpErr) {
+			release(httpErr.StatusCode)
+		} else {
+			release(0)
+		}
+		return wikiPage{}, err
+	}
+	release(http.StatusOK)
+
+	return wikiPage{
+		url:     p.URL,
+		title:   p.Title,
+		text:    p.Text,
+		license: info.license,
+	}, nil
+}
+
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "…"
 }
 
 func limiterHostKey(u *url.URL) string {

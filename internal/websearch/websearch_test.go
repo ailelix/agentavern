@@ -392,6 +392,159 @@ func TestWikiPerSiteTimeout(t *testing.T) {
 	}
 }
 
+func TestMediaWikiActionNotAllowedFallback(t *testing.T) {
+	var (
+		listSearchHits atomic.Int32
+		genSearchHits  atomic.Int32
+		parseHits      atomic.Int32
+		htmlHits       atomic.Int32
+		lastHTMLUA     atomic.Value
+		srvURL         string
+	)
+	longExtract := strings.Repeat("阿", 260)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case q.Get("meta") == "siteinfo":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"query": map[string]any{
+					"general": map[string]any{
+						"server":      srvURL,
+						"articlepath": "/$1",
+					},
+					"rightsinfo": map[string]any{
+						"text": "CC BY-NC-SA 3.0",
+					},
+				},
+			})
+		case q.Get("list") == "search":
+			listSearchHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code": "action-notallowed",
+					"info": "Unauthorized API call",
+				},
+			})
+		case q.Get("generator") == "search":
+			genSearchHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"query": map[string]any{
+					"pages": []map[string]any{
+						{
+							"index":   2,
+							"title":   "魔王阿米娅",
+							"fullurl": srvURL + "/魔王阿米娅",
+							"extract": "第二条简介",
+						},
+						{
+							"index":   1,
+							"title":   "阿米娅",
+							"fullurl": srvURL + "/阿米娅",
+							"extract": longExtract,
+						},
+					},
+				},
+			})
+		case q.Get("action") == "parse":
+			parseHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code": "action-notallowed",
+					"info": "Unauthorized API call",
+				},
+			})
+		default:
+			htmlHits.Add(1)
+			lastHTMLUA.Store(r.Header.Get("User-Agent"))
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<!DOCTYPE html><html><head><title>阿米娅 - 测试萌百</title></head><body>
+				<div class="mw-parser-output">
+					<div class="toc">目录</div>
+					<h2>简介<span class="mw-editsection">[编辑]</span></h2>
+					<p>正文内容：阿米娅<sup class="reference">[1]</sup>。</p>
+					<div class="navbox">导航框</div>
+				</div>
+			</body></html>`)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	svc := newForTest(Config{
+		Sites: []Site{{
+			ID:      "moelike",
+			Name:    "萌百模拟",
+			APIURL:  srv.URL + "/api.php",
+			Enabled: true,
+		}},
+		Version: "1.0.0",
+		Contact: "test-contact",
+	}, true)
+	svc.limiter.sleep = func(context.Context, time.Duration) error { return nil }
+
+	// 1st WikiSearch: list=search rejected -> falls back to generator=search
+	out1, err := svc.WikiSearch(context.Background(), "阿米娅")
+	if err != nil {
+		t.Fatalf("first WikiSearch failed: %v", err)
+	}
+	idxFirst := strings.Index(out1, "1. 阿米娅 — "+srvURL+"/阿米娅")
+	idxSecond := strings.Index(out1, "2. 魔王阿米娅 — "+srvURL+"/魔王阿米娅")
+	if idxFirst < 0 || idxSecond < 0 || idxFirst >= idxSecond {
+		t.Fatalf("expected generator=search results sorted by index with fullurl, got:\n%s", out1)
+	}
+	if !strings.Contains(out1, "第二条简介") || strings.Contains(out1, longExtract) {
+		t.Fatalf("expected long extract truncated and short extract kept, got:\n%s", out1)
+	}
+	if listSearchHits.Load() != 1 || genSearchHits.Load() != 1 {
+		t.Fatalf("hits after 1st search: list=%d gen=%d, want 1/1", listSearchHits.Load(), genSearchHits.Load())
+	}
+
+	// 2nd WikiSearch: remembers fallback, skips list=search
+	_, err = svc.WikiSearch(context.Background(), "凯尔希")
+	if err != nil {
+		t.Fatalf("second WikiSearch failed: %v", err)
+	}
+	if listSearchHits.Load() != 1 || genSearchHits.Load() != 2 {
+		t.Fatalf("hits after 2nd search: list=%d gen=%d, want 1/2", listSearchHits.Load(), genSearchHits.Load())
+	}
+
+	// 1st WebFetch: action=parse rejected -> falls back to HTML fetch with self-identifying UA
+	page1, err := svc.WebFetch(context.Background(), srvURL+"/阿米娅", 0)
+	if err != nil {
+		t.Fatalf("first WebFetch failed: %v", err)
+	}
+	for _, want := range []string{"许可：CC BY-NC-SA 3.0", "正文内容：阿米娅。"} {
+		if !strings.Contains(page1, want) {
+			t.Errorf("first WebFetch missing %q:\n%s", want, page1)
+		}
+	}
+	for _, forbidden := range []string{"目录", "[编辑]", "[1]", "导航框"} {
+		if strings.Contains(page1, forbidden) {
+			t.Errorf("first WebFetch unexpectedly contains %q:\n%s", forbidden, page1)
+		}
+	}
+	if ua, _ := lastHTMLUA.Load().(string); ua != "AgenTavern/1.0.0 (test-contact)" {
+		t.Fatalf("HTML fallback User-Agent = %q, want %q", ua, "AgenTavern/1.0.0 (test-contact)")
+	}
+	if parseHits.Load() != 1 || htmlHits.Load() != 1 {
+		t.Fatalf("hits after 1st fetch: parse=%d html=%d, want 1/1", parseHits.Load(), htmlHits.Load())
+	}
+
+	// 2nd WebFetch on another article: remembers fallback, skips action=parse
+	_, err = svc.WebFetch(context.Background(), srvURL+"/魔王阿米娅", 0)
+	if err != nil {
+		t.Fatalf("second WebFetch failed: %v", err)
+	}
+	if parseHits.Load() != 1 || htmlHits.Load() != 2 {
+		t.Fatalf("hits after 2nd fetch: parse=%d html=%d, want 1/2", parseHits.Load(), htmlHits.Load())
+	}
+}
+
 func TestLiveWikiSearch(t *testing.T) {
 	if os.Getenv("AGENTAVERN_LIVE") != "1" {
 		t.Skip("set AGENTAVERN_LIVE=1 to run live tests")

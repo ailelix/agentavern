@@ -34,6 +34,7 @@ type Service struct {
 	contact   string
 	version   string
 	siteInfos map[string]siteInfo
+	siteCaps  map[string]siteFallbackCaps
 
 	wikiClient  *http.Client
 	wikiTimeout time.Duration
@@ -79,6 +80,7 @@ func newWithGuard(cfg Config, guard func(context.Context, netip.Addr) error, mer
 		contact:     strings.TrimSpace(cfg.Contact),
 		version:     strings.TrimSpace(cfg.Version),
 		siteInfos:   make(map[string]siteInfo),
+		siteCaps:    make(map[string]siteFallbackCaps),
 		wikiClient:  ddgs.NewHTTPClient(wikiOpts),
 		wikiTimeout: wikiRequestTimeout,
 		ddgsClient:  ddgs.New(ddgs.Options{Client: clientOpts}),
