@@ -993,3 +993,47 @@ func TestADR0003VarVolatility(t *testing.T) {
 		}
 	})
 }
+
+func TestERAMacros(t *testing.T) {
+	eng := New(Env{
+		Vars: Vars{
+			Message: map[string]any{
+				"stat_data": map[string]any{
+					"player": map[string]any{"hp": 100, "name": "Alex", "alive": true},
+					"items":  []any{"sword", "shield"},
+					"a.b":    map[string]any{"c": 1},
+				},
+			},
+		},
+	})
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`{{ERA:player.hp}}`, `100`},
+		{`{{ERA:player.name}}`, `Alex`},
+		{`{{ERA:player.alive}}`, `true`},
+		{`{{ERA:items[0]}}`, `sword`},
+		{`{{ era : player }}`, `{"alive":true,"hp":100,"name":"Alex"}`},
+		{`{{ERA-withmeta:player.hp}}`, `100`},
+		{`{{ERA:$ALLDATA}}`, `{"a.b":{"c":1},"items":["sword","shield"],"player":{"alive":true,"hp":100,"name":"Alex"}}`},
+		{`{{ERA:missing.path}}`, ``},
+		{`{{ERA:a.b.c}}`, `1`},
+		{`{{ERA-schema}}`, ``},
+		{`{{ERA-issues}}`, ``},
+		{`{{ERA-tools}}`, ``},
+		{`{{ERA-toolResults}}`, ``},
+		{`{{ERA-exprFns}}`, ``},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			res := eng.Eval(tc.in, EvalOptions{})
+			if res.Text != tc.want {
+				t.Fatalf("Eval(%q).Text = %q, want %q", tc.in, res.Text, tc.want)
+			}
+			if !res.Volatile {
+				t.Fatalf("Eval(%q).Volatile = false, want true", tc.in)
+			}
+		})
+	}
+}

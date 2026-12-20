@@ -111,6 +111,15 @@ var supported = map[string]bool{
 	"format_chat_variable":      true,
 	"format_character_variable": true,
 	"format_global_variable":    true,
+
+	// ERA / ERA-Heron macros (volatile)
+	"era":             true,
+	"era-withmeta":    true,
+	"era-schema":      true,
+	"era-issues":      true,
+	"era-tools":       true,
+	"era-toolresults": true,
+	"era-exprfns":     true,
 }
 
 // IsSupported reports whether the macro name (case-insensitive) is supported.

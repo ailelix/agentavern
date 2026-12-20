@@ -6,12 +6,15 @@ import (
 	"hash/fnv"
 	"math"
 	"math/rand/v2"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ailelix/AgenTavern/internal/dice"
 )
+
+var reERAMacro = regexp.MustCompile(`(?i)^\s*era(-withmeta)?\s*:\s*(.+?)\s*$`)
 
 var chineseWeekdays = [...]string{"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"}
 
@@ -31,6 +34,13 @@ func isStaticMacro(name string) bool {
 
 func (c *evalContext) evalTag(inner string, depth int) string {
 	raw := "{{" + inner + "}}"
+	if m := reERAMacro.FindStringSubmatch(inner); len(m) == 3 {
+		if c.opts.StaticOnly {
+			return raw
+		}
+		c.volatile = true
+		return c.evalERAPath(m[2])
+	}
 	name, arg, hasArg, kind := parseMacroTag(inner)
 	if name == "" {
 		return raw
@@ -592,6 +602,14 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		return c.evalScopedVar("character", arg, hasArg, true, raw)
 	case "format_global_variable":
 		return c.evalScopedVar("global", arg, hasArg, true, raw)
+
+	// ERA empty volatile metadata macros
+	case "era-schema", "era-issues", "era-tools", "era-toolresults", "era-exprfns":
+		if hasArg {
+			return raw
+		}
+		c.volatile = true
+		return ""
 
 	default:
 		if !hasArg {

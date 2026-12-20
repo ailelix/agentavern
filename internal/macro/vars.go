@@ -13,6 +13,51 @@ import (
 	"github.com/ailelix/AgenTavern/internal/state"
 )
 
+func (c *evalContext) evalERAPath(path string) string {
+	stat, ok := c.engine.env.Vars.Message["stat_data"]
+	if !ok || stat == nil {
+		return ""
+	}
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return ""
+	}
+	if p == "$ALLDATA" {
+		return formatVarValue(stat)
+	}
+	segs := parseVarPath(p)
+	if len(segs) == 0 {
+		return ""
+	}
+	val, found := lookupHierarchicalThenLiteral(stat, segs)
+	if !found {
+		return ""
+	}
+	return formatVarValue(val)
+}
+
+func lookupHierarchicalThenLiteral(cur any, segs []string) (any, bool) {
+	if len(segs) == 0 {
+		return cur, true
+	}
+	// First try stepping one segment (nested hierarchy).
+	if next, ok := stepValue(cur, segs[0]); ok {
+		if res, found := lookupHierarchicalThenLiteral(next, segs[1:]); found {
+			return res, true
+		}
+	}
+	// Fall back to joining segments with '.' to match literal dotted object keys (e.g. "a.b").
+	for end := len(segs); end >= 2; end-- {
+		joined := strings.Join(segs[:end], ".")
+		if next, ok := stepValue(cur, joined); ok {
+			if res, found := lookupHierarchicalThenLiteral(next, segs[end:]); found {
+				return res, true
+			}
+		}
+	}
+	return nil, false
+}
+
 func (e *Engine) lookupExternalVar(path string) (any, bool) {
 	scopes := []map[string]any{
 		e.env.Vars.Message,

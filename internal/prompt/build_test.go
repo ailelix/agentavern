@@ -1162,6 +1162,63 @@ func TestBuildExternalGetvarRelocatesToTail(t *testing.T) {
 	}
 }
 
+func TestBuildERAMacroRelocatesToTail(t *testing.T) {
+	ch := &model.Character{Name: "Alice"}
+	lore := []model.LoreEntry{
+		{ID: 1, Title: "Static", Content: "STATIC_RULE", Constant: true, Enabled: true, Zone: "prefix"},
+		{ID: 2, Title: "Status", Content: "当前体力 {{ERA:player.hp}}", Constant: true, Enabled: true, Zone: "prefix"},
+	}
+
+	buildWithHP := func(hp int, branch []model.Message) prompt.Built {
+		r, err := ejs.NewRenderer(ejs.Env{
+			Message: map[string]any{
+				"stat_data": map[string]any{
+					"player": map[string]any{"hp": hp},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRenderer(%d): %v", hp, err)
+		}
+		b, err := prompt.Build(prompt.Input{
+			Character: ch,
+			Lore:      lore,
+			Branch:    branch,
+			Renderer:  r,
+		})
+		if err != nil {
+			t.Fatalf("Build(%d): %v", hp, err)
+		}
+		return b
+	}
+
+	branch1 := []model.Message{{Role: "user", Content: "查看状态"}}
+	branch2 := []model.Message{
+		{Role: "user", Content: "查看状态"},
+		{Role: "assistant", Content: "受伤了"},
+		{Role: "user", Content: "再看"},
+	}
+
+	b1 := buildWithHP(100, branch1)
+	b2 := buildWithHP(80, branch2)
+
+	if !strings.Contains(b1.Prefix, "STATIC_RULE") {
+		t.Fatalf("expected STATIC_RULE in ① Prefix, got:\n%s", b1.Prefix)
+	}
+	if strings.Contains(b1.Prefix, "当前体力") || strings.Contains(b1.Prefix, "100") {
+		t.Fatalf("{{ERA:player.hp}} should relocate out of ① Prefix, got:\n%s", b1.Prefix)
+	}
+	if b1.Prefix != b2.Prefix {
+		t.Fatalf("expected ① Prefix unchanged:\n1: %q\n2: %q", b1.Prefix, b2.Prefix)
+	}
+	if !strings.Contains(b1.Tail, "当前体力 100") {
+		t.Fatalf("expected 当前体力 100 in ④ Tail, got:\n%s", b1.Tail)
+	}
+	if !strings.Contains(b2.Tail, "当前体力 80") {
+		t.Fatalf("expected 当前体力 80 in ④ Tail, got:\n%s", b2.Tail)
+	}
+}
+
 func TestBuildMacroSetvarSharedWithEJSGetvar(t *testing.T) {
 	ch := &model.Character{Name: "Alice"}
 	preset := []model.PresetEntry{

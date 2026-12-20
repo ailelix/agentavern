@@ -10,6 +10,7 @@ import {
 	type EjsJsonPatchOp
 } from '../../compat/ejsTemplate.ts';
 import { prepareDisplayForFrames, prepareDisplayText, runDisplayPipeline } from './pipeline.ts';
+import { substituteEraMacros } from './eraMacros.ts';
 import {
 	applyDisplayRegexes,
 	applyFooterWidgetRegexes,
@@ -733,4 +734,32 @@ test('pipeline: respects ptRender.messageFormatting and ptRender.isIframe', () =
 	const fencedSplit = extractIframeBlocks(fencedPrepared);
 	assert.equal(fencedSplit.frames.length, 1);
 	assert.equal(fencedSplit.frames[0].code, '<div id="pre">ok</div>');
+});
+
+test('substituteEraMacros replaces plain text and skips script/style/textarea', () => {
+	const stat = { player: { hp: 90, name: 'Alex' }, 'a.b': { c: 1 } };
+	const html =
+		'<div>HP={{ERA:player.hp}} lit={{ERA:a.b.c}} miss={{ERA:x.y}}</div>' +
+		'<script>const raw = "{{ERA:player.hp}}";</script>' +
+		'<style>.x::after{content:"{{ERA:player.hp}}";}</style>' +
+		'<textarea>{{ERA:player.hp}}</textarea>';
+	const out = substituteEraMacros(html, stat);
+	assert.ok(out.includes('<div>HP=90 lit=1 miss=</div>'), out);
+	assert.ok(out.includes('<script>const raw = "{{ERA:player.hp}}";</script>'), out);
+	assert.ok(out.includes('<style>.x::after{content:"{{ERA:player.hp}}";}</style>'), out);
+	assert.ok(out.includes('<textarea>{{ERA:player.hp}}</textarea>'), out);
+	assert.equal(substituteEraMacros('{{ERA:$ALLDATA}}', stat), JSON.stringify(stat));
+	assert.equal(substituteEraMacros('{{ERA-issues}}', stat), '');
+});
+
+test('prepareDisplayText substitutes ERA macros when isEraCard is true', () => {
+	const out = prepareDisplayText('体力: {{ERA:player.hp}}', {
+		role: 'assistant',
+		depth: 0,
+		macros: { charName: 'A', userName: 'U' },
+		regexes: [],
+		isEraCard: true,
+		eraStat: { player: { hp: 85 } }
+	});
+	assert.equal(out, '体力: 85');
 });

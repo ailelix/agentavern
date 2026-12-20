@@ -10,6 +10,7 @@ import {
 	type DisplayMacros
 } from './regex.ts';
 import { extractIframeBlocks, type ExtractedFrame } from './split.ts';
+import { substituteEraMacros } from './eraMacros.ts';
 
 export type DisplaySegment =
 	| { kind: 'html'; html: string }
@@ -30,6 +31,8 @@ export interface DisplayPipelineOptions {
 	footerWidget?: string;
 	regexes: RegexScript[];
 	ptRender?: DisplayPTRender;
+	isEraCard?: boolean;
+	eraStat?: unknown;
 }
 
 const RE_OTHER_FENCE = /(^|\r?\n)[ \t]*```[^\n]*\r?\n([\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))/g;
@@ -221,7 +224,8 @@ function prepareDisplayParts(
 	const shouldWrapIframes = Boolean(wrapIframes && pt?.isIframe);
 
 	if (!hasPt) {
-		return applyDisplayRegexes(opts.regexes, text, opts.role, opts.depth, opts.macros);
+		const rendered = applyDisplayRegexes(opts.regexes, text, opts.role, opts.depth, opts.macros);
+		return opts.isEraCard ? substituteEraMacros(rendered, opts.eraStat) : rendered;
 	}
 
 	// Explicit messageFormatting: false keeps card-author HTML untouched by body display regexes.
@@ -235,7 +239,8 @@ function prepareDisplayParts(
 		);
 		const before = shouldWrapIframes ? wrapPtFragmentForIframe(ptBefore) : ptBefore;
 		const after = shouldWrapIframes ? wrapPtFragmentForIframe(ptAfter) : ptAfter;
-		return splicePtFragments(before, formattedBody, after);
+		const rendered = splicePtFragments(before, formattedBody, after);
+		return opts.isEraCard ? substituteEraMacros(rendered, opts.eraStat) : rendered;
 	}
 
 	if (shouldWrapIframes) {
@@ -252,15 +257,17 @@ function prepareDisplayParts(
 			opts.depth,
 			opts.macros
 		);
-		return splicePtFragments(
+		const rendered = splicePtFragments(
 			wrapPtFragmentForIframe(formattedBefore),
 			formattedBody,
 			wrapPtFragmentForIframe(formattedAfter)
 		);
+		return opts.isEraCard ? substituteEraMacros(rendered, opts.eraStat) : rendered;
 	}
 
 	const spliced = splicePtFragments(ptBefore, text, ptAfter);
-	return applyDisplayRegexes(opts.regexes, spliced, opts.role, opts.depth, opts.macros);
+	const rendered = applyDisplayRegexes(opts.regexes, spliced, opts.role, opts.depth, opts.macros);
+	return opts.isEraCard ? substituteEraMacros(rendered, opts.eraStat) : rendered;
 }
 
 /**
