@@ -795,6 +795,7 @@ export interface CompatBootstrapData {
 	background_profile: string;
 	characters: CompatBootstrapCharacter[];
 	script_trees: CompatBootstrapScriptTrees;
+	era?: boolean;
 }
 
 export interface CompatRenderItem {

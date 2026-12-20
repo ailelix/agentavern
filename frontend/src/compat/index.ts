@@ -15,6 +15,13 @@ import {
 	setByPath
 } from './cache.ts';
 import { createEjsTemplateGlobal } from './ejsTemplate.ts';
+import {
+	createEraGlobal,
+	registerEraEventListeners,
+	unregisterEraEventListeners,
+	type EraDeps,
+	type EraFloorSnapshot
+} from './era.ts';
 import { CompatEventBus, iframe_events, tavern_events, type EventListenerFn } from './events.ts';
 import { CompatGenerateRunner } from './generate.ts';
 import {
@@ -334,6 +341,58 @@ class CompatHostRuntime implements CompatGlobal {
 		duringExtraAnalysis: this.duringExtraAnalysis,
 		getBackgroundProfile: () => this.cache.bootstrap.background_profile || undefined
 	});
+	private readonly eraDeps: EraDeps = {
+		getFloors: (): EraFloorSnapshot[] =>
+			this.cache.floors.map((f) => ({
+				floor: f.message_id,
+				dbId: f.dbId,
+				isUser: f.role === 'user',
+				stat: deepClone(this.cache.getMessageStateData(f.message_id))
+			})),
+		getLatestAIFloor: (): EraFloorSnapshot | null => {
+			for (let i = this.cache.floors.length - 1; i >= 0; i--) {
+				const f = this.cache.floors[i];
+				if (f.role === 'assistant') {
+					return {
+						floor: f.message_id,
+						dbId: f.dbId,
+						isUser: false,
+						stat: deepClone(this.cache.getMessageStateData(f.message_id))
+					};
+				}
+			}
+			return null;
+		},
+		eraApply: (msgId, text) => api.eraApply(msgId, text),
+		refreshCache: () => this.refreshCache(),
+		bus: this.bus,
+		recordUnimplemented: (apiName) => compatReport.recordUnimplemented(this.getCardName(), apiName)
+	};
+	readonly era = createEraGlobal(this.eraDeps);
+
+	private syncEraRuntime() {
+		const w = window as unknown as { Era?: unknown };
+		if (this.cache.bootstrap.era) {
+			registerEraEventListeners(this.bus, this.era, this.eraDeps);
+			w.Era = this.era;
+		} else {
+			unregisterEraEventListeners(this.bus);
+			if (w.Era === this.era) {
+				delete w.Era;
+			}
+		}
+	}
+
+	isEraCard = (): boolean => Boolean(this.cache.bootstrap.era);
+
+	getEraStatAt = (floor: number): Record<string, unknown> => {
+		return this.cache.getMessageStateData(floor);
+	};
+
+	emitEraWriteDone = async (opts?: { resync?: boolean; apiWrite?: boolean }): Promise<void> => {
+		if (!this.cache.bootstrap.era) return;
+		await this.era.emitWriteDone(opts);
+	};
 	readonly topST = new TopSillyTavern(this.bus, this.cache, {
 		generateRaw: async (prompts) => {
 			const res = await this.generateRunner.runGenerateRaw({ ordered_prompts: prompts });
@@ -371,10 +430,14 @@ class CompatHostRuntime implements CompatGlobal {
 		this.loadedChatId = chatId;
 		this.initPromise = Promise.all([this.topST.setChat(chatId), this.cache.load(chatId)])
 			.then(async () => {
+				this.syncEraRuntime();
 				if (!this.appLifecycleEmitted) {
 					this.appLifecycleEmitted = true;
 					await this.bus.emitSticky(tavern_events.APP_INITIALIZED);
 					await this.bus.emitSticky(tavern_events.APP_READY);
+				}
+				if (this.cache.bootstrap.era) {
+					await this.era.emitWriteDone({ resync: true });
 				}
 			})
 			.catch((err) => {
@@ -1840,6 +1903,7 @@ class CompatHostRuntime implements CompatGlobal {
 
 		const waitGlobalInitialized = async (name: string): Promise<unknown> => {
 			if (name === 'Mvu') return Mvu;
+			if (name === 'Era' && this.cache.bootstrap.era) return this.era;
 			if (name === 'EjsTemplate') return this.ejsTemplate;
 			if (name === 'xiaobaixStreamingGeneration') return this.xbStreaming;
 			const win = req.iframeWindow as unknown as Record<string, unknown> | undefined;
@@ -2058,6 +2122,7 @@ class CompatHostRuntime implements CompatGlobal {
 			showdown: this.showdownCompat,
 			SillyTavern,
 			Mvu,
+			...(this.cache.bootstrap.era ? { Era: this.era } : {}),
 			EjsTemplate: this.ejsTemplate,
 			xiaobaixStreamingGeneration: this.xbStreaming,
 			waitGlobalInitialized

@@ -772,6 +772,12 @@ export async function executeSlashCommand(
 				pipe = stringifyVar(val);
 				break;
 			}
+			case 'era-get': {
+				const path = (named.key ?? positional.join(' ') ?? '').trim();
+				const val = ctx.getMessageVar(path);
+				pipe = stringifyVar(val);
+				break;
+			}
 			case 'addvar': {
 				const scope: 'chat' | 'global' = named.scope === 'global' ? 'global' : 'chat';
 				const name = named.key ?? positional[0] ?? '';

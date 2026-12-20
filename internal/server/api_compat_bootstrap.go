@@ -58,6 +58,7 @@ type compatBootstrapDTO struct {
 	BackgroundProfile string                     `json:"background_profile"`
 	Characters        []compatBootstrapCharacter `json:"characters"`
 	ScriptTrees       compatBootstrapScriptTrees `json:"script_trees"`
+	ERA               bool                       `json:"era"`
 }
 
 func (s *Server) getCompatBootstrap(c *gin.Context) {
@@ -245,6 +246,10 @@ func (s *Server) getCompatBootstrap(c *gin.Context) {
 		}
 	}
 	presetScripts := buildPresetScriptDTOs(inUsePresetObj)
+	var isERA bool
+	if charObj, cErr := s.store.GetCharacter(ctx, ch.CharacterID); cErr == nil && charObj != nil {
+		isERA = charObj.Report.ERA != nil
+	}
 
 	c.JSON(http.StatusOK, compatBootstrapDTO{
 		Personas:          personaDTOs,
@@ -260,6 +265,7 @@ func (s *Server) getCompatBootstrap(c *gin.Context) {
 			Character: charScripts,
 			Preset:    presetScripts,
 		},
+		ERA: isERA,
 	})
 }
 

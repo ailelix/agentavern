@@ -33,6 +33,8 @@
 		savingEdit: boolean;
 		ptRender?: DisplayPTRender;
 		refreshVersion?: number;
+		isEraCard?: boolean;
+		eraStat?: unknown;
 		promptMode: 'polish' | 'fix' | null;
 		oncopy: () => void;
 		onstartEdit: () => void;
@@ -63,6 +65,8 @@
 		savingEdit,
 		ptRender,
 		refreshVersion = 0,
+		isEraCard = false,
+		eraStat,
 		promptMode,
 		oncopy,
 		onstartEdit,
@@ -161,7 +165,9 @@
 			},
 			footerWidget: chat.display?.footer_widget ?? '',
 			regexes: chat.display?.regex ?? [],
-			ptRender
+			ptRender,
+			isEraCard,
+			eraStat
 		});
 	});
 

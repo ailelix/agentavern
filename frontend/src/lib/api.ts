@@ -668,6 +668,14 @@ export const api = {
 			method: 'POST',
 			body: JSON.stringify(body)
 		}),
+	eraApply: (msgId: number, text: string) =>
+		apiFetch<{ data: unknown; issues: Array<{ kind?: string; path?: string; reason?: string }> }>(
+			`/api/messages/${msgId}/era-apply`,
+			{
+				method: 'POST',
+				body: JSON.stringify({ text })
+			}
+		),
 	deleteMessage: (msgId: number) =>
 		apiFetch<{ deleted_ids: number[]; current_leaf_id: number | null }>(`/api/messages/${msgId}`, {
 			method: 'DELETE'

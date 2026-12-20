@@ -1621,7 +1621,8 @@ describe('W4 11a: CompatSyncCache bootstrap, metadata, swipes_info, and currentL
 			profiles: [],
 			background_profile: '',
 			characters: [],
-			script_trees: { character: [], preset: [] }
+			script_trees: { character: [], preset: [] },
+			era: false
 		});
 
 		// refreshBootstrap is a no-op before any chat is loaded
@@ -1646,7 +1647,8 @@ describe('W4 11a: CompatSyncCache bootstrap, metadata, swipes_info, and currentL
 			profiles: ['Default'],
 			background_profile: 'BgProfile',
 			characters: [{ id: 10, name: 'Alice', avatar: '/a.png' }],
-			script_trees: { character: [], preset: [] }
+			script_trees: { character: [], preset: [] },
+			era: false
 		};
 
 		let failBootstrap = false;
@@ -1703,7 +1705,8 @@ describe('W4 11a: CompatSyncCache bootstrap, metadata, swipes_info, and currentL
 			profiles: [],
 			background_profile: '',
 			characters: [],
-			script_trees: { character: [], preset: [] }
+			script_trees: { character: [], preset: [] },
+			era: false
 		});
 	});
 

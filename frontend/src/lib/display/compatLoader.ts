@@ -24,6 +24,9 @@ export interface CompatGlobal {
 	unregisterMessageElement?: (floor: number) => void;
 	captureMvuData?: (floors: number[]) => Record<number, MvuData>;
 	emitMvuVariableUpdates?: (oldData: Record<number, MvuData>) => Promise<void>;
+	isEraCard?: () => boolean;
+	getEraStatAt?: (floor: number) => Record<string, unknown>;
+	emitEraWriteDone?: (opts?: { resync?: boolean; apiWrite?: boolean }) => Promise<void>;
 	getAllScriptButtons?: () => Array<{ scriptId: string; buttons: ScriptButtonView[] }>;
 	triggerScriptButton?: (ownerId: string, buttonName: string) => Promise<void>;
 	unregisterIframe?: (iframeId: string) => void;
@@ -92,6 +95,13 @@ export async function emitMvuVariableUpdatesIfLoaded(
 
 export async function refreshCompatIfLoaded(chatId?: number): Promise<void> {
 	await loadedCompat?.refreshCache?.(chatId);
+}
+
+export async function emitEraWriteDoneIfLoaded(opts?: {
+	resync?: boolean;
+	apiWrite?: boolean;
+}): Promise<void> {
+	await loadedCompat?.emitEraWriteDone?.(opts);
 }
 
 export function consumeInjectedPromptsIfLoaded(): CompatInjectPrompt[] {

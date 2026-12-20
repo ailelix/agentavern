@@ -33,7 +33,8 @@ export function emptyBootstrap(): CompatBootstrapData {
 		profiles: [],
 		background_profile: '',
 		characters: [],
-		script_trees: { character: [], preset: [] }
+		script_trees: { character: [], preset: [] },
+		era: false
 	};
 }
 
@@ -65,7 +66,8 @@ function normalizeBootstrap(raw: Partial<CompatBootstrapData> | null | undefined
 						character: Array.isArray(raw.script_trees.character) ? raw.script_trees.character : [],
 						preset: Array.isArray(raw.script_trees.preset) ? raw.script_trees.preset : []
 					}
-				: base.script_trees
+				: base.script_trees,
+		era: Boolean(raw.era)
 	};
 }
 

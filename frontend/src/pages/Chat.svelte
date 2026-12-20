@@ -28,6 +28,7 @@
 	import {
 		captureMvuDataIfLoaded,
 		consumeInjectedPromptsIfLoaded,
+		emitEraWriteDoneIfLoaded,
 		emitIfCompatLoaded,
 		emitMvuVariableUpdatesIfLoaded,
 		emitStickyHostEventIfLoaded,
@@ -627,7 +628,7 @@
 				.map((sc) => ({ id: sc.key, name: sc.name, content: sc.content, buttons: sc.buttons }))
 		];
 		activeScripts = runnable;
-		if (runnable.length > 0 || getLoadedCompat()) {
+		if (runnable.length > 0 || charScripts.some((sc) => sc.is_era_bundle) || getLoadedCompat()) {
 			const compat = await ensureCompatLoaded(target.id);
 			await Promise.all([
 				compat.setActivePreset?.(presetId),
@@ -1026,6 +1027,7 @@
 					chat = fresh;
 					await refreshSidePanels(fresh);
 					await refreshCompatIfLoaded(fresh.id);
+					await emitEraWriteDoneIfLoaded();
 					const mvuTargetFloor = saved?.floor ?? generatedFloor;
 					const mvuTargetMsg =
 						fresh.messages.find((message) => message.floor === mvuTargetFloor) ?? saved ?? null;
@@ -1155,6 +1157,7 @@
 			await refreshSidePanels(updated);
 			await refreshCompatIfLoaded(updated.id);
 			await emitMvuVariableUpdatesIfLoaded(oldMvuData);
+			await emitEraWriteDoneIfLoaded({ resync: true });
 			await emitIfCompatLoaded('message_swiped', Math.max(0, updated.messages.length - 1));
 			const selected = updated.messages.find((message) => message.id === targetId);
 			if (selected) await emitMessagesRendered([selected], 'swipe');
@@ -1336,6 +1339,10 @@
 								{savingEdit}
 								ptRender={ptRenderMap[msg.id]}
 								refreshVersion={ptFloorVersions[msg.floor] ?? 0}
+								isEraCard={compatReady && Boolean(getLoadedCompat()?.isEraCard?.())}
+								eraStat={compatReady && getLoadedCompat()?.isEraCard?.()
+									? getLoadedCompat()?.getEraStatAt?.(msg.floor)
+									: undefined}
 								promptMode={promptMsgId === msg.id ? promptMode : null}
 								oncopy={() => copyText(msg.content)}
 								onstartEdit={() => (editingMsgId = msg.id)}
