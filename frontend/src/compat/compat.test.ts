@@ -2089,4 +2089,88 @@ describe('W4 11b: full Wave 3 wiring, 135/135 APIs, globals, macros, and CRUD co
 		h.uninject();
 		host.unregisterIframe('iframe-11b-macro');
 	});
+
+	it('wires /ejs with save=true and block wrapping, /xbgen top-level overrides without custom_api, and xbStreaming iframe broadcast', async () => {
+		const host = installCompatHost();
+		setupMockChat(host, [{ id: 1, floor: 0, role: 'assistant', content: 'hi' }]);
+
+		const renderBodies: Array<Record<string, unknown>> = [];
+		const generateBodies: Array<Record<string, unknown>> = [];
+		const origFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/render') && init?.method === 'POST') {
+				renderBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+				return jsonResponse({ results: [], eval_result: 'ejs-ok' });
+			}
+			if (url.endsWith('/generate') && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+				generateBodies.push(body);
+				if (body.stream) {
+					return new Response('event: done\ndata: {"text":"xb-done"}\n\n', {
+						status: 200,
+						headers: { 'Content-Type': 'text/event-stream' }
+					});
+				}
+				return jsonResponse({ text: 'xb-done' });
+			}
+			return jsonResponse({});
+		}) as typeof fetch;
+
+		const iframePosted: unknown[] = [];
+		const fakeIframeWin = {
+			closed: false,
+			postMessage: (msg: unknown) => {
+				iframePosted.push(msg);
+			}
+		} as unknown as Window;
+
+		try {
+			const bindings = host.createIframeBindings({
+				iframeId: 'iframe-pt-xb-1',
+				iframeWindow: fakeIframeWin
+			});
+			const triggerSlash = bindings.triggerSlash as (cmd: string) => Promise<string>;
+
+			// /ejs block=true wraps raw JS in <% ... %> and sends save=true without dry_run=true
+			const ejs1 = await triggerSlash(`/ejs block=true "setvar('hp', 5)"`);
+			assert.equal(ejs1, 'ejs-ok');
+			assert.deepEqual(renderBodies[0], {
+				eval_code: `<% setvar('hp', 5) %>`,
+				save: true
+			});
+			assert.equal('dry_run' in renderBodies[0], false);
+
+			// /ejs block=true does not double-wrap when already containing <%
+			await triggerSlash(`/ejs block=true "<%= 1 + 2 %>"`);
+			assert.equal(renderBodies[1].eval_code, '<%= 1 + 2 %>');
+			assert.equal(renderBodies[1].save, true);
+			assert.equal('dry_run' in renderBodies[1], false);
+
+			// /xbgen sends model/temperature/max_tokens/stop at top level with NO custom_api
+			// and broadcasts xiaobaix_streaming_completed to registered card iframes
+			const xbOut = await triggerSlash(
+				'/xbgen id=xb-host-1 nonstream=true model=claude-test temperature=0.2 length=150 stop=END "go"'
+			);
+			assert.equal(xbOut, 'xb-done');
+			assert.equal(generateBodies.length, 1);
+			assert.equal(generateBodies[0].custom_api, undefined);
+			assert.equal(generateBodies[0].model, 'claude-test');
+			assert.equal(generateBodies[0].temperature, 0.2);
+			assert.equal(generateBodies[0].max_tokens, 150);
+			assert.deepEqual(generateBodies[0].stop, ['END']);
+			assert.equal(iframePosted.length, 1);
+			assert.deepEqual(iframePosted[0], {
+				type: 'xiaobaix_streaming_completed',
+				payload: { finalText: 'xb-done', originalPrompt: 'go', sessionId: 'xb-host-1' }
+			});
+
+			// After unregisterIframe, subsequent broadcasts do not reach the detached window
+			host.unregisterIframe('iframe-pt-xb-1');
+			await triggerSlash('/xbgen id=xb-host-2 nonstream=true "go2"');
+			assert.equal(iframePosted.length, 1);
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
 });

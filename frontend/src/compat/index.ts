@@ -29,6 +29,7 @@ import {
 import { KNOWN_TAVERN_HELPER_APIS } from './knownApis.ts';
 import { wrapWithCompatProxy } from './proxy.ts';
 import {
+	buildXbGenRequestOptions,
 	executeSlashCommand,
 	type EjsEvalSlashOptions,
 	type SlashExecContext,
@@ -159,6 +160,7 @@ class CompatHostRuntime implements CompatGlobal {
 	readonly bus = new CompatEventBus();
 	private hooks: CompatRuntimeHooks = {};
 	private scriptButtonsMap = new Map<string, ScriptButton[]>();
+	private iframeWindows = new Map<string, Window>();
 	private messageElements = new Map<number, HTMLElement>();
 	private macroLikeEntries: Array<{
 		regex: RegExp;
@@ -274,7 +276,25 @@ class CompatHostRuntime implements CompatGlobal {
 		getActiveInjects: () => this.consumeInjectedPrompts(),
 		onStopMainGeneration: () => Boolean(this.hooks.onStopGeneration?.())
 	});
-	readonly xbStreaming = new XiaobaixStreamingManager();
+	readonly xbStreaming = new XiaobaixStreamingManager({
+		onBroadcast: (msg) => {
+			for (const [id, win] of this.iframeWindows.entries()) {
+				try {
+					if (
+						win &&
+						!(win as { closed?: boolean }).closed &&
+						typeof win.postMessage === 'function'
+					) {
+						win.postMessage(msg, '*');
+					} else if ((win as { closed?: boolean })?.closed) {
+						this.iframeWindows.delete(id);
+					}
+				} catch {
+					// Ignore cross-origin or detached iframe errors.
+				}
+			}
+		}
+	});
 	readonly ejsTemplate = createEjsTemplateGlobal({
 		getChatId: () => this.cache.chatId,
 		renderChatEjs: (chatId, req) => api.renderChatEjs(chatId, req),
@@ -343,6 +363,7 @@ class CompatHostRuntime implements CompatGlobal {
 		if (this.loadedChatId !== chatId) {
 			this.injectedPrompts.clear();
 			this.messageElements.clear();
+			this.iframeWindows.clear();
 		}
 		this.loadedChatId = chatId;
 		this.initPromise = Promise.all([this.topST.setChat(chatId), this.cache.load(chatId)])
@@ -423,6 +444,7 @@ class CompatHostRuntime implements CompatGlobal {
 		if (event === tavern_events.CHAT_CHANGED) {
 			this.injectedPrompts.clear();
 			this.messageElements.clear();
+			this.iframeWindows.clear();
 		}
 		await this.bus.emit(event, ...args);
 	}
@@ -431,6 +453,7 @@ class CompatHostRuntime implements CompatGlobal {
 		if (event === tavern_events.CHAT_CHANGED) {
 			this.injectedPrompts.clear();
 			this.messageElements.clear();
+			this.iframeWindows.clear();
 		}
 		await this.bus.emitSticky(event, ...args);
 	}
@@ -598,6 +621,7 @@ class CompatHostRuntime implements CompatGlobal {
 	unregisterIframe = (iframeId: string): void => {
 		if (!iframeId) return;
 		this.bus.clearOwner(iframeId);
+		this.iframeWindows.delete(iframeId);
 		if (this.scriptButtonsMap.has(iframeId)) {
 			this.scriptButtonsMap.delete(iframeId);
 			this.hooks.onScriptButtonsChange?.(iframeId, []);
@@ -1593,52 +1617,14 @@ class CompatHostRuntime implements CompatGlobal {
 						nonstream: opts.nonstream
 					},
 					() => {
-						const orderedPrompts: Array<
-							string | { role: 'system' | 'user' | 'assistant'; content: string }
-						> = [];
-						if (opts.system) {
-							orderedPrompts.push({ role: 'system', content: opts.system });
-						}
-						if (opts.top) {
-							orderedPrompts.push({ role: 'system', content: opts.top });
-						}
-						if (opts.mode === 'raw' && opts.position === 'history') {
-							orderedPrompts.push('chat_history');
-						}
-						if (opts.prompt) {
-							orderedPrompts.push({ role: 'user', content: opts.prompt });
-						}
-						if (opts.bottom) {
-							orderedPrompts.push({ role: 'system', content: opts.bottom });
-						}
-						const injects = (opts.addon ?? []).map((content) => ({
-							role: 'system' as const,
-							content
-						}));
-						const genCfg: GenerateOptions = {
-							generation_id: opts.id,
-							user_input: opts.prompt,
-							should_stream: !opts.nonstream,
-							should_silence: opts.quiet,
-							...(opts.mode === 'raw' && orderedPrompts.length > 0
-								? { ordered_prompts: orderedPrompts }
-								: {}),
-							...(injects.length > 0 ? { injects } : {}),
-							...(opts.model || opts.temperature !== undefined || opts.max_tokens !== undefined
-								? {
-										custom_api: {
-											...(opts.model ? { model: opts.model } : {}),
-											...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-											...(opts.max_tokens !== undefined ? { max_tokens: opts.max_tokens } : {})
-										}
-									}
-								: {})
-						};
+						const genCfg = buildXbGenRequestOptions(opts);
 						return this.generateRunner.startStream(opts.mode, genCfg);
 					}
 				),
-			evalEjs: (code: string, opts: EjsEvalSlashOptions) =>
-				this.ejsTemplate.evalTemplate(code, opts.ctx),
+			evalEjs: (code: string, opts: EjsEvalSlashOptions) => {
+				const tpl = opts.block && !code.includes('<%') ? `<% ${code} %>` : code;
+				return this.ejsTemplate.evalTemplate(tpl, opts.ctx, { save: true });
+			},
 			refreshEjs: () => this.ejsTemplate.refreshWorldInfo(),
 			echo: (text) => {
 				this.hooks.onToast?.('info', text);
@@ -1687,6 +1673,9 @@ class CompatHostRuntime implements CompatGlobal {
 			req.iframeId?.trim() ||
 			'default';
 		const scriptKey = req.scriptName || req.scriptId || ownerId;
+		if (req.iframeWindow && ownerId) {
+			this.iframeWindows.set(ownerId, req.iframeWindow);
+		}
 
 		if (req.scriptId && req.initialButtons) {
 			const cloned = deepClone(req.initialButtons);

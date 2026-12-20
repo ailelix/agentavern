@@ -815,6 +815,7 @@ export interface CompatRenderResultItem {
 export interface CompatRenderResponse {
 	results: CompatRenderResultItem[];
 	eval_result?: string;
+	has_render_entries?: boolean;
 	error?: string;
 }
 
@@ -902,6 +903,11 @@ export interface CompatGenerateRequest {
 	injects?: CompatGenerateInject[];
 	max_chat_history?: number;
 	preset_name?: string;
+	model?: string;
+	temperature?: number;
+	top_p?: number;
+	max_tokens?: number;
+	stop?: string[];
 	tools?: CompatGenerateToolDef[];
 	json_schema?: CompatGenerateJsonSchema;
 	custom_api?: CompatGenerateCustomApi;
@@ -926,6 +932,7 @@ export interface CompatGenerateSSECallbacks {
 export interface MvuCommitRequest {
 	expected_hash: string;
 	data: Record<string, unknown>;
+	compat_vars?: Record<string, unknown>;
 	content?: string;
 }
 

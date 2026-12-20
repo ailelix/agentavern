@@ -1,4 +1,154 @@
 import { deepClone, deleteByPath, getByPath, parsePathSegments, setByPath } from './cache.ts';
+import type { GenerateOptions } from './types.ts';
+
+export interface ParsedXbEdgePrompt {
+	role: 'system' | 'user' | 'assistant';
+	content: string;
+	count?: number;
+}
+
+const XB_ADDON_PLACEHOLDERS: Record<string, string[]> = {
+	worldinfo: ['world_info_before', 'world_info_after'],
+	world_info: ['world_info_before', 'world_info_after'],
+	worldinfobefore: ['world_info_before'],
+	world_info_before: ['world_info_before'],
+	worldinfoafter: ['world_info_after'],
+	world_info_after: ['world_info_after'],
+	chathistory: ['chat_history'],
+	chat_history: ['chat_history'],
+	chardescription: ['char_description'],
+	char_description: ['char_description'],
+	charpersonality: ['char_personality'],
+	char_personality: ['char_personality'],
+	scenario: ['scenario'],
+	personadescription: ['persona_description'],
+	persona_description: ['persona_description'],
+	dialogueexamples: ['dialogue_examples'],
+	dialogue_examples: ['dialogue_examples'],
+	userinput: ['user_input'],
+	user_input: ['user_input']
+};
+
+export function normalizeXbRole(
+	raw: string | undefined,
+	fallback: 'system' | 'user' | 'assistant' = 'user'
+): 'system' | 'user' | 'assistant' {
+	const v = (raw ?? '').trim().toLowerCase();
+	if (v === 'system' || v === 'sys') return 'system';
+	if (v === 'assistant' || v === 'ai') return 'assistant';
+	if (v === 'user') return 'user';
+	return fallback;
+}
+
+/**
+ * Parses `/xbgen` & `/xbgenraw` `top`/`bottom` edge values, supporting optional
+ * role suffixes (`+sys`, `+system`, `+user`, `+assistant`, `+ai`) and count-only
+ * forms like `+64+sys`.
+ */
+export function parseXbEdgePrompt(raw: string): ParsedXbEdgePrompt {
+	let rest = raw.trim();
+	let role: 'system' | 'user' | 'assistant' = 'system';
+	const roleMatch = /\+(sys|system|user|assistant|ai)$/i.exec(rest);
+	if (roleMatch) {
+		role = normalizeXbRole(roleMatch[1], 'system');
+		rest = rest.slice(0, roleMatch.index).trim();
+	}
+	const countMatch = /^\+(\d+)$/.exec(rest);
+	if (countMatch) {
+		return { role, content: '', count: Number(countMatch[1]) };
+	}
+	return { role, content: rest };
+}
+
+/** Maps LittleWhiteBox `/xbgenraw addon=...` identifiers to backend ordered_prompts placeholders. */
+export function resolveXbAddonPlaceholders(addons: string[]): {
+	placeholders: string[];
+	includePreset: boolean;
+} {
+	const placeholders: string[] = [];
+	const seen = new Set<string>();
+	let includePreset = false;
+
+	for (const rawName of addons) {
+		const key = rawName.trim().toLowerCase();
+		if (!key) continue;
+		if (key === 'preset') {
+			includePreset = true;
+			continue;
+		}
+		const mapped = XB_ADDON_PLACEHOLDERS[key];
+		if (!mapped) continue;
+		for (const ph of mapped) {
+			if (!seen.has(ph)) {
+				seen.add(ph);
+				placeholders.push(ph);
+			}
+		}
+	}
+
+	return { placeholders, includePreset };
+}
+
+/** Converts parsed `/xbgen` or `/xbgenraw` slash options into `GenerateOptions`. */
+export function buildXbGenRequestOptions(opts: XbGenSlashOptions): GenerateOptions {
+	const promptRole = normalizeXbRole(opts.as, 'user');
+	const { placeholders, includePreset } = resolveXbAddonPlaceholders(opts.addon ?? []);
+	const orderedPrompts: Array<
+		string | { role: 'system' | 'user' | 'assistant'; content: string }
+	> = [];
+	const seenPlaceholders = new Set<string>();
+	const pushPlaceholder = (ph: string) => {
+		if (!seenPlaceholders.has(ph)) {
+			seenPlaceholders.add(ph);
+			orderedPrompts.push(ph);
+		}
+	};
+
+	const topParsed = opts.top ? parseXbEdgePrompt(opts.top) : null;
+	const bottomParsed = opts.bottom ? parseXbEdgePrompt(opts.bottom) : null;
+	const wantsHistory = opts.position === 'history';
+	const useOrderedPrompts =
+		opts.mode === 'raw' ||
+		wantsHistory ||
+		placeholders.length > 0 ||
+		Boolean(topParsed?.content) ||
+		Boolean(bottomParsed?.content);
+
+	if (useOrderedPrompts) {
+		if (opts.system) {
+			orderedPrompts.push({ role: 'system', content: opts.system });
+		}
+		if (topParsed?.content) {
+			orderedPrompts.push({ role: topParsed.role, content: topParsed.content });
+		}
+		for (const ph of placeholders) {
+			pushPlaceholder(ph);
+		}
+		if (wantsHistory) {
+			pushPlaceholder('chat_history');
+		}
+		if (opts.prompt) {
+			orderedPrompts.push({ role: promptRole, content: opts.prompt });
+		}
+		if (bottomParsed?.content) {
+			orderedPrompts.push({ role: bottomParsed.role, content: bottomParsed.content });
+		}
+	}
+
+	const maxTokens = opts.max_tokens ?? opts.length;
+	return {
+		generation_id: opts.id,
+		user_input: opts.prompt,
+		should_stream: !opts.nonstream,
+		should_silence: opts.quiet,
+		...(includePreset ? { preset_name: 'in_use' } : {}),
+		...(useOrderedPrompts && orderedPrompts.length > 0 ? { ordered_prompts: orderedPrompts } : {}),
+		...(opts.model ? { model: opts.model } : {}),
+		...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+		...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+		...(opts.stop && opts.stop.length > 0 ? { stop: opts.stop } : {})
+	};
+}
 
 export interface XbGenSlashOptions {
 	mode: 'generate' | 'raw';

@@ -312,12 +312,14 @@
 			const hasAnyHit = results.some(
 				(r) => Boolean(r.before || r.after || r.message_formatting || r.is_iframe || r.error)
 			);
-			if (!options?.merge && results.length > 0 && !hasAnyHit) {
-				ptNoRenderEntriesChatId = targetChat.id;
-				ptRenderMap = {};
+			if (res?.has_render_entries === false) {
+				if (!options?.merge) {
+					ptNoRenderEntriesChatId = targetChat.id;
+					ptRenderMap = {};
+				}
 				return;
 			}
-			if (hasAnyHit) {
+			if (res?.has_render_entries === true || hasAnyHit) {
 				ptNoRenderEntriesChatId = null;
 			}
 			const next: Record<number, DisplayPTRender> = options?.merge ? { ...ptRenderMap } : {};
@@ -444,6 +446,7 @@
 				else if (scope === 'character') charVars = data;
 				else if (scope === 'global') globalVars = data;
 				if (scope === 'chat' || scope === 'character' || scope === 'global') {
+					ptNoRenderEntriesChatId = null;
 					ptRenderEpoch += 1;
 				}
 			},

@@ -1059,6 +1059,17 @@ describe('Wave 3 MVU contracts: reloadInitVar, invokeExtraModelWithStrategy, exp
 				assert.deepEqual(commitBodies[0].body, {
 					expected_hash: 'hash-1',
 					data: { hp: 80 },
+					compat_vars: {
+						initialized_lorebooks: {},
+						schema: {
+							type: 'object',
+							properties: { hp: { type: 'number', required: true } },
+							extensible: false,
+							recursiveExtensible: false
+						},
+						display_data: { hp: '100->80 (damage</UpdateVariable>)' },
+						delta_data: { hp: '100->80 (damage</UpdateVariable>)' }
+					},
 					content: 'cleaned reply'
 				});
 				assert.equal(
@@ -1068,6 +1079,63 @@ describe('Wave 3 MVU contracts: reloadInitVar, invokeExtraModelWithStrategy, exp
 				);
 			}
 		}
+	});
+
+	it('maybeAutoParseMvuMessage sends display_data, delta_data, initialized_lorebooks, schema, and extra keys in compat_vars', async () => {
+		const cache = makeCache();
+		cache.floors[0].message = 'hello';
+		cache.floors[0].data = { stat_data: { hp: 100 } };
+		const bus = new CompatEventBus();
+		const commitBodies: Array<Record<string, unknown>> = [];
+
+		(globalThis as Record<string, unknown>).fetch = (
+			input: RequestInfo | URL,
+			init?: RequestInit
+		) => {
+			const url = String(input);
+			if (url.endsWith('/mvu-commit') && init?.method === 'POST') {
+				commitBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+				return jsonResponse({ ok: true, state_snapshot_id: 99 }, 200);
+			}
+			return jsonResponse({});
+		};
+
+		const parent = {
+			...createEmptyMvuData(),
+			stat_data: { hp: 100 },
+			display_data: { hp: '100/100' },
+			delta_data: { note: 'prev' },
+			initialized_lorebooks: { main: ['entry1'] },
+			schema: { type: 'object' },
+			custom_extra: { tag: 'keep-me' }
+		} as unknown as ReturnType<typeof createEmptyMvuData>;
+
+		const ok = await maybeAutoParseMvuMessage({
+			bus,
+			cache,
+			floor: 0,
+			messageDbId: 100,
+			messageContent: 'Story\n<UpdateVariable>\n_.set("hp", 100, 75);//hit\n</UpdateVariable>',
+			extra: { mvu: { status: 'pending', content_hash: 'hash-compat' } },
+			parentMvuData: parent
+		});
+
+		assert.equal(ok, true);
+		assert.equal(commitBodies.length, 1);
+		assert.deepEqual(commitBodies[0].data, { hp: 75 });
+		assert.deepEqual(commitBodies[0].compat_vars, {
+			initialized_lorebooks: { main: ['entry1'] },
+			schema: {
+				type: 'object',
+				properties: { hp: { type: 'number', required: true } },
+				extensible: false,
+				recursiveExtensible: false
+			},
+			display_data: { hp: '100->75 (hit)' },
+			delta_data: { hp: '100->75 (hit)' },
+			custom_extra: { tag: 'keep-me' }
+		});
+		assert.deepEqual(cache.floors[0].compatVars, commitBodies[0].compat_vars);
 	});
 });
 
