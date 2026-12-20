@@ -158,11 +158,27 @@ func (c *PTRenderCache) InvalidateChat(chatID uint64) {
 	}
 }
 
+// InvalidateAll removes all cached render entries across all chats.
+func (c *PTRenderCache) InvalidateAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	clear(c.items)
+}
+
 var defaultPTRenderCache = NewPTRenderCache(defaultPTRenderCacheSize)
 
 // InvalidatePTRenderCache removes all cached PT render entries belonging to chatID.
 func InvalidatePTRenderCache(chatID uint64) {
 	defaultPTRenderCache.InvalidateChat(chatID)
+}
+
+// InvalidateAllPTRenderCache removes all cached PT render entries across all chats.
+func InvalidateAllPTRenderCache() {
+	defaultPTRenderCache.InvalidateAll()
 }
 
 type ptActiveRenderEntry struct {

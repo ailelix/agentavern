@@ -1394,11 +1394,11 @@ func applyTargetAndSamplingOverrides(target *llm.Target, req GenerateRequest) (*
 }
 
 var (
-	thinkBlockRe = regexp.MustCompile(`(?is)<(think|thinking|reasoning|analysis)\b[^>]*>.*?</(?:think|thinking|reasoning|analysis)>`)
-	mvuTagRe     = regexp.MustCompile(`<(UpdateVariable|VariableUpdate|Update|JSONPatch)\b`)
+	thinkBlockRe = regexp.MustCompile(`(?is)<(think|thinking|reasoning|thought|analysis)\b[^>]*>(?:.*?</(?:think|thinking|reasoning|thought|analysis)>|.*$)`)
+	mvuTagRe     = regexp.MustCompile(`(?i)<(UpdateVariable|VariableUpdate|Update|JSONPatch)\b`)
 )
 
-// detectMVUUpdateTag strips reasoning/think/analysis blocks and checks for MVU update tags.
+// detectMVUUpdateTag strips closed and unclosed reasoning/think/thought/analysis blocks and checks for MVU update tags.
 func detectMVUUpdateTag(content string) bool {
 	if content == "" {
 		return false

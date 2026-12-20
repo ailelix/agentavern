@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
@@ -596,5 +597,68 @@ func TestRenderPTCacheInvalidationIsLastExtraContextAndMacroIsolation(t *testing
 	InvalidatePTRenderCache(chatRec.ID)
 	if _, ok := defaultPTRenderCache.get(ptRenderCacheKey{chatID: chatRec.ID, messageID: m1.ID, contentHash: "z"}); ok {
 		t.Fatalf("expected InvalidatePTRenderCache to clear cached entry")
+	}
+}
+
+func TestPTRenderCacheInvalidationHelpers(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	chat1, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat 1: %v", err)
+	}
+	chat2, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat 2: %v", err)
+	}
+	msg1 := &model.Message{ChatID: chat1.ID, Role: "assistant", Content: "hi"}
+	if err := st.AppendMessage(ctx, msg1); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	k1 := ptRenderCacheKey{chatID: chat1.ID, messageID: msg1.ID, contentHash: "h1"}
+	k2 := ptRenderCacheKey{chatID: chat2.ID, messageID: 999, contentHash: "h2"}
+
+	// 1. InvalidateAllPTRenderCache clears all chats.
+	defaultPTRenderCache.set(k1, PTRenderItemResult{})
+	defaultPTRenderCache.set(k2, PTRenderItemResult{})
+	InvalidateAllPTRenderCache()
+	if _, ok := defaultPTRenderCache.get(k1); ok {
+		t.Fatalf("expected k1 cleared by InvalidateAllPTRenderCache")
+	}
+	if _, ok := defaultPTRenderCache.get(k2); ok {
+		t.Fatalf("expected k2 cleared by InvalidateAllPTRenderCache")
+	}
+
+	// 2. persistDirtyVars with ChatDirty clears only chat1.
+	defaultPTRenderCache.set(k1, PTRenderItemResult{})
+	defaultPTRenderCache.set(k2, PTRenderItemResult{})
+	svc.persistDirtyVars(ctx, chat1.ID, msg1, ejs.DirtyVarSnapshot{ChatDirty: true, Chat: map[string]any{"a": 1}})
+	if _, ok := defaultPTRenderCache.get(k1); ok {
+		t.Fatalf("expected k1 cleared on ChatDirty")
+	}
+	if _, ok := defaultPTRenderCache.get(k2); !ok {
+		t.Fatalf("expected k2 kept on ChatDirty for chat1")
+	}
+
+	// 3. persistDirtyVars with MessageDirty clears only chat1.
+	defaultPTRenderCache.set(k1, PTRenderItemResult{})
+	svc.persistDirtyVars(ctx, chat1.ID, msg1, ejs.DirtyVarSnapshot{MessageDirty: true, Message: map[string]any{"b": 2}})
+	if _, ok := defaultPTRenderCache.get(k1); ok {
+		t.Fatalf("expected k1 cleared on MessageDirty")
+	}
+	if _, ok := defaultPTRenderCache.get(k2); !ok {
+		t.Fatalf("expected k2 kept on MessageDirty for chat1")
+	}
+
+	// 4. persistDirtyVars with GlobalDirty clears all chats.
+	defaultPTRenderCache.set(k1, PTRenderItemResult{})
+	svc.persistDirtyVars(ctx, chat1.ID, msg1, ejs.DirtyVarSnapshot{GlobalDirty: true, Global: map[string]any{"g": 3}})
+	if _, ok := defaultPTRenderCache.get(k1); ok {
+		t.Fatalf("expected k1 cleared on GlobalDirty")
+	}
+	if _, ok := defaultPTRenderCache.get(k2); ok {
+		t.Fatalf("expected k2 cleared on GlobalDirty")
 	}
 }

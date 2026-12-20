@@ -1210,8 +1210,11 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 			ScriptInjects:    tc.scriptInjects,
 			Skills:           tc.skills,
 			OnCommitted: func(c agent.TurnCommit) {
-				s.persistStickyInjects(ctx, tc.chat.ID, c.StickyInjects)
-				s.persistDirtyVars(ctx, tc.chat.ID, c.AssistantMsg, renderer.DirtyVars())
+				metaCtx, cancelMeta := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancelMeta()
+
+				s.persistStickyInjects(metaCtx, tc.chat.ID, c.StickyInjects)
+				s.persistDirtyVars(metaCtx, tc.chat.ID, c.AssistantMsg, renderer.DirtyVars())
 
 				skipStateExtract := false
 				if tc.char != nil && tc.char.Report.MVU != nil && c.AssistantMsg != nil {
@@ -1223,17 +1226,19 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 								"status":       "pending",
 								"content_hash": sha256Hex(content),
 							}
-							skipStateExtract = true
 						} else {
 							mvuMeta = map[string]any{
 								"status": "skipped_state_patch",
 							}
 						}
 						merged := mergeExtraMVU(c.AssistantMsg.Extra, mvuMeta)
-						if updated, uErr := s.store.UpdateMessageMeta(ctx, c.AssistantMsg.ID, nil, nil, &merged); uErr != nil {
+						if updated, uErr := s.store.UpdateMessageMeta(metaCtx, c.AssistantMsg.ID, nil, nil, &merged); uErr != nil {
 							s.log.Warn("update message mvu extra failed", "message_id", c.AssistantMsg.ID, "err", uErr)
 						} else {
 							c.AssistantMsg.Extra = updated.Extra
+							if len(c.MainPatches) == 0 {
+								skipStateExtract = true
+							}
 						}
 					}
 				}
@@ -1438,6 +1443,11 @@ func (s *Service) persistDirtyVars(ctx context.Context, chatID uint64, assistant
 		} else if err := s.store.PutMessageCompatVars(ctx, assistantMsg.ID, json.RawMessage(raw)); err != nil {
 			s.log.Warn("save dirty message compat vars failed", "message_id", assistantMsg.ID, "err", err)
 		}
+	}
+	if dirty.GlobalDirty {
+		InvalidateAllPTRenderCache()
+	} else if dirty.ChatDirty || dirty.MessageDirty {
+		InvalidatePTRenderCache(chatID)
 	}
 }
 
