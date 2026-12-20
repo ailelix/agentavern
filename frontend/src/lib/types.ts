@@ -478,6 +478,14 @@ export interface WallpaperItem {
 	url: string;
 }
 
+export interface WikiSite {
+	id: string;
+	name: string;
+	api_url: string;
+	enabled: boolean;
+	builtin: boolean;
+}
+
 export interface Settings {
 	default_profile_id: number | null;
 	background_profile_id: number | null;
@@ -489,6 +497,9 @@ export interface Settings {
 	appearance: Partial<Appearance>;
 	user_profile_enabled: boolean;
 	user_profile_batch: number;
+	web_search_enabled: boolean;
+	wiki_sites: WikiSite[];
+	web_contact: string;
 }
 
 export type UserProfileChatMode = '' | 'on' | 'off';

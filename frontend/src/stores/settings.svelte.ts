@@ -45,7 +45,10 @@ export const settingsStore: {
 		render_depth: 5,
 		appearance: {},
 		user_profile_enabled: false,
-		user_profile_batch: 20
+		user_profile_batch: 20,
+		web_search_enabled: false,
+		wiki_sites: [],
+		web_contact: ''
 	}
 });
 

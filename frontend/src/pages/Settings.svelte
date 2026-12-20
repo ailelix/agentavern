@@ -9,6 +9,7 @@
 	import SkillsSection from './settings/SkillsSection.svelte';
 	import UserProfileModal from './settings/UserProfileModal.svelte';
 	import UserProfileScope from './settings/UserProfileScope.svelte';
+	import WebSearchSection from './settings/WebSearchSection.svelte';
 	import { formatDateTime, formatNumber, t } from '../i18n/index.ts';
 	import { api, ApiError } from '../lib/api.ts';
 	import type {
@@ -84,6 +85,7 @@
 		{ id: 'sec-appearance', labelKey: 'settings.secAppearance' },
 		{ id: 'sec-personas', labelKey: 'settings.secPersonas' },
 		{ id: 'sec-agent', labelKey: 'settings.secAgentMemory' },
+		{ id: 'sec-web-search', labelKey: 'settings.secWebSearch' },
 		{ id: 'sec-skills', labelKey: 'settings.secSkills' },
 		{ id: 'sec-regex', labelKey: 'settings.secGlobalRegex' },
 		{ id: 'sec-catalog', labelKey: 'settings.secCatalog' },
@@ -750,6 +752,8 @@
 					</div>
 				</div>
 			</section>
+
+			<WebSearchSection />
 
 			<SkillsSection />
 

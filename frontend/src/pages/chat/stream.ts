@@ -22,7 +22,10 @@ const KNOWN_TOOLS = new Set([
 	'history_read',
 	'dice_roll',
 	'state_get',
-	'state_patch'
+	'state_patch',
+	'wiki_search',
+	'web_search',
+	'web_fetch'
 ]);
 
 export function formatToolEventLine(name: string, summary: string): string {

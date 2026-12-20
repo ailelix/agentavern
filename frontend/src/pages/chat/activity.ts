@@ -8,6 +8,9 @@ const KNOWN_ACTIVITY_TOOLS = new Set([
 	'dice_roll',
 	'state_get',
 	'state_patch',
+	'wiki_search',
+	'web_search',
+	'web_fetch',
 	'read_draft',
 	'edit_draft',
 	'commit_draft'
