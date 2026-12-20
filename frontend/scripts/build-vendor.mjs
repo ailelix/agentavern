@@ -33,6 +33,18 @@ fs.writeFileSync(
 copyFile(path.join(nodeModules, 'yaml', 'LICENSE'), 'yaml.LICENSE');
 copyFile(path.join(nodeModules, 'zod', 'LICENSE'), 'zod.LICENSE');
 
+copyFile(
+	path.join(nodeModules, 'vue', 'dist', 'vue.runtime.global.prod.js'),
+	'vue.runtime.global.prod.js'
+);
+copyFile(path.join(nodeModules, 'vue', 'LICENSE'), 'vue.LICENSE');
+
+copyFile(
+	path.join(nodeModules, 'vue-router', 'dist', 'vue-router.global.prod.js'),
+	'vue-router.global.prod.js'
+);
+copyFile(path.join(nodeModules, 'vue-router', 'LICENSE'), 'vue-router.LICENSE');
+
 async function bundleIIFE(entryCode, globalName, outFile) {
 	const tmpEntry = path.join(outDir, `.__entry_${globalName}.js`);
 	fs.writeFileSync(tmpEntry, entryCode, 'utf8');

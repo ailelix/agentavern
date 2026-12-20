@@ -494,6 +494,8 @@
 			`<script src="/compat/vendor/toastr.min.js">${endScript}`,
 			`<script src="/compat/vendor/yaml.min.js">${endScript}`,
 			`<script src="/compat/vendor/zod.min.js">${endScript}`,
+			`<script src="/compat/vendor/vue.runtime.global.prod.js">${endScript}`,
+			`<script src="/compat/vendor/vue-router.global.prod.js">${endScript}`,
 			`<script src="/compat/predefine.js">${endScript}`,
 			'</head><body>',
 			`<script type="module">${safeContent}${endScript}`,

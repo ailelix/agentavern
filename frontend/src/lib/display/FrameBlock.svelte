@@ -75,6 +75,8 @@ body {
 <script src="/compat/vendor/toastr.min.js"><\/script>
 <script src="/compat/vendor/yaml.min.js"><\/script>
 <script src="/compat/vendor/zod.min.js"><\/script>
+<script src="/compat/vendor/vue.runtime.global.prod.js"><\/script>
+<script src="/compat/vendor/vue-router.global.prod.js"><\/script>
 <script>
 window.__AT_IFRAME_ID__ = ${JSON.stringify(iframeId)};
 window.__AT_FLOOR__ = ${JSON.stringify(floor)};
