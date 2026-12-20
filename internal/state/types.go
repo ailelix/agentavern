@@ -10,6 +10,8 @@ type Node struct {
 	Description string           `json:"description,omitempty"` // tuple description or rule note
 	Rule        string           `json:"rule,omitempty"`        // update rule text extracted from lorebook
 	Extensible  bool             `json:"extensible,omitempty"`  // whether keys/elements can be added or removed
+	Locked      bool             `json:"locked,omitempty"`      // ERA $meta.updatable: false — node and descendants cannot be modified
+	NoDelete    string           `json:"no_delete,omitempty"`   // ERA $meta.necessary: "self" | "children" | "all"
 	Required    []string         `json:"required,omitempty"`
 	Template    json.RawMessage  `json:"template,omitempty"` // MVU $meta.template preserved verbatim
 	Properties  map[string]*Node `json:"properties,omitempty"`

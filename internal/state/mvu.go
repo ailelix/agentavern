@@ -91,6 +91,12 @@ func mergeNode(dst, src *Node) *Node {
 	if dst.Type == "" {
 		dst.Type = src.Type
 	}
+	if !dst.Locked && src.Locked {
+		dst.Locked = true
+	}
+	if dst.NoDelete == "" && src.NoDelete != "" {
+		dst.NoDelete = src.NoDelete
+	}
 	if dst.Type == "object" && src.Type == "object" {
 		if dst.Properties == nil {
 			dst.Properties = make(map[string]*Node, len(src.Properties))

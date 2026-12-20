@@ -26,7 +26,7 @@ func View(data *OrderedValue, schema Schema, maxChars int) string {
 		return ""
 	}
 	var entries []viewEntry
-	collectViewEntries(data, schema.Root, nil, &entries)
+	collectViewEntries(data, schema.Root, nil, false, &entries)
 	if len(entries) == 0 {
 		return ""
 	}
@@ -55,14 +55,15 @@ func joinViewEntries(entries []viewEntry, folded bool) string {
 	return strings.Join(lines, "\n")
 }
 
-func collectViewEntries(val *OrderedValue, node *Node, path []string, out *[]viewEntry) {
+func collectViewEntries(val *OrderedValue, node *Node, path []string, parentLocked bool, out *[]viewEntry) {
 	if val == nil {
 		return
 	}
+	locked := parentLocked || (node != nil && node.Locked)
 
 	if isDescribedTuple(val, node) {
 		tupleVal, desc := splitDescribedTuple(val, node)
-		line := formatViewLine(formatPath(path), formatJSONValue(unwrapInnerForDisplay(tupleVal, node)), desc, node != nil && node.Extensible)
+		line := formatViewLine(formatPath(path), formatJSONValue(unwrapInnerForDisplay(tupleVal, node)), desc, node != nil && node.Extensible, locked)
 		*out = append(*out, viewEntry{segments: append([]string(nil), path...), line: line})
 		return
 	}
@@ -74,7 +75,7 @@ func collectViewEntries(val *OrderedValue, node *Node, path []string, out *[]vie
 			if len(path) > 0 {
 				*out = append(*out, viewEntry{
 					segments: append([]string(nil), path...),
-					line:     formatViewLine(formatPath(path), "{}", nodeDescription(node), node != nil && node.Extensible),
+					line:     formatViewLine(formatPath(path), "{}", nodeDescription(node), node != nil && node.Extensible, locked),
 				})
 			}
 			return
@@ -92,7 +93,7 @@ func collectViewEntries(val *OrderedValue, node *Node, path []string, out *[]vie
 				childNode = node.Properties[k]
 			}
 			nextPath := append(append([]string(nil), path...), k)
-			collectViewEntries(fv, childNode, nextPath, out)
+			collectViewEntries(fv, childNode, nextPath, locked, out)
 		}
 
 	case KindArray:
@@ -103,14 +104,14 @@ func collectViewEntries(val *OrderedValue, node *Node, path []string, out *[]vie
 		if len(val.Array) > 0 && arrayHasStructuredElements(val.Array, itemNode) {
 			for i, elem := range val.Array {
 				nextPath := append(append([]string(nil), path...), fmt.Sprintf("[%d]", i))
-				collectViewEntries(elem, itemNode, nextPath, out)
+				collectViewEntries(elem, itemNode, nextPath, locked, out)
 			}
 			return
 		}
 		if len(path) > 0 {
 			*out = append(*out, viewEntry{
 				segments: append([]string(nil), path...),
-				line:     formatViewLine(formatPath(path), formatJSONValue(unwrapForDisplay(val, node)), nodeDescription(node), node != nil && node.Extensible),
+				line:     formatViewLine(formatPath(path), formatJSONValue(unwrapForDisplay(val, node)), nodeDescription(node), node != nil && node.Extensible, locked),
 			})
 		}
 
@@ -120,7 +121,7 @@ func collectViewEntries(val *OrderedValue, node *Node, path []string, out *[]vie
 		}
 		*out = append(*out, viewEntry{
 			segments: append([]string(nil), path...),
-			line:     formatViewLine(formatPath(path), formatJSONValue(val), nodeDescription(node), node != nil && node.Extensible),
+			line:     formatViewLine(formatPath(path), formatJSONValue(val), nodeDescription(node), node != nil && node.Extensible, locked),
 		})
 	}
 }
@@ -275,8 +276,12 @@ func formatJSONValue(v *OrderedValue) string {
 	return string(b)
 }
 
-func formatViewLine(path, valText, desc string, extensible bool) string {
-	base := path + ": " + valText
+func formatViewLine(path, valText, desc string, extensible, locked bool) string {
+	label := path
+	if locked {
+		label += "（只读）"
+	}
+	base := label + ": " + valText
 	desc = collapseWhitespace(desc)
 	desc = truncateRunes(desc, viewMaxDescRunes)
 

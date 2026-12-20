@@ -109,6 +109,9 @@ func applyOne(rootVal *OrderedValue, rootNode *Node, op PatchOp) (string, error)
 		if len(segs) == 0 {
 			return "", errors.New("set 不支持空路径")
 		}
+		if isPathLocked(rootVal, rootNode, segs) {
+			return "", fmt.Errorf("路径 %q 受保护，不可修改", op.Path)
+		}
 		newVal, err := parsePatchJSON(op.Value)
 		if err != nil {
 			return "", fmt.Errorf("无效的 value：%w", err)
@@ -123,6 +126,9 @@ func applyOne(rootVal *OrderedValue, rootNode *Node, op PatchOp) (string, error)
 	case "add":
 		if len(segs) == 0 {
 			return "", errors.New("add 不支持空路径")
+		}
+		if isPathLocked(rootVal, rootNode, segs) {
+			return "", fmt.Errorf("路径 %q 受保护，不可修改", op.Path)
 		}
 		deltaVal, err := parsePatchJSON(op.Value)
 		if err != nil {
@@ -160,6 +166,9 @@ func applyOne(rootVal *OrderedValue, rootNode *Node, op PatchOp) (string, error)
 		return fmt.Sprintf("已更新 %s 为 %s", op.Path, constrained.Number), nil
 
 	case "assign":
+		if isPathLocked(rootVal, rootNode, segs) {
+			return "", fmt.Errorf("路径 %q 受保护，不可修改", op.Path)
+		}
 		targetVal, targetNode, err := resolveRawNode(rootVal, rootNode, segs)
 		if err != nil {
 			return "", err
@@ -191,6 +200,9 @@ func applySet(parentRaw *OrderedValue, parentNode *Node, last pathSeg, newVal *O
 			var childNode *Node
 			if pNode != nil && pNode.Properties != nil {
 				childNode = pNode.Properties[key]
+			}
+			if hasLockedNode(childNode) {
+				return "", fmt.Errorf("路径 %q 受保护，不可修改", fullPath)
 			}
 			coerced, clampNote, err := coerceForNodeWithNote(newVal, childNode)
 			if err != nil {
@@ -310,6 +322,9 @@ func applyAssign(targetRaw *OrderedValue, targetNode *Node, op PatchOp) (string,
 			if err != nil || keyVal.Kind != KindString {
 				return "", errors.New("对象 assign 的 key 必须是字符串")
 			}
+			if node.Properties != nil && hasLockedNode(node.Properties[keyVal.Str]) {
+				return "", fmt.Errorf("路径 %q 受保护，不可修改", op.Path)
+			}
 			elemVal = applyTemplateIfObject(elemVal, node.Template)
 			if node.Properties != nil && node.Properties[keyVal.Str] != nil {
 				elemVal = applyTemplateIfObject(elemVal, node.Properties[keyVal.Str].Template)
@@ -320,6 +335,11 @@ func applyAssign(targetRaw *OrderedValue, targetNode *Node, op PatchOp) (string,
 		}
 		if elemVal.Kind != KindObject {
 			return "", errors.New("未指定 key 时，对象 assign 的 value 必须是对象")
+		}
+		for _, f := range elemVal.Fields {
+			if node.Properties != nil && hasLockedNode(node.Properties[f.Key]) {
+				return "", fmt.Errorf("路径 %q 受保护，不可修改", op.Path)
+			}
 		}
 		for _, f := range elemVal.Fields {
 			childVal := applyTemplateIfObject(f.Value, node.Template)
@@ -353,11 +373,18 @@ func applyRemove(rootVal *OrderedValue, rootNode *Node, segs []pathSeg, op Patch
 			if last.isIndex {
 				key = strconv.Itoa(last.index)
 			}
-			if slices.Contains(pNode.Required, key) {
-				return "", fmt.Errorf("键 %q 为必需字段（Required），不能删除", key)
-			}
 			if _, ok := parentVal.Get(key); !ok {
 				return "", fmt.Errorf("路径 %q 不存在", op.Path)
+			}
+			var childNode *Node
+			if pNode.Properties != nil {
+				childNode = pNode.Properties[key]
+			}
+			if isDeleteProtected(rootVal, rootNode, segs[:len(segs)-1], childNode) {
+				return "", fmt.Errorf("路径 %q 受保护，不可删除", op.Path)
+			}
+			if slices.Contains(pNode.Required, key) {
+				return "", fmt.Errorf("键 %q 为必需字段（Required），不能删除", key)
 			}
 			parentVal.Delete(key)
 			deleteObjectChildSchema(pNode, key)
@@ -366,6 +393,9 @@ func applyRemove(rootVal *OrderedValue, rootNode *Node, segs []pathSeg, op Patch
 			idx, ok := segIndex(last)
 			if !ok || idx < 0 || idx >= len(parentVal.Array) {
 				return "", fmt.Errorf("数组下标越界：%q", op.Path)
+			}
+			if isDeleteProtected(rootVal, rootNode, segs[:len(segs)-1], pNode.Items) {
+				return "", fmt.Errorf("路径 %q 受保护，不可删除", op.Path)
 			}
 			parentVal.Array = slices.Delete(parentVal.Array, idx, idx+1)
 			return fmt.Sprintf("已删除 %s", op.Path), nil
@@ -389,6 +419,9 @@ func applyRemove(rootVal *OrderedValue, rootNode *Node, segs []pathSeg, op Patch
 
 	switch val.Kind {
 	case KindArray:
+		if isDeleteProtected(rootVal, rootNode, segs, node.Items) {
+			return "", fmt.Errorf("路径 %q 受保护，不可删除", op.Path)
+		}
 		if keyVal.Kind == KindNumber {
 			idxF, ok := toNumber(keyVal)
 			if !ok {
@@ -426,11 +459,18 @@ func applyRemove(rootVal *OrderedValue, rootNode *Node, segs []pathSeg, op Patch
 		default:
 			return "", errors.New("对象 remove 的 key 必须是键名或下标")
 		}
-		if slices.Contains(node.Required, key) {
-			return "", fmt.Errorf("键 %q 为必需字段（Required），不能删除", key)
-		}
 		if _, ok := val.Get(key); !ok {
 			return "", fmt.Errorf("键 %q 不存在", key)
+		}
+		var childNode *Node
+		if node.Properties != nil {
+			childNode = node.Properties[key]
+		}
+		if isDeleteProtected(rootVal, rootNode, segs, childNode) {
+			return "", fmt.Errorf("路径 %q 受保护，不可删除", op.Path)
+		}
+		if slices.Contains(node.Required, key) {
+			return "", fmt.Errorf("键 %q 为必需字段（Required），不能删除", key)
 		}
 		val.Delete(key)
 		deleteObjectChildSchema(node, key)
@@ -483,6 +523,161 @@ func resolveRawNode(rootVal *OrderedValue, rootNode *Node, segs []pathSeg) (*Ord
 
 func resolveNode(rootVal *OrderedValue, rootNode *Node, segs []pathSeg) (*OrderedValue, *Node, error) {
 	return resolveRawNode(rootVal, rootNode, segs)
+}
+
+func isPathLocked(rootVal *OrderedValue, rootNode *Node, segs []pathSeg) bool {
+	if rootNode == nil {
+		return false
+	}
+	if rootNode.Locked {
+		return true
+	}
+	curVal := rootVal
+	curNode := rootNode
+	for _, seg := range segs {
+		curVal, curNode = unwrapDescribed(curVal, curNode)
+		if curNode == nil {
+			return false
+		}
+		if curNode.Locked {
+			return true
+		}
+		if curVal == nil {
+			return false
+		}
+		switch curVal.Kind {
+		case KindObject:
+			key := seg.key
+			if seg.isIndex {
+				key = strconv.Itoa(seg.index)
+			}
+			nextVal, ok := curVal.Get(key)
+			if !ok {
+				return false
+			}
+			curVal = nextVal
+			if curNode.Properties != nil {
+				curNode = curNode.Properties[key]
+			} else {
+				curNode = nil
+			}
+		case KindArray:
+			idx, ok := segIndex(seg)
+			if !ok || idx < 0 || idx >= len(curVal.Array) {
+				return false
+			}
+			curVal = curVal.Array[idx]
+			curNode = curNode.Items
+		default:
+			return false
+		}
+	}
+	return curNode != nil && curNode.Locked
+}
+
+func hasLockedNode(n *Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Locked {
+		return true
+	}
+	for _, child := range n.Properties {
+		if hasLockedNode(child) {
+			return true
+		}
+	}
+	return hasLockedNode(n.Items)
+}
+
+func hasProtectedDescendant(n *Node) bool {
+	if n == nil {
+		return false
+	}
+	for _, child := range n.Properties {
+		if nodeHasAnyProtection(child) {
+			return true
+		}
+	}
+	return nodeHasAnyProtection(n.Items)
+}
+
+func nodeHasAnyProtection(n *Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Locked || n.NoDelete != "" {
+		return true
+	}
+	return hasProtectedDescendant(n)
+}
+
+func isDeleteProtected(rootVal *OrderedValue, rootNode *Node, parentSegs []pathSeg, targetNode *Node) bool {
+	if rootNode != nil {
+		if rootNode.Locked || rootNode.NoDelete == "all" {
+			return true
+		}
+		if len(parentSegs) == 0 && rootNode.NoDelete == "children" {
+			return true
+		}
+		curVal := rootVal
+		curNode := rootNode
+		for i, seg := range parentSegs {
+			curVal, curNode = unwrapDescribed(curVal, curNode)
+			if curNode == nil {
+				break
+			}
+			if curVal == nil {
+				break
+			}
+			switch curVal.Kind {
+			case KindObject:
+				key := seg.key
+				if seg.isIndex {
+					key = strconv.Itoa(seg.index)
+				}
+				nextVal, ok := curVal.Get(key)
+				if !ok {
+					curNode = nil
+					break
+				}
+				curVal = nextVal
+				if curNode.Properties != nil {
+					curNode = curNode.Properties[key]
+				} else {
+					curNode = nil
+				}
+			case KindArray:
+				idx, ok := segIndex(seg)
+				if !ok || idx < 0 || idx >= len(curVal.Array) {
+					curNode = nil
+					break
+				}
+				curVal = curVal.Array[idx]
+				curNode = curNode.Items
+			default:
+				curNode = nil
+			}
+			if curNode == nil {
+				break
+			}
+			if curNode.Locked || curNode.NoDelete == "all" {
+				return true
+			}
+			if i == len(parentSegs)-1 && curNode.NoDelete == "children" {
+				return true
+			}
+		}
+	}
+	if targetNode != nil {
+		if targetNode.Locked || targetNode.NoDelete == "self" || targetNode.NoDelete == "all" {
+			return true
+		}
+		if hasProtectedDescendant(targetNode) {
+			return true
+		}
+	}
+	return false
 }
 
 func unwrapDescribed(val *OrderedValue, node *Node) (*OrderedValue, *Node) {

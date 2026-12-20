@@ -172,3 +172,155 @@ func TestApplyTable(t *testing.T) {
 		t.Fatalf("Apply mutated input cleanData")
 	}
 }
+
+func TestApplyRespectsLocked(t *testing.T) {
+	data, err := ParseJSON([]byte(`{"world":{"hp":100,"day":1},"player":{"hp":50}}`))
+	if err != nil {
+		t.Fatalf("ParseJSON: %v", err)
+	}
+	schema := Infer(data)
+	schema.Root.Extensible = true
+	schema.Root.Properties["world"].Extensible = true
+	schema.Root.Properties["world"].Locked = true
+	schema.Root.Properties["player"].Extensible = true
+
+	ops := []PatchOp{
+		{Op: "set", Path: "world.hp", Value: json.RawMessage(`80`)},
+		{Op: "add", Path: "world.hp", Value: json.RawMessage(`-10`)},
+		{Op: "assign", Path: "world", Key: json.RawMessage(`"season"`), Value: json.RawMessage(`"spring"`)},
+		{Op: "set", Path: "player.hp", Value: json.RawMessage(`40`)},
+	}
+	out, _, results := Apply(data, schema, ops)
+	if results[0].OK || results[0].Message != `路径 "world.hp" 受保护，不可修改` {
+		t.Fatalf("expected set world.hp locked error, got %+v", results[0])
+	}
+	if results[1].OK || results[1].Message != `路径 "world.hp" 受保护，不可修改` {
+		t.Fatalf("expected add world.hp locked error, got %+v", results[1])
+	}
+	if results[2].OK || results[2].Message != `路径 "world" 受保护，不可修改` {
+		t.Fatalf("expected assign world locked error, got %+v", results[2])
+	}
+	if !results[3].OK {
+		t.Fatalf("expected sibling player.hp set to succeed, got %+v", results[3])
+	}
+	v, _, err := GetAt(out, schema, "player.hp")
+	if err != nil || v.Number != "40" {
+		t.Fatalf("player.hp = %+v err=%v, want 40", v, err)
+	}
+	wv, _, err := GetAt(out, schema, "world.hp")
+	if err != nil || wv.Number != "100" {
+		t.Fatalf("world.hp = %+v err=%v, want 100", wv, err)
+	}
+}
+
+func TestApplyRespectsNoDelete(t *testing.T) {
+	cases := []struct {
+		name      string
+		setup     func(s Schema)
+		removeOp  PatchOp
+		wantOK    bool
+		wantError string
+	}{
+		{
+			name: "self_blocks_self",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].NoDelete = "self"
+			},
+			removeOp:  PatchOp{Op: "remove", Path: "box"},
+			wantOK:    false,
+			wantError: `路径 "box" 受保护，不可删除`,
+		},
+		{
+			name: "self_allows_child",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].NoDelete = "self"
+			},
+			removeOp: PatchOp{Op: "remove", Path: "box.item"},
+			wantOK:   true,
+		},
+		{
+			name: "children_blocks_child",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].NoDelete = "children"
+			},
+			removeOp:  PatchOp{Op: "remove", Path: "box.item"},
+			wantOK:    false,
+			wantError: `路径 "box.item" 受保护，不可删除`,
+		},
+		{
+			name: "children_allows_self",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].NoDelete = "children"
+			},
+			removeOp: PatchOp{Op: "remove", Path: "box"},
+			wantOK:   true,
+		},
+		{
+			name: "all_blocks_self",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].NoDelete = "all"
+			},
+			removeOp:  PatchOp{Op: "remove", Path: "box"},
+			wantOK:    false,
+			wantError: `路径 "box" 受保护，不可删除`,
+		},
+		{
+			name: "all_blocks_child",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].NoDelete = "all"
+			},
+			removeOp:  PatchOp{Op: "remove", Path: "box.item"},
+			wantOK:    false,
+			wantError: `路径 "box.item" 受保护，不可删除`,
+		},
+		{
+			name: "delete_object_with_locked_descendant",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].Properties["nested"].Properties["secret"].Locked = true
+			},
+			removeOp:  PatchOp{Op: "remove", Path: "box"},
+			wantOK:    false,
+			wantError: `路径 "box" 受保护，不可删除`,
+		},
+		{
+			name: "delete_object_with_nodelete_descendant",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].Properties["nested"].Properties["secret"].NoDelete = "self"
+			},
+			removeOp:  PatchOp{Op: "remove", Path: "box"},
+			wantOK:    false,
+			wantError: `路径 "box" 受保护，不可删除`,
+		},
+		{
+			name: "key_remove_respects_children",
+			setup: func(s Schema) {
+				s.Root.Properties["box"].NoDelete = "children"
+			},
+			removeOp:  PatchOp{Op: "remove", Path: "box", Key: json.RawMessage(`"item"`)},
+			wantOK:    false,
+			wantError: `路径 "box" 受保护，不可删除`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := ParseJSON([]byte(`{"box":{"item":1,"nested":{"secret":2}}}`))
+			if err != nil {
+				t.Fatalf("ParseJSON: %v", err)
+			}
+			schema := Infer(data)
+			schema.Root.Extensible = true
+			schema.Root.Properties["box"].Extensible = true
+			schema.Root.Properties["box"].Properties["nested"].Extensible = true
+			tc.setup(schema)
+
+			_, _, results := Apply(data, schema, []PatchOp{tc.removeOp})
+			if results[0].OK != tc.wantOK {
+				t.Fatalf("OK=%v want %v (msg=%s)", results[0].OK, tc.wantOK, results[0].Message)
+			}
+			if !tc.wantOK && results[0].Message != tc.wantError {
+				t.Fatalf("msg=%q want %q", results[0].Message, tc.wantError)
+			}
+		})
+	}
+}

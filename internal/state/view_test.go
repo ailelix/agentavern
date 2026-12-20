@@ -106,3 +106,23 @@ func TestViewObjectTupleAndEmptyContainer(t *testing.T) {
 		t.Fatalf("View mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestViewMarksLocked(t *testing.T) {
+	data, err := ParseJSON([]byte(`{"world":{"day":1,"name":"Earth"},"player":{"hp":100}}`))
+	if err != nil {
+		t.Fatalf("ParseJSON: %v", err)
+	}
+	schema := Infer(data)
+	schema.Root.Properties["world"].Locked = true
+	schema.Root.Properties["player"].Properties["hp"].Locked = true
+
+	got := View(data, schema, 0)
+	want := strings.Join([]string{
+		`world.day（只读）: 1`,
+		`world.name（只读）: "Earth"`,
+		`player.hp（只读）: 100`,
+	}, "\n")
+	if got != want {
+		t.Fatalf("View mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}

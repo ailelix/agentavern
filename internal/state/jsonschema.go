@@ -313,6 +313,12 @@ func mergeSchemaNode(ex *Node, exa *Node) *Node {
 		if len(cp.Template) == 0 && len(ex.Template) > 0 {
 			cp.Template = append(json.RawMessage(nil), ex.Template...)
 		}
+		if ex.Locked {
+			cp.Locked = true
+		}
+		if cp.NoDelete == "" && ex.NoDelete != "" {
+			cp.NoDelete = ex.NoDelete
+		}
 		return cp
 	}
 
@@ -328,6 +334,12 @@ func mergeSchemaNode(ex *Node, exa *Node) *Node {
 	}
 	if len(cp.Template) == 0 && len(ex.Template) > 0 {
 		cp.Template = append(json.RawMessage(nil), ex.Template...)
+	}
+	if ex.Locked {
+		cp.Locked = true
+	}
+	if cp.NoDelete == "" && ex.NoDelete != "" {
+		cp.NoDelete = ex.NoDelete
 	}
 
 	if cp.Type == "object" {
