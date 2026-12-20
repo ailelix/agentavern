@@ -103,6 +103,9 @@ func TestSetvarDirtyTrackingAndUndefinedError(t *testing.T) {
 	if dirty.Message["score"] != float64(95) {
 		t.Fatalf("expected dirty message score=95, got %#v", dirty.Message)
 	}
+	if dirty.ChatBase["mode"] != "story" {
+		t.Fatalf("expected ChatBase preserved in DirtyVars, got %#v", dirty.ChatBase)
+	}
 
 	// Fresh renderer without caller persistence sees original unmutated values.
 	r2, err := NewRenderer(Env{Message: origMsg, Chat: origChat})

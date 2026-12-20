@@ -89,10 +89,13 @@ type EnvPresetEntry struct {
 }
 
 // DirtyVarSnapshot holds cloned JSON maps for only the variable scopes mutated during this turn.
+// ChatBase and GlobalBase capture the initial JSON-normalized snapshots passed to NewRenderer.
 type DirtyVarSnapshot struct {
 	Global       map[string]any
 	Chat         map[string]any
 	Message      map[string]any
+	ChatBase     map[string]any
+	GlobalBase   map[string]any
 	GlobalDirty  bool
 	ChatDirty    bool
 	MessageDirty bool
@@ -143,9 +146,11 @@ type Renderer struct {
 	dirtyGlobal  bool
 	dirtyChat    bool
 	dirtyMessage bool
-	curRunType   string
-	tempDryRun   bool
-	schema       any
+	curRunType     string
+	tempDryRun     bool
+	schema         any
+	baseChatJSON   string
+	baseGlobalJSON string
 }
 
 func normalizeRunType(rt string) string {
@@ -238,6 +243,8 @@ func NewRenderer(env Env) (*Renderer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ejs: marshal global env: %w", err)
 	}
+	r.baseChatJSON = string(chatJSON)
+	r.baseGlobalJSON = string(globalJSON)
 	initialJSON, err := marshalNamespace(env.Initial)
 	if err != nil {
 		return nil, fmt.Errorf("ejs: marshal initial env: %w", err)
@@ -532,7 +539,10 @@ func (r *Renderer) DirtyVars() DirtyVarSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	var snap DirtyVarSnapshot
+	snap := DirtyVarSnapshot{
+		ChatBase:   unmarshalNamespaceMap(r.baseChatJSON),
+		GlobalBase: unmarshalNamespaceMap(r.baseGlobalJSON),
+	}
 	if r.dirtyGlobal {
 		if m, ok := r.exportScopeLocked("__global"); ok {
 			snap.Global = m
@@ -552,6 +562,17 @@ func (r *Renderer) DirtyVars() DirtyVarSnapshot {
 		}
 	}
 	return snap
+}
+
+func unmarshalNamespaceMap(raw string) map[string]any {
+	if raw == "" {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
 }
 
 func (r *Renderer) exportScopeLocked(varName string) (map[string]any, bool) {

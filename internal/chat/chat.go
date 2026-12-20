@@ -2,11 +2,13 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1400,36 +1402,73 @@ func (s *Service) loadVarsEnv(ctx context.Context, charID, chatID uint64, stateD
 	}, nil
 }
 
+// mergeScopeDelta builds a new map based on current, applying only top-level keys
+// added, modified, or deleted in dirty relative to base. Keys listed in skip always
+// retain their current value. None of the input maps are mutated.
+func mergeScopeDelta(base, dirty, current map[string]any, skip ...string) map[string]any {
+	skipSet := make(map[string]bool, len(skip))
+	for _, k := range skip {
+		skipSet[k] = true
+	}
+	out := make(map[string]any, len(current)+len(dirty))
+	for k, v := range current {
+		out[k] = v
+	}
+	for k, v := range dirty {
+		if skipSet[k] {
+			continue
+		}
+		baseVal, inBase := base[k]
+		if !inBase || !reflect.DeepEqual(baseVal, v) {
+			out[k] = v
+		}
+	}
+	for k := range base {
+		if skipSet[k] {
+			continue
+		}
+		if _, inDirty := dirty[k]; !inDirty {
+			delete(out, k)
+		}
+	}
+	return out
+}
+
+func (s *Service) casMergeScope(ctx context.Context, scope string, ownerID uint64, base, dirty map[string]any, skip ...string) error {
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		raw, rev, err := s.store.GetScopedVariables(ctx, scope, ownerID, "")
+		if err != nil {
+			return err
+		}
+		var current map[string]any
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &current); err != nil {
+				return err
+			}
+		}
+		merged := mergeScopeDelta(base, dirty, current, skip...)
+		outRaw, err := json.Marshal(merged)
+		if err != nil {
+			return err
+		}
+		_, err = s.store.PutScopedVariables(ctx, scope, ownerID, "", json.RawMessage(outRaw), &rev)
+		if errors.Is(err, store.ErrRevisionConflict) {
+			continue
+		}
+		return err
+	}
+	return store.ErrRevisionConflict
+}
+
 func (s *Service) persistDirtyVars(ctx context.Context, chatID uint64, assistantMsg *model.Message, dirty ejs.DirtyVarSnapshot) {
 	if dirty.GlobalDirty {
-		out := dirty.Global
-		if out == nil {
-			out = map[string]any{}
-		}
-		if raw, err := json.Marshal(out); err != nil {
-			s.log.Warn("marshal dirty global vars failed", "chat_id", chatID, "err", err)
-		} else if err := s.store.PutVariables(ctx, "global", 0, json.RawMessage(raw)); err != nil {
+		if err := s.casMergeScope(ctx, "global", 0, dirty.GlobalBase, dirty.Global); err != nil {
 			s.log.Warn("save dirty global vars failed", "chat_id", chatID, "err", err)
 		}
 	}
 	if dirty.ChatDirty {
-		chatOut := make(map[string]any, len(dirty.Chat)+1)
-		for k, v := range dirty.Chat {
-			if k == "__pt_injects__" {
-				continue
-			}
-			chatOut[k] = v
-		}
-		if curChat, err := s.loadVarsMap(ctx, "chat", chatID); err == nil {
-			if injects, ok := curChat["__pt_injects__"]; ok {
-				chatOut["__pt_injects__"] = injects
-			}
-		} else {
-			s.log.Warn("reload chat variables to preserve sticky injects failed", "chat_id", chatID, "err", err)
-		}
-		if raw, err := json.Marshal(chatOut); err != nil {
-			s.log.Warn("marshal dirty chat vars failed", "chat_id", chatID, "err", err)
-		} else if err := s.store.PutVariables(ctx, "chat", chatID, json.RawMessage(raw)); err != nil {
+		if err := s.casMergeScope(ctx, "chat", chatID, dirty.ChatBase, dirty.Chat, "__pt_injects__"); err != nil {
 			s.log.Warn("save dirty chat vars failed", "chat_id", chatID, "err", err)
 		}
 	}

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
@@ -287,4 +289,105 @@ func TestGenerateAndFailedSendDoNotPersistDirtyVars(t *testing.T) {
 		t.Fatalf("expected error from failed Send")
 	}
 	assertNoLeaks("failed Send")
+}
+
+func TestMergeScopeDelta(t *testing.T) {
+	cases := []struct {
+		name    string
+		base    map[string]any
+		dirty   map[string]any
+		current map[string]any
+		skip    []string
+		want    map[string]any
+	}{
+		{
+			name:    "writes changed and added keys",
+			base:    map[string]any{"a": float64(1)},
+			dirty:   map[string]any{"a": float64(2), "b": "new"},
+			current: map[string]any{"a": float64(1)},
+			want:    map[string]any{"a": float64(2), "b": "new"},
+		},
+		{
+			name:    "preserves concurrent update on untouched key",
+			base:    map[string]any{"a": float64(1), "unchanged": "old"},
+			dirty:   map[string]any{"a": float64(1), "unchanged": "old", "counter": float64(1)},
+			current: map[string]any{"a": float64(1), "unchanged": "new_from_script", "ui_tab": "bag"},
+			want:    map[string]any{"a": float64(1), "unchanged": "new_from_script", "ui_tab": "bag", "counter": float64(1)},
+		},
+		{
+			name:    "deletes keys removed relative to base",
+			base:    map[string]any{"keep": "k", "drop": "d"},
+			dirty:   map[string]any{"keep": "k"},
+			current: map[string]any{"keep": "k", "drop": "d", "other": "o"},
+			want:    map[string]any{"keep": "k", "other": "o"},
+		},
+		{
+			name:    "skip keys always preserve current",
+			base:    map[string]any{"__pt_injects__": "old", "x": float64(1)},
+			dirty:   map[string]any{"x": float64(2)},
+			current: map[string]any{"__pt_injects__": "fresh", "x": float64(1)},
+			skip:    []string{"__pt_injects__"},
+			want:    map[string]any{"__pt_injects__": "fresh", "x": float64(2)},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mergeScopeDelta(tc.base, tc.dirty, tc.current, tc.skip...)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPersistDirtyVarsKeepsConcurrentScriptWrites(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := setupChatTest(t)
+
+	const chatID uint64 = 42
+	if err := st.PutVariables(ctx, "chat", chatID, json.RawMessage(`{"a":1}`)); err != nil {
+		t.Fatalf("seed chat vars: %v", err)
+	}
+	baseRaw, err := st.GetVariables(ctx, "chat", chatID)
+	if err != nil {
+		t.Fatalf("GetVariables: %v", err)
+	}
+	var baseMap map[string]any
+	if err := json.Unmarshal(baseRaw, &baseMap); err != nil {
+		t.Fatalf("unmarshal base: %v", err)
+	}
+
+	r, err := ejs.NewRenderer(ejs.Env{Chat: baseMap})
+	if err != nil {
+		t.Fatalf("NewRenderer: %v", err)
+	}
+	if _, err := r.Render(`<% setvar('counter', 1, 'chat'); %>`); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	dirty := r.DirtyVars()
+
+	// Simulate a card script writing ui_tab concurrently before the turn persists dirty vars.
+	if _, err := st.PutScopedVariables(ctx, "chat", chatID, "", json.RawMessage(`{"a":1,"ui_tab":"bag"}`), nil); err != nil {
+		t.Fatalf("concurrent PutScopedVariables: %v", err)
+	}
+
+	svc.persistDirtyVars(ctx, chatID, nil, dirty)
+
+	gotRaw, err := st.GetVariables(ctx, "chat", chatID)
+	if err != nil {
+		t.Fatalf("GetVariables after persist: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(gotRaw, &got); err != nil {
+		t.Fatalf("unmarshal got: %v", err)
+	}
+	want := map[string]any{
+		"a":       float64(1),
+		"counter": float64(1),
+		"ui_tab":  "bag",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("chat vars after persist = %#v, want %#v", got, want)
+	}
 }
