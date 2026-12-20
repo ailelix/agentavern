@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
-	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -15,6 +15,11 @@ import (
 )
 
 const maxWritingPresetsRawBytes = 2 * 1024 * 1024
+
+var embeddedURLRe = regexp.MustCompile(
+	`(?i)(?:https?|wss?|ftp)://[^\s"'<>` + "`" + `\\\[\]{}]+` +
+		`|(?:^|[\s"'(=<\[\{,])(//(?:[^\s/@"'<>` + "`" + `\\]+@)?(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d{1,5})?(?:/[^\s"'<>` + "`" + `\\\[\]{}?#]*)?(?:\?[^\s"'<>` + "`" + `\\\[\]{}#]*)?(?:#[^\s"'<>` + "`" + `\\\[\]{}]*)?)`,
+)
 
 type compatBootstrapPersona struct {
 	ID          uint64 `json:"id"`
@@ -77,7 +82,7 @@ func (s *Server) getCompatBootstrap(c *gin.Context) {
 		personaDTOs[i] = compatBootstrapPersona{
 			ID:          p.ID,
 			Name:        p.Name,
-			Description: p.Description,
+			Description: sanitizeCompatText(p.Description),
 			AvatarURL:   sanitizeCompatURL(assetURL(p.AvatarPath)),
 		}
 	}
@@ -178,7 +183,13 @@ func (s *Server) getCompatBootstrap(c *gin.Context) {
 			rawByID[meta.ID] = sanitized
 		}
 		if inUsePresetID != nil && meta.ID == *inUsePresetID {
-			inUsePresetObj = full
+			cp := *full
+			if hasRaw {
+				cp.RawJSON = model.LongText(sanitized)
+			} else {
+				cp.RawJSON = ""
+			}
+			inUsePresetObj = &cp
 		}
 	}
 
@@ -226,6 +237,12 @@ func (s *Server) getCompatBootstrap(c *gin.Context) {
 	}
 	if charScripts == nil {
 		charScripts = []cardScriptFullDTO{}
+	} else {
+		for i := range charScripts {
+			charScripts[i].Name = sanitizeCompatText(charScripts[i].Name)
+			charScripts[i].Content = sanitizeCompatText(charScripts[i].Content)
+			charScripts[i].Buttons = sanitizeCompatJSON(charScripts[i].Buttons)
+		}
 	}
 	presetScripts := buildPresetScriptDTOs(inUsePresetObj)
 
@@ -286,73 +303,92 @@ func sanitizeCompatValue(v any) any {
 		}
 		return out
 	case string:
-		if strings.Contains(x, "://") {
-			return sanitizeCompatURL(x)
-		}
-		return x
+		return sanitizeCompatText(x)
 	default:
 		return v
 	}
 }
 
+func sanitizeCompatJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return raw
+	}
+	b, err := json.Marshal(sanitizeCompatValue(v))
+	if err != nil {
+		return raw
+	}
+	return json.RawMessage(b)
+}
+
+func sanitizeCompatText(s string) string {
+	if s == "" || !strings.Contains(s, "//") {
+		return s
+	}
+	return embeddedURLRe.ReplaceAllStringFunc(s, func(match string) string {
+		prefix := ""
+		candidate := match
+		// Protocol-relative branch may capture one leading delimiter character.
+		if len(candidate) > 1 && candidate[0] != '/' && !((candidate[0] >= 'a' && candidate[0] <= 'z') || (candidate[0] >= 'A' && candidate[0] <= 'Z')) {
+			prefix = candidate[:1]
+			candidate = candidate[1:]
+		}
+		urlPart, suffix := splitTrailingURLPunct(candidate)
+		return prefix + sanitizeCompatURL(urlPart) + suffix
+	})
+}
+
+func splitTrailingURLPunct(s string) (urlPart, suffix string) {
+	end := len(s)
+	for end > 0 {
+		ch := s[end-1]
+		switch ch {
+		case '.', ',', ';':
+			end--
+		case ')':
+			if strings.Count(s[:end], "(") < strings.Count(s[:end], ")") {
+				end--
+				continue
+			}
+			return s[:end], s[end:]
+		default:
+			return s[:end], s[end:]
+		}
+	}
+	return s[:end], s[end:]
+}
+
 func isSensitiveSecretKey(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
 	switch k {
-	case "api_key", "apikey", "api-key",
+	case "hotkey", "primary_key", "secondary_key", "keysecondary", "keys",
+		"max_tokens", "token_budget", "prompt_tokens", "completion_tokens", "total_tokens":
+		return false
+	case "key", "token",
+		"api_key", "apikey", "api-key", "x-api-key", "x_api_key",
 		"openai_key", "claude_key", "anthropic_key", "google_key", "gemini_key",
 		"custom_key", "vertexai_key", "aws_secret_access_key", "aws_access_key_id",
 		"proxy_password", "reverse_proxy_password", "password", "secret",
 		"access_token", "refresh_token", "auth_token", "bearer", "authorization",
-		"credential", "credentials", "client_secret", "x-api-key":
+		"credential", "credentials", "client_secret":
 		return true
 	}
-	if strings.HasSuffix(k, "_api_key") || strings.HasSuffix(k, "_apikey") || strings.HasSuffix(k, "_secret") || strings.HasSuffix(k, "_password") {
-		return true
+	for _, suffix := range []string{
+		"_key", "_token", "apikey", "secret", "password", "authorization", "bearer", "credential", "credentials",
+	} {
+		if strings.HasSuffix(k, suffix) {
+			return true
+		}
 	}
 	return false
 }
 
 func sanitizeCompatURL(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	u, err := url.Parse(s)
-	if err != nil {
-		return s
-	}
-	if u.User == nil && u.RawQuery == "" {
-		return s
-	}
-	changed := false
-	if u.User != nil {
-		u.User = nil
-		changed = true
-	}
-	if u.RawQuery != "" {
-		q := u.Query()
-		for key := range q {
-			if isSensitiveQueryParam(key) {
-				q.Del(key)
-				changed = true
-			}
-		}
-		if changed {
-			u.RawQuery = q.Encode()
-		}
-	}
-	if !changed {
-		return s
-	}
-	return u.String()
-}
-
-func isSensitiveQueryParam(key string) bool {
-	k := strings.ToLower(strings.TrimSpace(key))
-	for _, needle := range []string{"key", "token", "secret", "password", "auth", "sig", "credential"} {
-		if strings.Contains(k, needle) {
-			return true
-		}
-	}
-	return false
+	return store.SanitizeURL(raw)
 }

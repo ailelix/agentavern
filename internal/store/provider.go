@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -38,11 +39,107 @@ func toProviderView(p model.Provider) ProviderView {
 		UpdatedAt:    p.UpdatedAt,
 		Name:         p.Name,
 		Source:       p.Source,
-		BaseURL:      p.BaseURL,
+		BaseURL:      SanitizeURL(p.BaseURL),
 		Config:       p.Config,
 		HasSecrets:   p.Secrets.HasAny(),
 		SecretFields: p.Secrets.SecretFields(),
 	}
+}
+
+// SanitizeURL strips URL userinfo and sensitive query/fragment parameters while leaving clean URLs unchanged.
+func SanitizeURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	if u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+		return s
+	}
+	changed := false
+	if u.User != nil {
+		u.User = nil
+		changed = true
+	}
+	if u.RawQuery != "" {
+		qChanged := false
+		q := u.Query()
+		for key := range q {
+			if isSensitiveURLParam(key) {
+				q.Del(key)
+				qChanged = true
+			}
+		}
+		if qChanged {
+			u.RawQuery = q.Encode()
+			changed = true
+		}
+	}
+	if u.Fragment != "" {
+		if frag, fChanged := sanitizeURLFragment(u.Fragment); fChanged {
+			u.Fragment = frag
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return u.String()
+}
+
+func sanitizeURLFragment(frag string) (string, bool) {
+	if prefix, query, hasQ := strings.Cut(frag, "?"); hasQ {
+		q, err := url.ParseQuery(query)
+		if err != nil {
+			return frag, false
+		}
+		changed := false
+		for key := range q {
+			if isSensitiveURLParam(key) {
+				q.Del(key)
+				changed = true
+			}
+		}
+		if !changed {
+			return frag, false
+		}
+		encoded := q.Encode()
+		if encoded == "" {
+			return prefix, true
+		}
+		return prefix + "?" + encoded, true
+	}
+	if !strings.Contains(frag, "=") {
+		return frag, false
+	}
+	q, err := url.ParseQuery(frag)
+	if err != nil {
+		return frag, false
+	}
+	changed := false
+	for key := range q {
+		if isSensitiveURLParam(key) {
+			q.Del(key)
+			changed = true
+		}
+	}
+	if !changed {
+		return frag, false
+	}
+	return q.Encode(), true
+}
+
+func isSensitiveURLParam(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, needle := range []string{"key", "token", "secret", "password", "auth", "sig", "credential"} {
+		if strings.Contains(k, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // ProviderPatch specifies partial updates to a Provider.
