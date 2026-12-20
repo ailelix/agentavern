@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"time"
 
@@ -118,13 +119,14 @@ type Message struct {
 
 // Request carries the ordered messages and optional per-request overrides sent to a provider.
 type Request struct {
-	Messages           []Message
-	ResponseSchema     json.RawMessage
-	ResponseSchemaName string
-	Sampling           *SamplingOverrides
-	CustomModel        provider.LanguageModel
-	CustomProviderOpts map[string]any
-	CustomSecrets      []string
+	Messages            []Message
+	ResponseSchema      json.RawMessage
+	ResponseSchemaName  string
+	Sampling            *SamplingOverrides
+	PreserveSystemOrder bool // opt-in: keep mid-conversation role:system messages in place for providers that support them
+	CustomModel         provider.LanguageModel
+	CustomProviderOpts  map[string]any
+	CustomSecrets       []string
 }
 
 // Tool defines an executable tool passed to Run.
@@ -152,7 +154,8 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 		maxSteps = 1
 	}
 
-	systemParts, convMsgs, err := splitRequestMessages(req.Messages)
+	preserveMidSystem := req.PreserveSystemOrder && !providerDropsMidSystem(target, req.CustomModel)
+	systemParts, convMsgs, err := splitRequestMessagesWithOptions(req.Messages, preserveMidSystem)
 	if err != nil {
 		return nil, err
 	}
@@ -573,10 +576,60 @@ func sendEvent(ctx context.Context, out chan<- Event, ev Event) bool {
 	}
 }
 
+func providerDropsMidSystem(target *Target, custom provider.LanguageModel) bool {
+	if target != nil {
+		switch target.Source {
+		case model.SourceCustomAnthropic, model.SourceCustomGemini,
+			model.SourceMiniMax, model.SourceBedrock, model.SourceVertex:
+			return true
+		case model.SourceAzure:
+			return strings.Contains(strings.ToLower(target.Model), "claude")
+		default:
+			return false
+		}
+	}
+	if custom != nil {
+		t := reflect.TypeOf(custom)
+		for t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		pkg := t.PkgPath()
+		return strings.HasSuffix(pkg, "/provider/anthropic") || strings.HasSuffix(pkg, "/provider/google")
+	}
+	return false
+}
+
 func splitRequestMessages(msgs []Message) (systemParts []Part, convMsgs []provider.Message, err error) {
+	return splitRequestMessagesWithOptions(msgs, false)
+}
+
+func splitRequestMessagesWithOptions(msgs []Message, preserveMidSystem bool) (systemParts []Part, convMsgs []provider.Message, err error) {
+	seenNonSystem := false
 	for _, msg := range msgs {
 		switch msg.Role {
 		case "system":
+			if preserveMidSystem && seenNonSystem {
+				parts := make([]provider.Part, 0, len(msg.Parts))
+				for _, p := range msg.Parts {
+					if p.Text != "" {
+						pp := provider.Part{
+							Type: provider.PartText,
+							Text: p.Text,
+						}
+						if p.CacheBreak {
+							pp.CacheControl = "ephemeral"
+						}
+						parts = append(parts, pp)
+					}
+				}
+				if len(parts) > 0 {
+					convMsgs = append(convMsgs, provider.Message{
+						Role:    provider.RoleSystem,
+						Content: parts,
+					})
+				}
+				continue
+			}
 			for _, p := range msg.Parts {
 				if p.Text != "" {
 					systemParts = append(systemParts, p)
@@ -640,6 +693,7 @@ func splitRequestMessages(msgs []Message) (systemParts []Part, convMsgs []provid
 				}
 			}
 			if len(parts) > 0 {
+				seenNonSystem = true
 				convMsgs = append(convMsgs, provider.Message{
 					Role:    provider.Role(msg.Role),
 					Content: parts,

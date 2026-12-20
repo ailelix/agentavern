@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
 	"github.com/ailelix/AgenTavern/internal/agent"
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
@@ -100,6 +102,11 @@ type GenerateRequest struct {
 	Injects         []GenerateInject     `json:"injects"`
 	MaxChatHistory  int                  `json:"max_chat_history"`
 	PresetName      string               `json:"preset_name"`
+	Model           string               `json:"model,omitempty"`
+	Temperature     *float64             `json:"temperature,omitempty"`
+	TopP            *float64             `json:"top_p,omitempty"`
+	MaxTokens       *int                 `json:"max_tokens,omitempty"`
+	Stop            []string             `json:"stop,omitempty"`
 	Tools           []GenerateTool       `json:"tools"`
 	ToolChoice      string               `json:"tool_choice"`
 	JSONSchema      *GenerateJSONSchema  `json:"json_schema"`
@@ -242,23 +249,21 @@ func (s *Service) GenerateStream(ctx context.Context, chatID uint64, req Generat
 	}()
 
 	useCustomModel := req.CustomAPI != nil && strings.TrimSpace(req.CustomAPI.ProxyPreset) == "" && !hasPresetRef
-	profileRef := ""
-	if req.CustomAPI != nil && strings.TrimSpace(req.CustomAPI.ProxyPreset) != "" {
-		profileRef = strings.TrimSpace(req.CustomAPI.ProxyPreset)
-	} else if hasPresetRef {
-		profileRef = presetName
+	proxyPreset := ""
+	if req.CustomAPI != nil {
+		proxyPreset = strings.TrimSpace(req.CustomAPI.ProxyPreset)
 	}
 
 	var target *llm.Target
 	var llmReq llm.Request
 
 	if mode == "generate" {
-		target, llmReq, err = s.prepareGenerateModeRequest(genCtx, chatID, req, useCustomModel, profileRef)
+		target, llmReq, err = s.prepareGenerateModeRequest(genCtx, chatID, req, useCustomModel, proxyPreset, presetName)
 		if err != nil {
 			return nil, llm.SanitizeError(err, secrets...)
 		}
 	} else {
-		target, llmReq, err = s.prepareRawModeRequest(genCtx, chatID, req, useCustomModel, profileRef)
+		target, llmReq, err = s.prepareRawModeRequest(genCtx, chatID, req, useCustomModel, proxyPreset, presetName)
 		if err != nil {
 			return nil, llm.SanitizeError(err, secrets...)
 		}
@@ -269,15 +274,20 @@ func (s *Service) GenerateStream(ctx context.Context, chatID uint64, req Generat
 	}
 
 	if useCustomModel {
-		customModel, customProviderOpts, mErr := llm.BuildCustomLanguageModel(genCtx, *req.CustomAPI)
+		customCfg := *req.CustomAPI
+		if strings.TrimSpace(req.Model) != "" {
+			customCfg.Model = strings.TrimSpace(req.Model)
+		}
+		customModel, customProviderOpts, mErr := llm.BuildCustomLanguageModel(genCtx, customCfg)
 		if mErr != nil {
 			return nil, fmt.Errorf("%w: %s", ErrInvalidGenerateRequest, llm.SanitizeString(mErr.Error(), secrets...))
 		}
 		llmReq.CustomModel = customModel
 		llmReq.CustomProviderOpts = customProviderOpts
-		llmReq.CustomSecrets = req.CustomAPI.SecretValues()
-		sampling := samplingFromCustomAPI(*req.CustomAPI)
-		llmReq.Sampling = sampling
+		llmReq.CustomSecrets = customCfg.SecretValues()
+		llmReq.Sampling = mergeGenerateSampling(customCfg, req)
+	} else {
+		target, llmReq.Sampling = applyTargetAndSamplingOverrides(target, req)
 	}
 
 	if req.JSONSchema != nil {
@@ -289,6 +299,7 @@ func (s *Service) GenerateStream(ctx context.Context, chatID uint64, req Generat
 	if len(imgData) > 0 {
 		llmReq.Messages = attachImageToLastUser(llmReq.Messages, imgMIME, imgData)
 	}
+	llmReq.PreserveSystemOrder = true
 
 	if len(llmReq.Messages) == 0 {
 		return nil, fmt.Errorf("%w: no prompt messages produced", ErrInvalidGenerateRequest)
@@ -431,7 +442,8 @@ func (s *Service) prepareGenerateModeRequest(
 	chatID uint64,
 	req GenerateRequest,
 	useCustomModel bool,
-	profileRef string,
+	proxyPreset string,
+	presetName string,
 ) (*llm.Target, llm.Request, error) {
 	tc, err := s.loadTurnContext(ctx, chatID)
 	if err != nil {
@@ -449,8 +461,33 @@ func (s *Service) prepareGenerateModeRequest(
 	}
 
 	target := tc.target
-	if profileRef != "" {
-		prof, pErr := s.resolveProfileByName(ctx, profileRef)
+	if presetName != "" && presetName != "in_use" {
+		p, pErr := s.store.FindWritingPresetByName(ctx, presetName)
+		if pErr == nil {
+			entries, eErr := s.store.ListPresetEntries(ctx, p.ID)
+			if eErr != nil {
+				return nil, llm.Request{}, fmt.Errorf("load preset entries: %w", eErr)
+			}
+			tcCopy := *tc
+			tcCopy.preset = entries
+			tc = &tcCopy
+		} else if errors.Is(pErr, gorm.ErrRecordNotFound) {
+			if proxyPreset != "" {
+				return nil, llm.Request{}, fmt.Errorf("%w: writing preset %q not found", ErrInvalidGenerateRequest, presetName)
+			}
+			// Fall back to resolving a ModelProfile by name for backwards compatibility.
+			prof, prErr := s.resolveProfileByName(ctx, presetName)
+			if prErr != nil {
+				return nil, llm.Request{}, prErr
+			}
+			target = prof.Target
+		} else {
+			return nil, llm.Request{}, fmt.Errorf("find writing preset %q: %w", presetName, pErr)
+		}
+	}
+
+	if proxyPreset != "" {
+		prof, pErr := s.resolveProfileByName(ctx, proxyPreset)
 		if pErr != nil {
 			return nil, llm.Request{}, pErr
 		}
@@ -477,13 +514,15 @@ func (s *Service) prepareGenerateModeRequest(
 	}
 	rawWindow := memory.RawWindow(branch, activeMem)
 	envBranch := branch
-	if strings.TrimSpace(req.UserInput) != "" {
-		userMsg := model.Message{
+	hasUserInput := strings.TrimSpace(req.UserInput) != ""
+	var syntheticUserMsg model.Message
+	if hasUserInput {
+		syntheticUserMsg = model.Message{
 			Role:    "user",
 			Content: model.LongText(req.UserInput),
 		}
-		rawWindow = append(rawWindow, userMsg)
-		envBranch = append(append([]model.Message(nil), branch...), userMsg)
+		rawWindow = append(rawWindow, syntheticUserMsg)
+		envBranch = append(append([]model.Message(nil), branch...), syntheticUserMsg)
 	}
 
 	ws, err := s.loadWorkingState(ctx, tc.char.ID, tc.stateSchema, branch)
@@ -499,10 +538,12 @@ func (s *Service) prepareGenerateModeRequest(
 		return nil, llm.Request{}, err
 	}
 	modelName := ""
-	if target != nil {
-		modelName = target.Model
-	} else if req.CustomAPI != nil {
+	if strings.TrimSpace(req.Model) != "" {
+		modelName = strings.TrimSpace(req.Model)
+	} else if req.CustomAPI != nil && strings.TrimSpace(req.CustomAPI.Model) != "" {
 		modelName = strings.TrimSpace(req.CustomAPI.Model)
+	} else if target != nil {
+		modelName = target.Model
 	}
 	genMacros := prompt.StaticMacrosFrom(tc.char, tc.persona, modelName)
 	if genMacros.Char == "" {
@@ -511,18 +552,25 @@ func (s *Service) prepareGenerateModeRequest(
 	if tc.persona == nil && tc.macros.User != "" {
 		genMacros.User = tc.macros.User
 	}
-	ptRT := prompt.NewPTRuntime(renderer, tc.lorebooks, tc.lore, genMacros)
+	// Apply world_info overrides before creating ptRT when going through prompt.Build
+	// so ptRT.MetaAt(i) holds the parsed Body for the synthetic override entries.
+	ptLore := tc.lore
+	overrideWI := len(req.OrderedPrompts) == 0 && req.Overrides != nil && (req.Overrides.WorldInfoBefore != nil || req.Overrides.WorldInfoAfter != nil)
+	if overrideWI {
+		ptLore = applyLoreOverrides(tc.lore, req.Overrides.WorldInfoBefore, req.Overrides.WorldInfoAfter)
+	}
+	ptRT := prompt.NewPTRuntime(renderer, tc.lorebooks, ptLore, genMacros)
 	ptRT.LoadStickyFromVars(chatVars)
 	mEnv := prompt.MacroEnvFrom(genMacros, envBranch, renderer)
 	macroEng := macro.New(mEnv)
 	ptRT.SetMacroEngine(macroEng)
-	kwStep := agent.ScanKeywordsWithPT(envBranch, rawWindow, tc.lore, genMacros, renderer.Render, ptRT)
+	kwStep := agent.ScanKeywordsWithPT(envBranch, rawWindow, ptLore, genMacros, renderer.Render, ptRT)
 	// Ensure preload/preprocessing still run when ScanKeywordsWithPT returns early (empty branch or lore).
 	ptRT.RunPreload()
 	_ = ptRT.RunPreprocessing()
 
-	// If ordered_prompts or overrides are provided, assemble using the 9 built-in placeholders.
-	if len(req.OrderedPrompts) > 0 || req.Overrides != nil {
+	// Only bypass prompt.Build when explicit ordered_prompts are provided.
+	if len(req.OrderedPrompts) > 0 {
 		msgs, aErr := assembleOrderedPrompts(req, tc, kwStep, rawWindow, genMacros, macroEng, renderer, ptRT)
 		if aErr != nil {
 			return nil, llm.Request{}, aErr
@@ -530,9 +578,78 @@ func (s *Service) prepareGenerateModeRequest(
 		return target, llm.Request{Messages: msgs}, nil
 	}
 
-	buildBranch := slices.Clone(rawWindow)
-	if kwStep != nil && len(buildBranch) > 0 && buildBranch[len(buildBranch)-1].Role == "user" {
-		kwJSON, mErr := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*kwStep}})
+	buildChar := tc.char
+	buildPersona := tc.persona
+	buildLore := ptLore
+	buildMem := activeMem
+	effectiveKW := kwStep
+	if overrideWI && req.Overrides.WorldInfoBefore != nil {
+		effectiveKW = nil
+	}
+
+	var historyTurns []model.Message
+	if req.Overrides != nil && req.Overrides.ChatHistory != nil && req.Overrides.ChatHistory.Prompts != nil {
+		buildMem = nil
+		for _, pm := range req.Overrides.ChatHistory.Prompts {
+			role := strings.TrimSpace(pm.Role)
+			if role != "system" && role != "user" && role != "assistant" {
+				return nil, llm.Request{}, fmt.Errorf("%w: invalid chat_history override role %q", ErrInvalidGenerateRequest, pm.Role)
+			}
+			historyTurns = append(historyTurns, model.Message{
+				Role:    role,
+				Content: model.LongText(pm.Content),
+			})
+		}
+	} else {
+		historyTurns = slices.Clone(rawWindow)
+		if hasUserInput && len(historyTurns) > 0 && historyTurns[len(historyTurns)-1].ID == 0 && historyTurns[len(historyTurns)-1].Role == "user" {
+			historyTurns = historyTurns[:len(historyTurns)-1]
+		}
+	}
+
+	if req.Overrides != nil {
+		ov := req.Overrides
+		if ov.CharDescription != nil || ov.CharPersonality != nil || ov.Scenario != nil || ov.DialogueExamples != nil {
+			charCopy := *tc.char
+			if ov.CharDescription != nil {
+				charCopy.Description = *ov.CharDescription
+			}
+			if ov.CharPersonality != nil {
+				charCopy.Personality = *ov.CharPersonality
+			}
+			if ov.Scenario != nil {
+				charCopy.Scenario = *ov.Scenario
+			}
+			if ov.DialogueExamples != nil {
+				charCopy.MesExample = *ov.DialogueExamples
+			}
+			buildChar = &charCopy
+		}
+		if ov.PersonaDescription != nil {
+			if tc.persona != nil {
+				pCopy := *tc.persona
+				pCopy.Description = *ov.PersonaDescription
+				buildPersona = &pCopy
+			} else {
+				buildPersona = &model.Persona{
+					Name:        tc.macros.User,
+					Description: *ov.PersonaDescription,
+				}
+			}
+		}
+	}
+
+	// Truncate actual conversation turns BEFORE appending synthetic user_input / kwStep.
+	if req.MaxChatHistory > 0 && len(historyTurns) > req.MaxChatHistory {
+		historyTurns = historyTurns[len(historyTurns)-req.MaxChatHistory:]
+	}
+	buildBranch := make([]model.Message, 0, len(historyTurns)+2)
+	buildBranch = append(buildBranch, historyTurns...)
+	if hasUserInput {
+		buildBranch = append(buildBranch, syntheticUserMsg)
+	}
+	if effectiveKW != nil && len(buildBranch) > 0 && buildBranch[len(buildBranch)-1].Role == "user" {
+		kwJSON, mErr := json.Marshal(llm.ToolEvents{Steps: []llm.ToolStep{*effectiveKW}})
 		if mErr != nil {
 			return nil, llm.Request{}, fmt.Errorf("marshal keyword tool events: %w", mErr)
 		}
@@ -544,14 +661,14 @@ func (s *Service) prepareGenerateModeRequest(
 	}
 
 	built, err := s.resolveBuildFunc()(prompt.Input{
-		Character:   tc.char,
-		Persona:     tc.persona,
+		Character:   buildChar,
+		Persona:     buildPersona,
 		Preset:      tc.preset,
-		Lore:        tc.lore,
+		Lore:        buildLore,
 		Lorebooks:   tc.lorebooks,
 		Regex:       tc.regexes,
 		Branch:      buildBranch,
-		Memory:      activeMem,
+		Memory:      buildMem,
 		UserProfile: tc.userProfile,
 		StateView:   agent.FormatStatePrompt(ws),
 		Model:       modelName,
@@ -562,11 +679,65 @@ func (s *Service) prepareGenerateModeRequest(
 	if err != nil {
 		return nil, llm.Request{}, fmt.Errorf("build prompt: %w", err)
 	}
-	msgs := built.Request.Messages
-	if req.MaxChatHistory > 0 {
-		msgs = truncateConversationMessages(msgs, req.MaxChatHistory)
+	return target, llm.Request{Messages: built.Request.Messages}, nil
+}
+
+// applyLoreOverrides replaces world_info_before (prefix Position!=1) and/or
+// world_info_after (prefix Position==1 or tail) constant/activate lore entries
+// while preserving preload/preprocessing/render/initial directives.
+// Must be called before prompt.NewPTRuntime so ptRT.MetaAt(i) stays aligned and
+// parses the synthetic override entries' Body.
+func applyLoreOverrides(src []model.LoreEntry, before, after *string) []model.LoreEntry {
+	out := make([]model.LoreEntry, 0, len(src)+2)
+	for _, e := range src {
+		pt := prompt.ParsePT(e.Title, e.Content)
+		if pt.Render || pt.Initial || pt.OnlyPreload || pt.Preprocess || pt.DontActivate {
+			out = append(out, e)
+			continue
+		}
+		constant := e.Constant || pt.Activate
+		if !constant {
+			out = append(out, e)
+			continue
+		}
+		zone := e.Zone
+		if pt.Activate && zone == "search" {
+			if e.Position == 0 || e.Position == 1 {
+				zone = "prefix"
+			} else {
+				zone = "tail"
+			}
+		}
+		isBefore := zone == "prefix" && e.Position != 1
+		isAfter := (zone == "prefix" && e.Position == 1) || zone == "tail"
+		if (before != nil && isBefore) || (after != nil && isAfter) {
+			continue
+		}
+		out = append(out, e)
 	}
-	return target, llm.Request{Messages: msgs}, nil
+	if before != nil && strings.TrimSpace(*before) != "" {
+		out = append(out, model.LoreEntry{
+			Title:    "override_world_info_before",
+			Zone:     "prefix",
+			Position: 0,
+			Constant: true,
+			Enabled:  true,
+			Order:    0,
+			Content:  *before,
+		})
+	}
+	if after != nil && strings.TrimSpace(*after) != "" {
+		out = append(out, model.LoreEntry{
+			Title:    "override_world_info_after",
+			Zone:     "prefix",
+			Position: 1,
+			Constant: true,
+			Enabled:  true,
+			Order:    0,
+			Content:  *after,
+		})
+	}
+	return out
 }
 
 func (s *Service) loadTurnContextWithoutProfile(ctx context.Context, chatID uint64) (*turnContext, error) {
@@ -609,20 +780,49 @@ func (s *Service) prepareRawModeRequest(
 	chatID uint64,
 	req GenerateRequest,
 	useCustomModel bool,
-	profileRef string,
+	proxyPreset string,
+	presetName string,
 ) (*llm.Target, llm.Request, error) {
 	ch, err := s.store.GetChat(ctx, chatID)
 	if err != nil {
 		return nil, llm.Request{}, fmt.Errorf("load chat: %w", err)
 	}
 
+	if len(req.OrderedPrompts) > 0 {
+		// Allow raw callers using ordered_prompts with only literal message objects.
+		for _, raw := range req.OrderedPrompts {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 && trimmed[0] == '"' {
+				return s.prepareGenerateModeRequest(ctx, chatID, req, useCustomModel, proxyPreset, presetName)
+			}
+		}
+	}
+
 	var target *llm.Target
-	if profileRef != "" {
-		prof, pErr := s.resolveProfileByName(ctx, profileRef)
+	if proxyPreset != "" {
+		prof, pErr := s.resolveProfileByName(ctx, proxyPreset)
 		if pErr != nil {
 			return nil, llm.Request{}, pErr
 		}
 		target = prof.Target
+	} else if presetName != "" && presetName != "in_use" {
+		if _, pErr := s.store.FindWritingPresetByName(ctx, presetName); pErr == nil {
+			if !useCustomModel {
+				mainRes, _, rErr := s.resolveProfiles(ctx, ch)
+				if rErr != nil {
+					return nil, llm.Request{}, rErr
+				}
+				target = mainRes.Target
+			}
+		} else if errors.Is(pErr, gorm.ErrRecordNotFound) {
+			prof, prErr := s.resolveProfileByName(ctx, presetName)
+			if prErr != nil {
+				return nil, llm.Request{}, prErr
+			}
+			target = prof.Target
+		} else {
+			return nil, llm.Request{}, fmt.Errorf("find writing preset %q: %w", presetName, pErr)
+		}
 	} else if !useCustomModel {
 		mainRes, _, pErr := s.resolveProfiles(ctx, ch)
 		if pErr != nil {
@@ -632,19 +832,7 @@ func (s *Service) prepareRawModeRequest(
 	}
 
 	if len(req.OrderedPrompts) > 0 {
-		// Allow raw callers using ordered_prompts with only literal message objects.
 		msgs := make([]llm.Message, 0, len(req.OrderedPrompts)+1)
-		var needsContext bool
-		for _, raw := range req.OrderedPrompts {
-			trimmed := bytes.TrimSpace(raw)
-			if len(trimmed) > 0 && trimmed[0] == '"' {
-				needsContext = true
-				break
-			}
-		}
-		if needsContext {
-			return s.prepareGenerateModeRequest(ctx, chatID, req, useCustomModel, profileRef)
-		}
 		for _, raw := range req.OrderedPrompts {
 			var pm PromptMessage
 			if err := json.Unmarshal(raw, &pm); err != nil {
@@ -802,6 +990,7 @@ func assembleOrderedPrompts(
 		})
 	}
 
+	hasUserInputPlaceholder := false
 	for _, raw := range entries {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 {
@@ -834,6 +1023,7 @@ func assembleOrderedPrompts(
 				}
 				msgs = append(msgs, hist...)
 			case "user_input":
+				hasUserInputPlaceholder = true
 				if strings.TrimSpace(req.UserInput) != "" {
 					msgs = append(msgs, llm.Message{
 						Role:  "user",
@@ -857,6 +1047,13 @@ func assembleOrderedPrompts(
 		msgs = append(msgs, llm.Message{
 			Role:  role,
 			Parts: []llm.Part{{Text: pm.Content}},
+		})
+	}
+
+	if !hasUserInputPlaceholder && strings.TrimSpace(req.UserInput) != "" {
+		msgs = append(msgs, llm.Message{
+			Role:  "user",
+			Parts: []llm.Part{{Text: req.UserInput}},
 		})
 	}
 
@@ -965,28 +1162,6 @@ func resolveCompatLoreBuckets(
 	return strings.Join(beforeParts, "\n\n"), strings.Join(afterParts, "\n\n")
 }
 
-func truncateConversationMessages(msgs []llm.Message, maxChatHistory int) []llm.Message {
-	if maxChatHistory <= 0 {
-		return msgs
-	}
-	var sysMsgs []llm.Message
-	var convMsgs []llm.Message
-	for _, m := range msgs {
-		if m.Role == "system" {
-			sysMsgs = append(sysMsgs, m)
-		} else {
-			convMsgs = append(convMsgs, m)
-		}
-	}
-	if len(convMsgs) <= maxChatHistory {
-		return msgs
-	}
-	out := make([]llm.Message, 0, len(sysMsgs)+maxChatHistory)
-	out = append(out, sysMsgs...)
-	out = append(out, convMsgs[len(convMsgs)-maxChatHistory:]...)
-	return out
-}
-
 // applyGenerateInjects inserts single-shot, uncached inject messages into msgs.
 // Supported positions: "before_prompt", "in_chat" (default, positioned by depth from end), "none" (ignored).
 func applyGenerateInjects(msgs []llm.Message, injects []GenerateInject) []llm.Message {
@@ -1001,6 +1176,11 @@ func applyGenerateInjects(msgs []llm.Message, injects []GenerateInject) []llm.Me
 	}
 	var beforePrompt []indexedInject
 	var inChat []indexedInject
+
+	minInChatIdx := 0
+	for minInChatIdx < len(msgs) && msgs[minInChatIdx].Role == "system" {
+		minInChatIdx++
+	}
 
 	for seq, inj := range injects {
 		role := strings.TrimSpace(inj.Role)
@@ -1027,8 +1207,8 @@ func applyGenerateInjects(msgs []llm.Message, injects []GenerateInject) []llm.Me
 				depth = 0
 			}
 			insertIdx := len(msgs) - depth
-			if insertIdx < 0 {
-				insertIdx = 0
+			if insertIdx < minInChatIdx {
+				insertIdx = minInChatIdx
 			}
 			inChat = append(inChat, indexedInject{
 				idx:   insertIdx,
@@ -1166,7 +1346,7 @@ func convertGenerateTools(in []GenerateTool, toolChoice string) ([]llm.Tool, str
 	return tools, strings.TrimSpace(toolChoice), nil
 }
 
-func samplingFromCustomAPI(cfg llm.CustomAPIConfig) *llm.SamplingOverrides {
+func mergeGenerateSampling(cfg llm.CustomAPIConfig, req GenerateRequest) *llm.SamplingOverrides {
 	s := &llm.SamplingOverrides{
 		Temperature: cfg.Temperature,
 		TopP:        cfg.TopP,
@@ -1175,10 +1355,42 @@ func samplingFromCustomAPI(cfg llm.CustomAPIConfig) *llm.SamplingOverrides {
 		mt := cfg.MaxTokens
 		s.MaxTokens = &mt
 	}
-	if s.Temperature == nil && s.TopP == nil && s.MaxTokens == nil {
+	if req.Temperature != nil {
+		t := *req.Temperature
+		s.Temperature = &t
+	}
+	if req.TopP != nil {
+		p := *req.TopP
+		s.TopP = &p
+	}
+	if req.MaxTokens != nil && *req.MaxTokens > 0 {
+		mt := *req.MaxTokens
+		s.MaxTokens = &mt
+	}
+	if len(req.Stop) > 0 {
+		s.StopSequences = slices.Clone(req.Stop)
+	}
+	if s.Temperature == nil && s.TopP == nil && s.MaxTokens == nil && len(s.StopSequences) == 0 {
 		return nil
 	}
 	return s
+}
+
+func applyTargetAndSamplingOverrides(target *llm.Target, req GenerateRequest) (*llm.Target, *llm.SamplingOverrides) {
+	var cfg llm.CustomAPIConfig
+	if req.CustomAPI != nil {
+		cfg = *req.CustomAPI
+	}
+	modelOverride := strings.TrimSpace(req.Model)
+	if modelOverride == "" {
+		modelOverride = strings.TrimSpace(cfg.Model)
+	}
+	if modelOverride != "" && target != nil {
+		tCopy := *target
+		tCopy.Model = modelOverride
+		target = &tCopy
+	}
+	return target, mergeGenerateSampling(cfg, req)
 }
 
 var (

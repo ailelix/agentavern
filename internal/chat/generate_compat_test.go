@@ -730,3 +730,255 @@ func TestOnCommittedMVUPendingAndSkipStateExtract(t *testing.T) {
 		t.Fatalf("did not expect pending status for tag inside <think>, got extra=%s", gotMsg2.Extra)
 	}
 }
+
+func TestGenerateCompatPreserveSystemOrderAndAssemblyFixes(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := setupChatTest(t)
+
+	lb := &model.Lorebook{Name: "FixBook"}
+	entries := []model.LoreEntry{
+		{Title: "PrefixConst", Zone: "prefix", Constant: true, Enabled: true, Order: 1, Content: "ORIG_PREFIX_LORE"},
+		{Title: "TailConst", Zone: "tail", Constant: true, Enabled: true, Order: 2, Content: "ORIG_TAIL_LORE"},
+		{Title: "KwHit", Zone: "search", Keys: []string{"dragon_egg"}, Enabled: true, Order: 3, Content: "DRAGON_LORE_CONTENT"},
+	}
+	if err := st.CreateLorebook(ctx, lb, entries); err != nil {
+		t.Fatalf("CreateLorebook: %v", err)
+	}
+	presetA := &model.Preset{Name: "WritingPresetA", Kind: "writing"}
+	if err := st.CreatePreset(ctx, presetA, []model.PresetEntry{
+		{Identifier: "main", Name: "Main", Content: "PRESET_A_MARKER", Enabled: true, Order: 1, Zone: "before", OriginalRole: "system"},
+		{Identifier: "worldInfoBefore", Name: "WI Before", Marker: true, Enabled: true, Order: 2, Zone: "before"},
+		{Identifier: "personaDescription", Name: "Persona", Marker: true, Enabled: true, Order: 3, Zone: "before"},
+		{Identifier: "charDescription", Name: "Char Desc", Marker: true, Enabled: true, Order: 4, Zone: "before"},
+		{Identifier: "charPersonality", Name: "Char Pers", Marker: true, Enabled: true, Order: 5, Zone: "before"},
+		{Identifier: "scenario", Name: "Scenario", Marker: true, Enabled: true, Order: 6, Zone: "before"},
+		{Identifier: "worldInfoAfter", Name: "WI After", Marker: true, Enabled: true, Order: 7, Zone: "before"},
+		{Identifier: "dialogueExamples", Name: "Examples", Marker: true, Enabled: true, Order: 8, Zone: "before"},
+	}, nil); err != nil {
+		t.Fatalf("CreatePreset: %v", err)
+	}
+
+	ch := &model.Character{
+		Name:        "Aria",
+		Description: "ORIG_CHAR_DESC",
+		Personality: "ORIG_CHAR_PERS",
+		Scenario:    "ORIG_SCENARIO",
+		MesExample:  "ORIG_EXAMPLES",
+		FirstMes:    "GREETING_0",
+		LorebookID:  &lb.ID,
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	persona := &model.Persona{Name: "Robin", Description: "ORIG_PERSONA"}
+	if err := st.CreatePersona(ctx, persona); err != nil {
+		t.Fatalf("CreatePersona: %v", err)
+	}
+	chatObj, err := svc.CreateChat(ctx, ch.ID, &persona.ID, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	u1 := &model.Message{ChatID: chatObj.ID, ParentID: chatObj.CurrentLeafID, Role: "user", Content: "HIST_U1", Status: "committed"}
+	if err := st.AppendMessage(ctx, u1); err != nil {
+		t.Fatalf("AppendMessage u1: %v", err)
+	}
+	a1 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: "HIST_A1", Status: "committed"}
+	if err := st.AppendMessage(ctx, a1); err != nil {
+		t.Fatalf("AppendMessage a1: %v", err)
+	}
+
+	var gotTarget *llm.Target
+	var gotReq llm.Request
+	svc.SetRunFunc(fakeGenerateRunner(&gotTarget, &gotReq, "ok"))
+
+	// 1. ordered_prompts without "user_input" still appends UserInput; trailing system stays in place;
+	// PreserveSystemOrder is true; deep in_chat inject clamps after leading system messages.
+	_, err = svc.Generate(ctx, chatObj.ID, GenerateRequest{
+		Mode:      "generate",
+		UserInput: "UNDECLARED_USER_INPUT",
+		OrderedPrompts: []json.RawMessage{
+			json.RawMessage(`"char_description"`),
+			json.RawMessage(`"chat_history"`),
+			json.RawMessage(`{"role":"system","content":"TRAILING_SYS"}`),
+		},
+		Injects: []GenerateInject{
+			{Role: "system", Content: "DEEP_CLAMPED", Position: "in_chat", Depth: 99, Order: 1},
+			{Role: "system", Content: "DEPTH_ZERO", Position: "in_chat", Depth: 0, Order: 1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Generate ordered_prompts: %v", err)
+	}
+	if !gotReq.PreserveSystemOrder {
+		t.Fatal("expected PreserveSystemOrder=true for compat generate")
+	}
+	var gotOrder []string
+	for _, m := range gotReq.Messages {
+		gotOrder = append(gotOrder, m.Role+":"+m.Parts[0].Text)
+	}
+	wantOrder := []string{
+		"system:ORIG_CHAR_DESC",
+		"system:DEEP_CLAMPED",
+		"assistant:GREETING_0",
+		"user:HIST_U1",
+		"assistant:HIST_A1",
+		"system:TRAILING_SYS",
+		"user:UNDECLARED_USER_INPUT",
+		"system:DEPTH_ZERO",
+	}
+	if !reflect.DeepEqual(gotOrder, wantOrder) {
+		t.Fatalf("ordered messages mismatch:\n got=%#v\nwant=%#v", gotOrder, wantOrder)
+	}
+
+	// 2. max_chat_history: 1 with keyword hits preserves user_input and kwStep (never drops user_input).
+	_, err = svc.Generate(ctx, chatObj.ID, GenerateRequest{
+		Mode:           "generate",
+		UserInput:      "Look at the dragon_egg",
+		MaxChatHistory: 1,
+	})
+	if err != nil {
+		t.Fatalf("Generate max_chat_history=1: %v", err)
+	}
+	_, allText := flattenRequestText(gotReq)
+	if !strings.Contains(allText, "Look at the dragon_egg") {
+		t.Fatalf("expected user_input preserved with max_chat_history=1, got:\n%s", allText)
+	}
+	if !strings.Contains(allText, "DRAGON_LORE_CONTENT") {
+		t.Fatalf("expected keyword lore step preserved with max_chat_history=1, got:\n%s", allText)
+	}
+	if strings.Contains(allText, "GREETING_0") || strings.Contains(allText, "HIST_U1") {
+		t.Fatalf("expected older history truncated with max_chat_history=1, got:\n%s", allText)
+	}
+	if !strings.Contains(allText, "HIST_A1") {
+		t.Fatalf("expected last history turn HIST_A1 kept with max_chat_history=1, got:\n%s", allText)
+	}
+
+	// 3. overrides without ordered_prompts still runs prompt.Build (keeps preset entries) and applies overrides.
+	ovDesc := "OV_CHAR_DESC_ONLY"
+	ovPers := "OV_CHAR_PERS_ONLY"
+	ovScen := "OV_SCEN_ONLY"
+	ovPersona := "OV_PERSONA_ONLY"
+	ovWIB := "OV_WI_BEFORE_ONLY"
+	ovWIA := "OV_WI_AFTER_ONLY"
+	ovEx := "OV_EXAMPLES_ONLY"
+	_, err = svc.Generate(ctx, chatObj.ID, GenerateRequest{
+		Mode:       "generate",
+		PresetName: "WritingPresetA",
+		UserInput:  "Test overrides with dragon_egg",
+		Overrides: &GenerateOverrides{
+			CharDescription:    &ovDesc,
+			CharPersonality:    &ovPers,
+			Scenario:           &ovScen,
+			PersonaDescription: &ovPersona,
+			WorldInfoBefore:    &ovWIB,
+			WorldInfoAfter:     &ovWIA,
+			DialogueExamples:   &ovEx,
+			ChatHistory: &GenerateChatHistoryOverride{
+				Prompts: []PromptMessage{{Role: "user", Content: "OV_HIST_TURN"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Generate overrides+preset_name: %v", err)
+	}
+	if gotTarget == nil || gotTarget.Model != "gpt-test" {
+		t.Fatalf("expected writing preset_name to preserve default chat target gpt-test, got %+v", gotTarget)
+	}
+	_, ovAll := flattenRequestText(gotReq)
+	for _, want := range []string{"PRESET_A_MARKER", ovDesc, ovPers, ovScen, ovPersona, ovWIB, ovWIA, ovEx, "OV_HIST_TURN"} {
+		if !strings.Contains(ovAll, want) {
+			t.Fatalf("expected %q in prompt.Build output with overrides, got:\n%s", want, ovAll)
+		}
+	}
+	for _, unwanted := range []string{"ORIG_CHAR_DESC", "ORIG_PREFIX_LORE", "ORIG_TAIL_LORE", "DRAGON_LORE_CONTENT", "HIST_U1"} {
+		if strings.Contains(ovAll, unwanted) {
+			t.Fatalf("did not expect %q after override, got:\n%s", unwanted, ovAll)
+		}
+	}
+}
+
+func TestGenerateCompatPresetProfileAndSamplingOverrides(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	profs, err := st.ListProfiles(ctx)
+	if err != nil || len(profs) == 0 {
+		t.Fatalf("ListProfiles: %v", err)
+	}
+	altProf := &model.ModelProfile{
+		Name:       "ProxyAlt",
+		ProviderID: profs[0].ProviderID,
+		ModelID:    "alt-base-model",
+	}
+	if err := st.CreateProfile(ctx, altProf); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	var gotTarget *llm.Target
+	var gotReq llm.Request
+	svc.SetRunFunc(fakeGenerateRunner(&gotTarget, &gotReq, "ok"))
+
+	// 1. Default target with top-level model/sampling/stop overrides.
+	temp := 0.3
+	topP := 0.85
+	maxTok := 256
+	_, err = svc.Generate(ctx, chatObj.ID, GenerateRequest{
+		Mode:        "raw",
+		UserInput:   "hi",
+		Model:       "override-model",
+		Temperature: &temp,
+		TopP:        &topP,
+		MaxTokens:   &maxTok,
+		Stop:        []string{"END"},
+	})
+	if err != nil {
+		t.Fatalf("Generate default overrides: %v", err)
+	}
+	if gotTarget == nil || gotTarget.Model != "override-model" {
+		t.Fatalf("gotTarget.Model = %+v, want override-model", gotTarget)
+	}
+	if gotReq.Sampling == nil || *gotReq.Sampling.Temperature != 0.3 || *gotReq.Sampling.TopP != 0.85 || *gotReq.Sampling.MaxTokens != 256 || !reflect.DeepEqual(gotReq.Sampling.StopSequences, []string{"END"}) {
+		t.Fatalf("unexpected sampling overrides: %+v", gotReq.Sampling)
+	}
+
+	// 2. custom_api.proxy_preset resolves profile and applies custom_api sampling/model overrides.
+	pTemp := 0.55
+	pTopP := 0.9
+	_, err = svc.Generate(ctx, chatObj.ID, GenerateRequest{
+		Mode:      "raw",
+		UserInput: "proxy",
+		CustomAPI: &llm.CustomAPIConfig{
+			ProxyPreset: "ProxyAlt",
+			Model:       "proxy-override-model",
+			Temperature: &pTemp,
+			TopP:        &pTopP,
+			MaxTokens:   128,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Generate proxy_preset: %v", err)
+	}
+	if gotTarget == nil || gotTarget.Model != "proxy-override-model" {
+		t.Fatalf("gotTarget.Model = %+v, want proxy-override-model", gotTarget)
+	}
+	if gotReq.Sampling == nil || *gotReq.Sampling.Temperature != 0.55 || *gotReq.Sampling.TopP != 0.9 || *gotReq.Sampling.MaxTokens != 128 {
+		t.Fatalf("unexpected proxy sampling: %+v", gotReq.Sampling)
+	}
+
+	// 3. preset_name falls back to ModelProfile name when no writing preset matches.
+	_, err = svc.Generate(ctx, chatObj.ID, GenerateRequest{
+		Mode:       "raw",
+		UserInput:  "fallback",
+		PresetName: "ProxyAlt",
+	})
+	if err != nil {
+		t.Fatalf("Generate preset_name profile fallback: %v", err)
+	}
+	if gotTarget == nil || gotTarget.Model != "alt-base-model" {
+		t.Fatalf("expected fallback to ProxyAlt profile model alt-base-model, got %+v", gotTarget)
+	}
+}

@@ -553,13 +553,21 @@ func (s *Server) scheduleCompactionIfNeeded(ctx context.Context, chatID uint64) 
 	}
 }
 
+const maxGenerateRequestBytes = 20 << 20 // 20 MiB
+
 func (s *Server) generateChatText(c *gin.Context) {
 	chatID, ok := parseUintParam(c, "id")
 	if !ok {
 		return
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxGenerateRequestBytes)
 	var req chat.GenerateRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeErr(c, http.StatusRequestEntityTooLarge, CodeBadRequest, "请求体过大，超过 20 MiB 限制")
+			return
+		}
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "请求参数格式错误")
 		return
 	}
@@ -570,7 +578,8 @@ func (s *Server) generateChatText(c *gin.Context) {
 
 	var customSecrets []string
 	if req.CustomAPI != nil {
-		customSecrets = req.CustomAPI.SecretValues()
+		customSecrets = append(customSecrets, req.CustomAPI.SecretValues()...)
+		customSecrets = append(customSecrets, llm.URLSecrets(req.CustomAPI.APIURL)...)
 	}
 	sanitizeMsg := func(err error) string {
 		if err == nil {
@@ -582,18 +591,23 @@ func (s *Server) generateChatText(c *gin.Context) {
 		}
 		return msg
 	}
-	writeGenerateErr := func(err error) {
-		if errors.Is(err, chat.ErrInvalidGenerateRequest) || errors.Is(err, llm.ErrInvalidCustomAPI) || errors.Is(err, llm.ErrCustomAPIBlockedURL) {
+	writeGenerateErr := func(err error, nonStreamUpstream bool) {
+		switch {
+		case errors.Is(err, chat.ErrInvalidGenerateRequest), errors.Is(err, llm.ErrInvalidCustomAPI), errors.Is(err, llm.ErrCustomAPIBlockedURL):
 			writeErr(c, http.StatusBadRequest, CodeBadRequest, sanitizeMsg(err))
-			return
+		case errors.Is(err, gorm.ErrRecordNotFound), errors.Is(err, chat.ErrNoProfile), errors.Is(err, chat.ErrBusy):
+			s.mapAndWriteErr(c, err)
+		case nonStreamUpstream:
+			writeErr(c, http.StatusBadGateway, "upstream_error", sanitizeMsg(err))
+		default:
+			s.mapAndWriteErr(c, err)
 		}
-		s.mapAndWriteErr(c, err)
 	}
 
 	if req.Stream {
 		evCh, err := s.chat.GenerateStream(c.Request.Context(), chatID, req)
 		if err != nil {
-			writeGenerateErr(err)
+			writeGenerateErr(err, false)
 			return
 		}
 
@@ -665,7 +679,7 @@ func (s *Server) generateChatText(c *gin.Context) {
 
 	res, err := s.chat.GenerateWithResult(c.Request.Context(), chatID, req)
 	if err != nil {
-		writeGenerateErr(err)
+		writeGenerateErr(err, true)
 		return
 	}
 	c.JSON(http.StatusOK, res)

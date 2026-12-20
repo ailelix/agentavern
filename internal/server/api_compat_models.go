@@ -27,7 +27,8 @@ func (s *Server) listCompatModels(c *gin.Context) {
 
 	models, err := llm.FetchCustomModelList(c.Request.Context(), req.APIURL, req.Key)
 	if err != nil {
-		msg := llm.SanitizeString(err.Error(), req.Key)
+		secrets := append([]string{req.Key}, llm.URLSecrets(req.APIURL)...)
+		msg := llm.SanitizeString(err.Error(), secrets...)
 		if errors.Is(err, llm.ErrInvalidCustomAPI) || errors.Is(err, llm.ErrCustomAPIBlockedURL) {
 			writeErr(c, http.StatusBadRequest, CodeBadRequest, msg)
 			return
