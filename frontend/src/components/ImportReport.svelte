@@ -30,6 +30,7 @@
 				zodStatus ||
 				report.warnings?.length ||
 				report.mvu ||
+				report.era ||
 				report.prompt_template?.features?.length ||
 				report.prompt_template?.hidden_render_count ||
 				report.unsupported_macros?.length ||
@@ -93,6 +94,31 @@
 				{/if}
 				{#if report.mvu.bundle_scripts?.length}
 					<li><span>{t('report.mvuBundle')}：</span>{report.mvu.bundle_scripts.join('、')}</li>
+				{/if}
+			</ul>
+		</section>
+	{/if}
+
+	{#if report.era}
+		<section class="sec">
+			<h4>{t('report.era')}</h4>
+			<ul class="kv-list">
+				{#if report.era.signals?.length}
+					<li><span>{t('report.eraSignals')}：</span>{report.era.signals.join('、')}</li>
+				{/if}
+				{#if report.era.output_format_entries?.length}
+					<li>
+						<span>{t('report.eraOutputFormat')}：</span>{report.era.output_format_entries.join('、')}
+					</li>
+				{/if}
+				{#if report.era.disabled_entries?.length}
+					<li><span>{t('report.eraDisabled')}：</span>{report.era.disabled_entries.join('、')}</li>
+				{/if}
+				{#if report.era.bundle_scripts?.length}
+					<li><span>{t('report.eraBundle')}：</span>{report.era.bundle_scripts.join('、')}</li>
+				{/if}
+				{#if report.era.unsupported?.length}
+					<li><span>{t('report.eraUnsupported')}：</span>{report.era.unsupported.join('、')}</li>
 				{/if}
 			</ul>
 		</section>

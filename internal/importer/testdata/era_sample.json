@@ -1,0 +1,89 @@
+{
+  "spec": "chara_card_v2",
+  "spec_version": "2.0",
+  "data": {
+    "name": "ERA 测试",
+    "description": "一张用于测试 ERA 变量框架导入与运行的干净样本角色卡。",
+    "personality": "冷静、清晰、配合测试。",
+    "scenario": "冒险者公会接待室。",
+    "first_mes": "欢迎来到冒险者公会。\n<VariableInsert>\n{\n  \"player\": { \"hp\": 100, \"max_hp\": 100, \"gold\": 10 },\n  \"guild\": { \"$template\": { \"rank\": \"Rookie\", \"contribution\": 0 } },\n  \"world\": { \"day\": 1, \"$meta\": { \"updatable\": false } }\n}\n</VariableInsert>\n<StatusPlaceHolderImpl/>",
+    "alternate_greetings": [
+      "你在旅店休整完毕，带着更多盘缠出发。\n<VariableInsert>\n{\n  \"player\": { \"hp\": 100, \"max_hp\": 100, \"gold\": 50 },\n  \"guild\": { \"$template\": { \"rank\": \"Rookie\", \"contribution\": 0 } },\n  \"world\": { \"day\": 1, \"$meta\": { \"updatable\": false } }\n}\n</VariableInsert>\n<StatusPlaceHolderImpl/>"
+    ],
+    "mes_example": "",
+    "creator_notes": "Clean synthetic ERA sample card for tests.",
+    "system_prompt": "",
+    "post_history_instructions": "",
+    "tags": ["test", "era"],
+    "creator": "AgenTavern",
+    "character_version": "1.0.0",
+    "character_book": {
+      "name": "ERA 测试世界书",
+      "entries": [
+        {
+          "id": 1,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "ERA 变量操作规则",
+          "content": "每次回复末尾必须按格式输出 <VariableEdit> 指令块来更新变量。",
+          "constant": true,
+          "selective": false,
+          "insertion_order": 10,
+          "enabled": true,
+          "position": "after_char"
+        },
+        {
+          "id": 2,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "[era_update]更新规则",
+          "content": "分步更新规则说明。",
+          "constant": true,
+          "selective": false,
+          "insertion_order": 20,
+          "enabled": true,
+          "position": "after_char"
+        },
+        {
+          "id": 3,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "状态说明",
+          "content": "当前体力 {{ERA:player.hp}}",
+          "constant": true,
+          "selective": false,
+          "insertion_order": 30,
+          "enabled": true,
+          "position": "before_char"
+        }
+      ]
+    },
+    "extensions": {
+      "regex_scripts": [
+        {
+          "id": "era-status-bar",
+          "scriptName": "ERA 状态栏",
+          "findRegex": "/<StatusPlaceHolderImpl\\/>/g",
+          "replaceString": "```html\n<div id=\"status\">加载中…</div>\n<script>\nfunction render(stat) {\n  var p = (stat && stat.player) || {};\n  var el = document.getElementById('status');\n  if (el) el.textContent = (p.hp ?? '?') + ' / ' + (p.max_hp ?? '?') + ' | Gold: ' + (p.gold ?? '?');\n}\nasync function refresh() {\n  try {\n    if (typeof Era === 'undefined') return;\n    var res = typeof Era.getVarsAt === 'function' && typeof getCurrentMessageId === 'function'\n      ? await Era.getVarsAt(getCurrentMessageId())\n      : Era.getCurrentVars();\n    render(res && res.stat);\n  } catch (e) {}\n}\nif (typeof eventOn === 'function') {\n  eventOn('era:writeDone', function () { refresh(); });\n}\nrefresh();\n</script>\n```",
+          "trimStrings": [],
+          "placement": [2],
+          "disabled": false,
+          "markdownOnly": true,
+          "promptOnly": false,
+          "runOnEdit": false,
+          "substituteRegex": 0
+        }
+      ],
+      "tavern_helper": {
+        "scripts": [
+          {
+            "id": "era-heron-bundle",
+            "name": "ERA-Heron",
+            "content": "import 'https://testingcf.jsdelivr.net/gh/Bailuci/ERA-Heron@v2.0.14/artifact/bundle.js';",
+            "enabled": true
+          }
+        ]
+      }
+    }
+  }
+}

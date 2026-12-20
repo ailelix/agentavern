@@ -241,6 +241,27 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 	mvuRes := processCardMVU(card, loreEntries, regexModels)
 	rb.addWarnings(mvuRes.Warnings...)
 	rb.report.MVU = mvuRes.MVUReport
+
+	// ERA detection and conversion (skipped when MVU signals are also present).
+	if mvuRes.MVUReport != nil {
+		if len(detectERASignals(card, loreEntries, mvuRes.CardScripts)) > 0 {
+			rb.addWarning("同时检测到 MVU 和 ERA，按 MVU 处理")
+		}
+	} else {
+		eraRes := processCardERA(card, loreEntries, mvuRes.CardScripts, regexModels)
+		if eraRes.ERAReport != nil {
+			rb.addWarnings(eraRes.Warnings...)
+			rb.report.ERA = eraRes.ERAReport
+			mvuRes.CardScripts = eraRes.CardScripts
+			if eraRes.StateTemplate != nil {
+				mvuRes.StateTemplate = eraRes.StateTemplate
+			}
+			if eraRes.FooterWidget != "" {
+				mvuRes.FooterWidget = eraRes.FooterWidget
+			}
+		}
+	}
+
 	if len(mvuRes.CardScripts) > 0 {
 		rb.addWarning("角色卡包含自定义脚本，运行前端脚本存在同源权限风险")
 	}
@@ -250,7 +271,7 @@ func (im *Importer) importCard(ctx context.Context, filename string, data []byte
 	if mvuRes.MVUReport != nil {
 		initialMode = initialVarSkippedMVU
 	}
-	if ptTpl, ptWarns := processPTInitialVariables(loreEntries, mvuRes.MVUReport != nil); len(ptWarns) > 0 || ptTpl != nil {
+	if ptTpl, ptWarns := processPTInitialVariables(loreEntries, mvuRes.MVUReport != nil || rb.report.ERA != nil); len(ptWarns) > 0 || ptTpl != nil {
 		rb.addWarnings(ptWarns...)
 		if ptTpl != nil {
 			initialMode = initialVarConverted

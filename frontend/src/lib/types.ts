@@ -18,6 +18,14 @@ export interface MVUReport {
 	zod_applied?: boolean;
 }
 
+export interface ERAReport {
+	signals?: string[];
+	output_format_entries?: string[];
+	disabled_entries?: string[];
+	bundle_scripts?: string[];
+	unsupported?: string[];
+}
+
 export interface PTFeature {
 	feature: string;
 	handling: string; // 部分支持 | 已转换 | 仅识别（未转换） | 未支持 | 暂不显示
@@ -42,6 +50,7 @@ export interface ImportReport {
 	assistant_entries?: string[];
 	dropped_regex?: string[];
 	mvu?: MVUReport;
+	era?: ERAReport;
 	prompt_template?: PTReport;
 	fields?: Array<{ field: string; status: string; note?: string }>;
 }
@@ -67,6 +76,7 @@ export interface CardScriptSummary {
 	enabled: boolean;
 	is_mvu_bundle: boolean;
 	is_mvu_zod: boolean;
+	is_era_bundle: boolean;
 }
 
 export interface CardScriptFull extends CardScriptSummary {

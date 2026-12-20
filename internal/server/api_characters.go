@@ -34,6 +34,7 @@ type cardScriptSummary struct {
 	Enabled     bool   `json:"enabled"`
 	IsMVUBundle bool   `json:"is_mvu_bundle"`
 	IsMVUZod    bool   `json:"is_mvu_zod"`
+	IsERABundle bool   `json:"is_era_bundle"`
 }
 
 type stateTemplateSummary struct {
@@ -138,6 +139,7 @@ func (s *Server) buildCharacterDetail(ctx context.Context, ch *model.Character) 
 			Enabled:     sc.Enabled,
 			IsMVUBundle: sc.IsMVUBundle,
 			IsMVUZod:    sc.IsMVUZod,
+			IsERABundle: sc.IsERABundle,
 		}
 	}
 

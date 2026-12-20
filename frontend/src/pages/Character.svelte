@@ -32,6 +32,7 @@
 		if (!character) return '';
 		const parts: string[] = [];
 		if (character.report.mvu) parts.push(t('char.summaryMvu'));
+		if (character.report.era) parts.push(t('char.summaryEra'));
 		const lb = character.lorebook_id
 			? lorebooks.find((b) => b.id === character?.lorebook_id)
 			: null;

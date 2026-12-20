@@ -46,6 +46,7 @@ type ImportReport struct {
 	AssistantEntries  []string            `json:"assistant_entries,omitempty"`
 	DroppedRegex      []string            `json:"dropped_regex,omitempty"`
 	MVU               *MVUReport          `json:"mvu,omitempty"`
+	ERA               *ERAReport          `json:"era,omitempty"`
 	PromptTemplate    *PTReport           `json:"prompt_template,omitempty"`
 	Fields            []FieldImportStatus `json:"fields,omitempty"`
 }
@@ -73,6 +74,15 @@ type MVUReport struct {
 	ZodScripts          []string `json:"zod_scripts,omitempty"`
 	// ZodApplied is set once the browser-parsed exact schema has been stored.
 	ZodApplied bool `json:"zod_applied,omitempty"`
+}
+
+// ERAReport summarizes ERA / ERA-Heron signals and categorized entries/scripts found on a card.
+type ERAReport struct {
+	Signals             []string `json:"signals,omitempty"`
+	OutputFormatEntries []string `json:"output_format_entries,omitempty"` // disabled
+	DisabledEntries     []string `json:"disabled_entries,omitempty"`      // [era_update] / [era_plan] etc., disabled
+	BundleScripts       []string `json:"bundle_scripts,omitempty"`        // marked as not executed
+	Unsupported         []string `json:"unsupported,omitempty"`           // recognized but unsupported features
 }
 
 type Character struct {
@@ -241,6 +251,7 @@ type CardScript struct {
 	Raw         json.RawMessage `gorm:"serializer:json;type:text"`
 	IsMVUBundle bool
 	IsMVUZod    bool
+	IsERABundle bool
 }
 
 type StateTemplate struct {

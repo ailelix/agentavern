@@ -74,6 +74,12 @@ export const zhCN: Record<string, string> = {
 	'report.mvuOutputFormat': '输出格式条目（已禁用）',
 	'report.mvuZod': 'Zod 脚本',
 	'report.mvuBundle': 'MVU 脚本包（内置接管）',
+	'report.era': 'ERA',
+	'report.eraSignals': '信号',
+	'report.eraOutputFormat': '输出格式条目（已禁用）',
+	'report.eraDisabled': '已禁用条目',
+	'report.eraBundle': 'ERA 脚本包（内置接管）',
+	'report.eraUnsupported': '不支持的功能',
 	'report.pt': 'Prompt Template',
 	'report.ptHiddenRender': '楼层渲染条目暂不显示：{count} 条',
 	'report.macros': '不支持的宏',
@@ -128,6 +134,7 @@ export const zhCN: Record<string, string> = {
 	'char.startChat': '开始新聊天',
 	'char.startingChat': '创建中…',
 	'char.summaryMvu': 'MVU',
+	'char.summaryEra': 'ERA',
 	'char.summaryLore': '{count} 条世界书',
 	'char.summaryScripts': '{count} 个脚本',
 	'char.tabChats': '聊天',
@@ -175,6 +182,7 @@ export const zhCN: Record<string, string> = {
 	'char.colRange': '范围',
 	'char.colRule': '规则',
 	'char.mvuReport': 'MVU 转换报告',
+	'char.eraReport': 'ERA 转换报告',
 	'char.noStateTemplate': '此角色卡未包含状态模板。',
 
 	// 模型页

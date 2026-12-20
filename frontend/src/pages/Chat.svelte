@@ -608,7 +608,14 @@
 		allScriptsCount = charScripts.length + presetScripts.length;
 		const runnable: RunnableScript[] = [
 			...charScripts
-				.filter((sc) => sc.enabled && !sc.is_mvu_bundle && !sc.is_mvu_zod && sc.content.trim())
+				.filter(
+					(sc) =>
+						sc.enabled &&
+						!sc.is_mvu_bundle &&
+						!sc.is_mvu_zod &&
+						!sc.is_era_bundle &&
+						sc.content.trim()
+				)
 				.map((sc) => ({
 					id: String(sc.id),
 					name: sc.name,

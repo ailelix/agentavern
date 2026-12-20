@@ -122,6 +122,9 @@
 						{#if sc.is_mvu_zod}
 							<span class="badge">Zod</span>
 						{/if}
+						{#if sc.is_era_bundle}
+							<span class="badge">ERA</span>
+						{/if}
 						<Toggle checked={sc.enabled} onchange={() => toggleScript(sc)} />
 					</div>
 				{/each}
@@ -221,6 +224,44 @@
 					<li>
 						<span class="muted">{t('report.mvuBundle')}：</span>
 						{character.report.mvu.bundle_scripts.join('、')}
+					</li>
+				{/if}
+			</ul>
+		</section>
+	{/if}
+
+	{#if character.report.era}
+		<section class="sec">
+			<h3>{t('char.eraReport')}</h3>
+			<ul class="mvu-list">
+				{#if character.report.era.signals?.length}
+					<li>
+						<span class="muted">{t('report.eraSignals')}：</span>
+						{character.report.era.signals.join('、')}
+					</li>
+				{/if}
+				{#if character.report.era.output_format_entries?.length}
+					<li>
+						<span class="muted">{t('report.eraOutputFormat')}：</span>
+						{character.report.era.output_format_entries.join('、')}
+					</li>
+				{/if}
+				{#if character.report.era.disabled_entries?.length}
+					<li>
+						<span class="muted">{t('report.eraDisabled')}：</span>
+						{character.report.era.disabled_entries.join('、')}
+					</li>
+				{/if}
+				{#if character.report.era.bundle_scripts?.length}
+					<li>
+						<span class="muted">{t('report.eraBundle')}：</span>
+						{character.report.era.bundle_scripts.join('、')}
+					</li>
+				{/if}
+				{#if character.report.era.unsupported?.length}
+					<li>
+						<span class="muted">{t('report.eraUnsupported')}：</span>
+						{character.report.era.unsupported.join('、')}
 					</li>
 				{/if}
 			</ul>

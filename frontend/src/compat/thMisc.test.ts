@@ -99,7 +99,8 @@ function makeBootstrap(overrides: Partial<CompatBootstrapData> = {}): CompatBoot
 					enabled: true,
 					buttons: [{ name: 'Run', visible: true }],
 					is_mvu_bundle: false,
-					is_mvu_zod: false
+					is_mvu_zod: false,
+					is_era_bundle: false
 				}
 			],
 			preset: [
@@ -748,7 +749,7 @@ describe('Group 4: Scripts, MacroLike, and VariableSchema', () => {
 
 		fetchHandler = () => jsonResponse([]);
 		const ret = h.apis.replaceScriptTrees(
-			[{ id: 2, character_id: 10, name: 'Next', content: '', enabled: true, buttons: [], is_mvu_bundle: false, is_mvu_zod: false }],
+			[{ id: 2, character_id: 10, name: 'Next', content: '', enabled: true, buttons: [], is_mvu_bundle: false, is_mvu_zod: false, is_era_bundle: false }],
 			{ type: 'character' }
 		);
 		assert.equal(ret, undefined);

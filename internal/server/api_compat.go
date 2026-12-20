@@ -708,6 +708,7 @@ type cardScriptFullDTO struct {
 	Buttons     json.RawMessage `json:"buttons"`
 	IsMVUBundle bool            `json:"is_mvu_bundle"`
 	IsMVUZod    bool            `json:"is_mvu_zod"`
+	IsERABundle bool            `json:"is_era_bundle"`
 }
 
 func (s *Server) listCharacterScripts(c *gin.Context) {
@@ -756,6 +757,7 @@ func (s *Server) loadCardScriptDTOs(ctx context.Context, charID uint64) ([]cardS
 			Buttons:     buttons,
 			IsMVUBundle: sc.IsMVUBundle,
 			IsMVUZod:    sc.IsMVUZod,
+			IsERABundle: sc.IsERABundle,
 		}
 	}
 	return out, nil
@@ -769,6 +771,7 @@ type cardScriptInput struct {
 	Raw         json.RawMessage `json:"raw"`
 	IsMVUBundle bool            `json:"is_mvu_bundle"`
 	IsMVUZod    bool            `json:"is_mvu_zod"`
+	IsERABundle bool            `json:"is_era_bundle"`
 }
 
 func (s *Server) putCharacterScripts(c *gin.Context) {
@@ -818,6 +821,7 @@ func (s *Server) putCharacterScripts(c *gin.Context) {
 			Raw:         raw,
 			IsMVUBundle: in.IsMVUBundle,
 			IsMVUZod:    in.IsMVUZod,
+			IsERABundle: in.IsERABundle,
 		}
 	}
 
@@ -968,6 +972,7 @@ func (s *Server) patchCardScript(c *gin.Context) {
 		Enabled:     sc.Enabled,
 		IsMVUBundle: sc.IsMVUBundle,
 		IsMVUZod:    sc.IsMVUZod,
+		IsERABundle: sc.IsERABundle,
 	})
 }
 
