@@ -310,7 +310,7 @@ func expandReplacement(tpl string, m *regexp2.Match, trimmedMatch string, trims 
 
 // Select filters, orders (global -> preset -> character, then Order), and compiles matching scripts.
 // Only supported ST placements (0,1,2,3,5,6) are matched. Prompt-side rules with MinDepth > 0
-// are skipped to preserve ADR-0003 prefix/history cache stability.
+// or MaxDepth != nil are skipped to preserve ADR-0003 prefix/history cache stability.
 func Select(all []model.RegexScript, placement int, promptSide bool) []Regex {
 	if !IsSupportedPlacement(placement) {
 		return nil
@@ -327,7 +327,7 @@ func Select(all []model.RegexScript, placement int, promptSide bool) []Regex {
 			if !r.PromptOnly {
 				continue
 			}
-			if r.MinDepth != nil && *r.MinDepth > 0 {
+			if (r.MinDepth != nil && *r.MinDepth > 0) || r.MaxDepth != nil {
 				continue
 			}
 		} else {

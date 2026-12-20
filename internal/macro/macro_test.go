@@ -201,22 +201,24 @@ func TestLocalAndGlobalVars(t *testing.T) {
 	}
 
 	// Arithmetic: addvar, incvar, decvar.
+	// incvar/decvar mutate and output counters -> Volatile=true (ADR-0003).
 	res = eng.Eval("{{setvar::n::5}}{{addvar::n::3}}{{incvar::n}},{{decvar::n}},{{addvar::n::1.5}}{{getvar::n}}", EvalOptions{})
-	if res.Text != "9,8,9.5" || res.Volatile {
+	if res.Text != "9,8,9.5" || !res.Volatile {
 		t.Fatalf("numeric var ops failed: %+v", res)
 	}
+	// addvar on unset key reads external chat vars -> Volatile=true (ADR-0003).
 	res = eng.Eval("{{addvar::str::foo}}{{addvar::str::bar}}{{getvar::str}}", EvalOptions{})
-	if res.Text != "foobar" || res.Volatile {
+	if res.Text != "foobar" || !res.Volatile {
 		t.Fatalf("string addvar failed: %+v", res)
 	}
 	res = eng.Eval("{{incvar::fresh}},{{decvar::fresh2}}", EvalOptions{})
-	if res.Text != "1,-1" || res.Volatile {
+	if res.Text != "1,-1" || !res.Volatile {
 		t.Fatalf("fresh inc/dec failed: %+v", res)
 	}
 
-	// Global vars stay Volatile=false.
+	// Global vars MUST mark Volatile=true (ADR-0003).
 	res = eng.Eval("{{getglobalvar::preset_global}}|{{incglobalvar::nested.count}}|{{setglobalvar::gx::ok}}{{addglobalvar::gx::!}}{{getglobalvar::gx}}|{{decglobalvar::gnum}}", EvalOptions{})
-	if res.Text != "G0|11|ok!|-1" || res.Volatile {
+	if res.Text != "G0|11|ok!|-1" || !res.Volatile {
 		t.Fatalf("global var ops failed: %+v", res)
 	}
 
@@ -886,4 +888,108 @@ func TestNewDynamicBuiltinsAndVolatileFlags(t *testing.T) {
 	if r := localEng.Eval("{{setvar::k::new}}{{xbgetvar::k}}", EvalOptions{}); r.Text != "new" || !r.Volatile {
 		t.Errorf("xbgetvar local overlay got %+v", r)
 	}
+}
+
+func TestADR0003VarVolatility(t *testing.T) {
+	now := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	baseEnv := func() Env {
+		return Env{
+			Now: now,
+			Vars: Vars{
+				Chat:   map[string]any{"turn": "3", "chatKey": "c"},
+				Global: map[string]any{"mode": "hard", "gcount": "10"},
+			},
+		}
+	}
+
+	// Each of these macros must individually set Volatile=true.
+	volatileMacros := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"getglobalvar", "{{getglobalvar::mode}}", "hard"},
+		{"incglobalvar", "{{incglobalvar::gcount}}", "11"},
+		{"decglobalvar", "{{decglobalvar::gcount}}", "9"},
+		{"setglobalvar", "{{setglobalvar::gx::v}}", ""},
+		{"addglobalvar", "{{addglobalvar::gcount::2}}", ""},
+		{"flushglobalvar", "{{flushglobalvar::mode}}", ""},
+		{"incvar", "{{incvar::turn}}", "4"},
+		{"decvar", "{{decvar::turn}}", "2"},
+		{"incvar_fresh", "{{incvar::newc}}", "1"},
+		{"decvar_fresh", "{{decvar::newc}}", "-1"},
+		{"addvar_unset_reads_chat", "{{addvar::turn::5}}", ""},
+		{"flushvar", "{{flushvar::chatKey}}", ""},
+		{"getvar_external", "{{getvar::chatKey}}", "c"},
+	}
+	for _, tc := range volatileMacros {
+		t.Run(tc.name, func(t *testing.T) {
+			res := New(baseEnv()).Eval(tc.in, EvalOptions{})
+			if res.Text != tc.want || !res.Volatile {
+				t.Errorf("Eval(%q) = %+v, want text=%q volatile=true", tc.in, res, tc.want)
+			}
+		})
+	}
+
+	// Pure preset setvar -> getvar stays non-volatile across Eval calls.
+	t.Run("pure_preset_local_stays_static", func(t *testing.T) {
+		eng := New(baseEnv())
+		if r := eng.Eval("{{setvar::pov::first}}", EvalOptions{}); r.Text != "" || r.Volatile {
+			t.Fatalf("setvar static got %+v", r)
+		}
+		if r := eng.Eval("{{addvar::pov::_person}}", EvalOptions{}); r.Text != "" || r.Volatile {
+			t.Fatalf("addvar on clean local got %+v", r)
+		}
+		if r := eng.Eval("{{getvar::pov}}", EvalOptions{}); r.Text != "first_person" || r.Volatile {
+			t.Fatalf("getvar clean local got %+v", r)
+		}
+	})
+
+	// Local var written from a dynamic macro stays tainted across Eval calls; clean overwrite clears taint.
+	t.Run("tainted_local_propagates_and_clears", func(t *testing.T) {
+		eng := New(baseEnv())
+		if r := eng.Eval("{{setvar::t::{{time}}}}", EvalOptions{}); !r.Volatile {
+			t.Fatalf("dynamic setvar must be volatile: %+v", r)
+		}
+		if r := eng.Eval("{{getvar::t}}", EvalOptions{}); r.Text != "07:00" || !r.Volatile {
+			t.Fatalf("getvar of dynamically set local must be volatile: %+v", r)
+		}
+		if r := eng.Eval("{{addvar::t::!}}", EvalOptions{}); !r.Volatile {
+			t.Fatalf("addvar on tainted local must stay volatile: %+v", r)
+		}
+		if r := eng.Eval("{{getvar::t}}", EvalOptions{}); r.Text != "07:00!" || !r.Volatile {
+			t.Fatalf("getvar after tainted addvar must stay volatile: %+v", r)
+		}
+		if r := eng.Eval("{{setvar::t::static}}", EvalOptions{}); r.Volatile {
+			t.Fatalf("clean overwrite should be non-volatile: %+v", r)
+		}
+		if r := eng.Eval("{{getvar::t}}", EvalOptions{}); r.Text != "static" || r.Volatile {
+			t.Fatalf("getvar after clean overwrite should be non-volatile: %+v", r)
+		}
+	})
+
+	// Flushed local var read via getvar must be volatile.
+	t.Run("flushed_local_getvar_volatile", func(t *testing.T) {
+		eng := New(baseEnv())
+		if r := eng.Eval("{{setvar::tmp::val}}{{flushvar::tmp}}", EvalOptions{}); !r.Volatile {
+			t.Fatalf("flushvar must be volatile: %+v", r)
+		}
+		if r := eng.Eval("{{getvar::tmp}}", EvalOptions{}); r.Text != "" || !r.Volatile {
+			t.Fatalf("getvar of flushed local must be volatile: %+v", r)
+		}
+	})
+
+	// Local var mutated by incvar/decvar stays tainted for later getvar.
+	t.Run("incvar_taints_subsequent_getvar", func(t *testing.T) {
+		eng := New(baseEnv())
+		if r := eng.Eval("{{setvar::cnt::1}}", EvalOptions{}); r.Volatile {
+			t.Fatalf("clean setvar got %+v", r)
+		}
+		if r := eng.Eval("{{incvar::cnt}}", EvalOptions{}); r.Text != "2" || !r.Volatile {
+			t.Fatalf("incvar got %+v", r)
+		}
+		if r := eng.Eval("{{getvar::cnt}}", EvalOptions{}); r.Text != "2" || !r.Volatile {
+			t.Fatalf("getvar after incvar must be volatile: %+v", r)
+		}
+	})
 }

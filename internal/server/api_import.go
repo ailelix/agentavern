@@ -106,23 +106,44 @@ func (s *Server) getAsset(c *gin.Context) {
 	}
 	defer rc.Close()
 
-	ct := mime.TypeByExtension(path.Ext(rel))
-	var reader io.Reader = rc
-	if ct == "" {
-		buf := make([]byte, 512)
-		n, readErr := io.ReadFull(rc, buf)
-		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			s.mapAndWriteErr(c, readErr)
-			return
+	head := make([]byte, 512)
+	n, readErr := io.ReadFull(rc, head)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		s.mapAndWriteErr(c, readErr)
+		return
+	}
+	head = head[:n]
+	reader := io.MultiReader(bytes.NewReader(head), rc)
+
+	ct, allowInline := detectCompatContentType(rel, head)
+	if allowInline {
+		respMedia, _, err1 := mime.ParseMediaType(ct)
+		sniffMedia, _, err2 := mime.ParseMediaType(http.DetectContentType(head))
+		allowInline = err1 == nil && err2 == nil && strings.EqualFold(respMedia, sniffMedia)
+		if allowInline {
+			ct = strings.ToLower(respMedia)
 		}
-		ct = http.DetectContentType(buf[:n])
-		reader = io.MultiReader(bytes.NewReader(buf[:n]), rc)
 	}
 
-	c.Header("Content-Type", ct)
+	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	if isCardAssetPath(rel) || !allowInline {
+		c.Header("Content-Security-Policy", "sandbox")
+	}
+	if !allowInline {
+		ct = "application/octet-stream"
+		disp := mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(rel)})
+		c.Header("Content-Disposition", disp)
+	}
+	c.Header("Content-Type", ct)
 	c.Status(http.StatusOK)
 	_, _ = io.Copy(c.Writer, reader)
+}
+
+func isCardAssetPath(rel string) bool {
+	normalized := path.Clean("/" + strings.ReplaceAll(rel, `\`, "/"))
+	trimmed := strings.ToLower(strings.TrimPrefix(normalized, "/"))
+	return trimmed == "card_assets" || strings.HasPrefix(trimmed, "card_assets/")
 }
 
 func isForbiddenAssetPath(rel string) bool {

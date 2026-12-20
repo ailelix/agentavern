@@ -184,7 +184,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if !ok || key == "" {
 			return raw
 		}
-		c.engine.setLocal(key, val)
+		c.setLocalTracked(key, val, c.volatile)
 		return ""
 	case "getvar":
 		if !hasArg {
@@ -204,7 +204,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 			return raw
 		}
 		if ok {
-			c.engine.setLocal(key, val)
+			c.setLocalTracked(key, val, c.volatile)
 			return ""
 		}
 		return c.getLocalOrExternal(key)
@@ -216,7 +216,13 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if !ok || key == "" {
 			return raw
 		}
-		c.engine.setLocal(key, addVarValues(c.engine.getLocal(key), delta))
+		_, inLocal := c.engine.local[key]
+		// Reading an unset local falls back to external chat vars; preserve taint if already dirty or eval is volatile.
+		dirty := !inLocal || c.engine.localFlushed[key] || c.volatile
+		if dirty {
+			c.volatile = true
+		}
+		c.setLocalTracked(key, addVarValues(c.engine.getLocal(key), delta), dirty)
 		return ""
 	case "incvar":
 		if !hasArg {
@@ -226,8 +232,9 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
+		c.volatile = true
 		next := stepNumericVar(c.engine.getLocal(key), 1)
-		c.engine.setLocal(key, next)
+		c.setLocalTracked(key, next, true)
 		return next
 	case "decvar":
 		if !hasArg {
@@ -237,8 +244,9 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
+		c.volatile = true
 		next := stepNumericVar(c.engine.getLocal(key), -1)
-		c.engine.setLocal(key, next)
+		c.setLocalTracked(key, next, true)
 		return next
 	case "flushvar":
 		if !hasArg {
@@ -248,6 +256,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
+		c.volatile = true
 		c.engine.flushLocal(key)
 		return ""
 	case "deletevar":
@@ -284,6 +293,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if !ok || key == "" {
 			return raw
 		}
+		c.volatile = true
 		c.engine.setGlobal(key, val)
 		return ""
 	case "getglobalvar":
@@ -294,6 +304,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
+		c.volatile = true
 		return c.engine.getGlobal(key)
 	case "addglobalvar":
 		if !hasArg {
@@ -303,6 +314,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if !ok || key == "" {
 			return raw
 		}
+		c.volatile = true
 		cur := c.engine.getGlobal(key)
 		c.engine.setGlobal(key, addVarValues(cur, delta))
 		return ""
@@ -314,6 +326,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
+		c.volatile = true
 		next := stepNumericVar(c.engine.getGlobal(key), 1)
 		c.engine.setGlobal(key, next)
 		return next
@@ -325,6 +338,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
+		c.volatile = true
 		next := stepNumericVar(c.engine.getGlobal(key), -1)
 		c.engine.setGlobal(key, next)
 		return next
@@ -336,6 +350,7 @@ func (c *evalContext) evalTag(inner string, depth int) string {
 		if key == "" {
 			return raw
 		}
+		c.volatile = true
 		c.engine.flushGlobal(key)
 		return ""
 	case "deleteglobalvar":
@@ -622,11 +637,25 @@ func (c *evalContext) expandField(name, val string, hasArg bool, raw string, dep
 	return c.evalText(val, depth)
 }
 
+// setLocalTracked writes key into e.local. Because local is checked before localFlushed
+// everywhere, setting localFlushed[key] = true while key remains in local tracks ADR-0003
+// volatility taint without changing Engine's struct layout (clean overwrites clear it via setLocal).
+func (c *evalContext) setLocalTracked(key, val string, dirty bool) {
+	c.engine.setLocal(key, val)
+	if dirty {
+		c.engine.localFlushed[key] = true
+	}
+}
+
 func (c *evalContext) getLocalOrExternal(key string) string {
 	if val, ok := c.engine.local[key]; ok {
+		if c.engine.localFlushed[key] {
+			c.volatile = true
+		}
 		return val
 	}
 	if c.engine.localFlushed[key] {
+		c.volatile = true
 		return ""
 	}
 	c.volatile = true

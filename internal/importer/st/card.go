@@ -17,7 +17,10 @@ import (
 	"strings"
 )
 
-const msTimestampThreshold int64 = 1_000_000_000_000 // > 1e12 treated as milliseconds
+const (
+	msTimestampThreshold    int64 = 1_000_000_000_000 // > 1e12 treated as milliseconds
+	maxPNGChunkDecodedBytes int64 = 20 << 20          // 20 MiB cap for decompressed PNG iTXt chunk
+)
 
 var pngSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
@@ -131,7 +134,11 @@ func extractCardJSONFromPNG(data []byte) (rawJSON []byte, tag string, err error)
 				}
 			}
 		case "iTXt":
-			if k, v, ok := parsePNGITXt(payload); ok {
+			k, v, ok, err := parsePNGITXt(payload)
+			if err != nil {
+				return nil, "", err
+			}
+			if ok {
 				switch strings.ToLower(k) {
 				case "ccv3":
 					ccv3Payload = v
@@ -171,10 +178,10 @@ func parsePNGText(payload []byte) (keyword, text string, ok bool) {
 	return string(payload[:idx]), string(payload[idx+1:]), true
 }
 
-func parsePNGITXt(payload []byte) (keyword, text string, ok bool) {
+func parsePNGITXt(payload []byte) (keyword, text string, ok bool, err error) {
 	idx := bytes.IndexByte(payload, 0)
 	if idx < 0 || idx+3 > len(payload) {
-		return "", "", false
+		return "", "", false, nil
 	}
 	keyword = string(payload[:idx])
 	compFlag := payload[idx+1]
@@ -184,23 +191,26 @@ func parsePNGITXt(payload []byte) (keyword, text string, ok bool) {
 	for i := 0; i < 2; i++ {
 		n := bytes.IndexByte(rest, 0)
 		if n < 0 {
-			return "", "", false
+			return "", "", false, nil
 		}
 		rest = rest[n+1:]
 	}
 	if compFlag == 1 {
 		r, err := zlib.NewReader(bytes.NewReader(rest))
 		if err != nil {
-			return "", "", false
+			return "", "", false, nil
 		}
 		defer r.Close()
-		out, err := io.ReadAll(r)
+		out, err := io.ReadAll(io.LimitReader(r, maxPNGChunkDecodedBytes+1))
 		if err != nil {
-			return "", "", false
+			return "", "", false, nil
 		}
-		return keyword, string(out), true
+		if int64(len(out)) > maxPNGChunkDecodedBytes {
+			return "", "", false, fmt.Errorf("%w: PNG iTXt chunk %q exceeds %d bytes decompressed limit", ErrInvalidCard, keyword, maxPNGChunkDecodedBytes)
+		}
+		return keyword, string(out), true, nil
 	}
-	return keyword, string(rest), true
+	return keyword, string(rest), true, nil
 }
 
 func decodeBase64Flexible(s string) ([]byte, error) {

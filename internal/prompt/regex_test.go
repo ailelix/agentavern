@@ -142,6 +142,15 @@ func TestRegexSelectOrderMaxDepthAndSkipInvalid(t *testing.T) {
 			ReplaceString: "A",
 			Placement:     []int{1},
 			PromptOnly:    true,
+		},
+		{
+			Name:          "prompt_maxdepth_skipped",
+			Scope:         "global",
+			Order:         1,
+			FindRegex:     `/a/g`,
+			ReplaceString: "M",
+			Placement:     []int{1},
+			PromptOnly:    true,
 			MaxDepth:      intPtr(1),
 		},
 		{
@@ -181,16 +190,15 @@ func TestRegexSelectOrderMaxDepthAndSkipInvalid(t *testing.T) {
 		t.Fatalf("unexpected rule order: %v, %v, %v", promptRules[0].Name, promptRules[1].Name, promptRules[2].Name)
 	}
 
-	// At depth 0 and 1, global_rule (maxDepth=1) runs before preset_rule, turning 'a' -> 'A' -> 'X'.
+	// prompt_maxdepth_skipped must be excluded on promptSide to preserve ADR-0003.
 	if got := ApplyScripts(promptRules, "ab", 0, Macros{}); got != "XB" {
 		t.Fatalf("depth 0: got %q, want XB", got)
 	}
 	if got := ApplyScripts(promptRules, "ab", 1, Macros{}); got != "XB" {
 		t.Fatalf("depth 1: got %q, want XB", got)
 	}
-	// At depth 2, global_rule is skipped, so 'a' stays 'a'.
-	if got := ApplyScripts(promptRules, "ab", 2, Macros{}); got != "aB" {
-		t.Fatalf("depth 2: got %q, want aB", got)
+	if got := ApplyScripts(promptRules, "ab", 2, Macros{}); got != "XB" {
+		t.Fatalf("depth 2: got %q, want XB", got)
 	}
 
 	storageRules := Select(all, 1, false)
@@ -249,6 +257,34 @@ func TestRegexSelectPlacementsAndADR0003MinDepth(t *testing.T) {
 			MinDepth:      intPtr(1),
 		},
 		{
+			Name:          "prompt_maxdepth_zero_dropped",
+			Scope:         "global",
+			FindRegex:     `/w/g`,
+			ReplaceString: "W",
+			Placement:     supportedPlacements,
+			PromptOnly:    true,
+			MaxDepth:      intPtr(0),
+		},
+		{
+			Name:          "prompt_maxdepth_pos_dropped",
+			Scope:         "global",
+			FindRegex:     `/v/g`,
+			ReplaceString: "V",
+			Placement:     supportedPlacements,
+			PromptOnly:    true,
+			MaxDepth:      intPtr(3),
+		},
+		{
+			Name:          "nonprompt_maxdepth_kept",
+			Scope:         "global",
+			FindRegex:     `/m/g`,
+			ReplaceString: "M",
+			Placement:     supportedPlacements,
+			PromptOnly:    false,
+			DisplayOnly:   false,
+			MaxDepth:      intPtr(2),
+		},
+		{
 			Name:          "unsupported_placement",
 			Scope:         "global",
 			FindRegex:     `/z/g`,
@@ -262,6 +298,16 @@ func TestRegexSelectPlacementsAndADR0003MinDepth(t *testing.T) {
 		rules := Select(all, p, true)
 		if len(rules) != 1 || rules[0].Name != "all_supported" {
 			t.Fatalf("placement %d: got %+v, want [all_supported]", p, rules)
+		}
+		nonPrompt := Select(all, p, false)
+		if len(nonPrompt) != 1 || nonPrompt[0].Name != "nonprompt_maxdepth_kept" {
+			t.Fatalf("placement %d non-prompt: got %+v, want [nonprompt_maxdepth_kept]", p, nonPrompt)
+		}
+		if got := ApplyScripts(nonPrompt, "m", 2, Macros{}); got != "M" {
+			t.Fatalf("placement %d non-prompt depth 2: got %q, want M", p, got)
+		}
+		if got := ApplyScripts(nonPrompt, "m", 3, Macros{}); got != "m" {
+			t.Fatalf("placement %d non-prompt depth 3: got %q, want m", p, got)
 		}
 	}
 	for _, p := range []int{-1, 4, 7, 99} {
