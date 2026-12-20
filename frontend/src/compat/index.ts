@@ -180,6 +180,7 @@ class CompatHostRuntime implements CompatGlobal {
 	>();
 	private initPromise: Promise<void> | null = null;
 	private loadedChatId = 0;
+	private appLifecycleEmitted = false;
 	lastStubApis: string[] = [];
 	private readonly duringExtraAnalysis: ExtraAnalysisLock = { active: false };
 
@@ -345,7 +346,13 @@ class CompatHostRuntime implements CompatGlobal {
 		}
 		this.loadedChatId = chatId;
 		this.initPromise = Promise.all([this.topST.setChat(chatId), this.cache.load(chatId)])
-			.then(() => undefined)
+			.then(async () => {
+				if (!this.appLifecycleEmitted) {
+					this.appLifecycleEmitted = true;
+					await this.bus.emitSticky(tavern_events.APP_INITIALIZED);
+					await this.bus.emitSticky(tavern_events.APP_READY);
+				}
+			})
 			.catch((err) => {
 				compatReport.recordWriteFailure(
 					'initChat',
