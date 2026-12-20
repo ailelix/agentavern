@@ -30,11 +30,14 @@
 		consumeInjectedPromptsIfLoaded,
 		emitIfCompatLoaded,
 		emitMvuVariableUpdatesIfLoaded,
+		emitStickyHostEventIfLoaded,
 		ensureCompatLoaded,
 		getLoadedCompat,
+		maybeAutoParseMvuMessageIfLoaded,
 		refreshCompatIfLoaded,
 		setCompatHooks
 	} from '../lib/display/compatLoader.ts';
+	import type { DisplayPTRender } from '../lib/display/pipeline.ts';
 	import type {
 		AgentRun,
 		ChatDetail,
@@ -43,6 +46,7 @@
 		ChatMemoryResponse,
 		ChatMessage,
 		ChatUsage,
+		CompatRenderItem,
 		JobInfo,
 		LorebookItem,
 		MessageStatePayload,
@@ -95,6 +99,18 @@
 	let scriptButtons = $state<Array<{ ownerId: string; name: string }>>([]);
 	let compatSnap = $state<CompatReportSnapshot>(compatReport.snapshot());
 	let unsubCompat: (() => void) | null = null;
+
+	// Scheme 3 batch PT [RENDER] fragments & per-floor refresh versions
+	let ptRenderMap = $state<Record<number, DisplayPTRender>>({});
+	let ptNoRenderEntriesChatId = $state<number | null>(null);
+	let ptRenderEpoch = $state(0);
+	let ptFloorVersions = $state<Record<number, number>>({});
+	let ptLastBatchKey = '';
+	let ptRequestSeq = 0;
+
+	const VISIBILITY_REFRESH_MIN_MS = 10_000;
+	let lastVisibilityRefreshAt = 0;
+	let visibilityRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
 	// Editing / prompts / runs / delete confirmation
 	let editingMsgId = $state<number | null>(null);
@@ -153,6 +169,9 @@
 	let noProfile = $derived(profiles.length === 0 || noProfileError);
 	let lastMessage = $derived(
 		chat && chat.messages.length > 0 ? chat.messages[chat.messages.length - 1] : null
+	);
+	let effectiveRenderDepth = $derived(
+		settingsStore.data.render_depth || chat?.display?.render_depth || 5
 	);
 	// The last turn was stopped or failed before a reply: an empty send answers that user message.
 	let endsOnUnansweredUser = $derived(lastMessage?.role === 'user' && lastMessage.id > 0);
@@ -248,6 +267,96 @@
 		if (peers.status === 'fulfilled') otherChats = peers.value;
 	}
 
+	function isMvuPendingMessage(msg: ChatMessage | null | undefined): msg is ChatMessage {
+		if (!msg || msg.role !== 'assistant') return false;
+		const mvu = (msg.extra as { mvu?: { status?: unknown } } | undefined)?.mvu;
+		return mvu?.status === 'pending';
+	}
+
+	function hashMessageContent(text: string): string {
+		let h1 = 0x811c9dc5;
+		let h2 = 0x01000193;
+		for (let i = 0; i < text.length; i++) {
+			const c = text.charCodeAt(i);
+			h1 ^= c;
+			h1 = Math.imul(h1, 0x01000193);
+			h2 ^= c + i;
+			h2 = Math.imul(h2, 0x85ebca6b);
+		}
+		return `${text.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+	}
+
+	function invalidatePtRender() {
+		ptNoRenderEntriesChatId = null;
+		ptLastBatchKey = '';
+		ptRenderEpoch += 1;
+	}
+
+	async function fetchBatchPtRender(
+		targetChat: ChatDetail,
+		items: CompatRenderItem[],
+		options?: { merge?: boolean; refreshWorldInfo?: boolean }
+	) {
+		if (items.length === 0) return;
+		if (!options?.merge && ptNoRenderEntriesChatId === targetChat.id) return;
+		const seq = options?.merge ? ptRequestSeq : ++ptRequestSeq;
+		try {
+			const res = await api.renderChatEjs(targetChat.id, {
+				...(targetChat.current_leaf_id ? { leaf_id: targetChat.current_leaf_id } : {}),
+				items,
+				...(options?.refreshWorldInfo ? { refresh_world_info: true } : {})
+			});
+			if (chat?.id !== targetChat.id) return;
+			if (!options?.merge && seq !== ptRequestSeq) return;
+			const results = Array.isArray(res?.results) ? res.results : [];
+			const hasAnyHit = results.some(
+				(r) => Boolean(r.before || r.after || r.message_formatting || r.is_iframe || r.error)
+			);
+			if (!options?.merge && results.length > 0 && !hasAnyHit) {
+				ptNoRenderEntriesChatId = targetChat.id;
+				ptRenderMap = {};
+				return;
+			}
+			if (hasAnyHit) {
+				ptNoRenderEntriesChatId = null;
+			}
+			const next: Record<number, DisplayPTRender> = options?.merge ? { ...ptRenderMap } : {};
+			for (const r of results) {
+				next[r.message_id] = {
+					before: r.before ?? '',
+					after: r.after ?? '',
+					messageFormatting: Boolean(r.message_formatting),
+					isIframe: Boolean(r.is_iframe)
+				};
+			}
+			ptRenderMap = next;
+		} catch {
+			// Keep existing rendered output if batch PT render fails.
+		}
+	}
+
+	function handleVisibilityChange() {
+		if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+		if (!chat || generating || !getLoadedCompat()) return;
+		const now = Date.now();
+		if (now - lastVisibilityRefreshAt < VISIBILITY_REFRESH_MIN_MS) return;
+		if (visibilityRefreshTimer) clearTimeout(visibilityRefreshTimer);
+		visibilityRefreshTimer = setTimeout(() => {
+			visibilityRefreshTimer = null;
+			if (document.visibilityState !== 'visible' || !chat || generating) return;
+			const compat = getLoadedCompat() as {
+				cache?: { refreshBootstrap?: () => Promise<void> };
+			} | null;
+			if (!compat) return;
+			lastVisibilityRefreshAt = Date.now();
+			if (typeof compat.cache?.refreshBootstrap === 'function') {
+				void compat.cache.refreshBootstrap();
+			} else {
+				void refreshCompatIfLoaded(chat.id);
+			}
+		}, 300);
+	}
+
 	function configureCompatHooks() {
 		setCompatHooks({
 			onToast: (level: string, msg: string) => {
@@ -266,6 +375,26 @@
 				const fresh = await api.getChat(chat.id);
 				chat = fresh;
 				await refreshSidePanels(fresh);
+			},
+			onRefreshOneMessage: async (messageId: number) => {
+				if (!chat) return;
+				const target = chat.messages.find((m) => m.floor === messageId);
+				if (!target) {
+					const fresh = await api.getChat(chat.id);
+					chat = fresh;
+					return;
+				}
+				ptFloorVersions = {
+					...ptFloorVersions,
+					[messageId]: (ptFloorVersions[messageId] ?? 0) + 1
+				};
+				if (!generating && target.id > 0 && ptNoRenderEntriesChatId !== chat.id) {
+					await fetchBatchPtRender(
+						chat,
+						[{ message_id: target.id, content_hash: hashMessageContent(target.content) }],
+						{ merge: true }
+					);
+				}
 			},
 			onTriggerTurn: async () => {
 				handleRegenerate();
@@ -314,6 +443,9 @@
 				if (scope === 'chat') chatVars = data;
 				else if (scope === 'character') charVars = data;
 				else if (scope === 'global') globalVars = data;
+				if (scope === 'chat' || scope === 'character' || scope === 'global') {
+					ptRenderEpoch += 1;
+				}
 			},
 			onStateChanged: (floor: number, statData: Record<string, unknown>) => {
 				if (!chat || chat.messages.length === 0) return;
@@ -326,6 +458,7 @@
 			},
 			onLorebooksChange: (next: ChatLorebook[]) => {
 				chatLorebooks = next;
+				invalidatePtRender();
 			}
 		});
 	}
@@ -513,6 +646,11 @@
 		streamError = '';
 		activeJobs = [];
 		usageData = null;
+		ptRenderMap = {};
+		ptNoRenderEntriesChatId = null;
+		ptFloorVersions = {};
+		ptLastBatchKey = '';
+		ptRequestSeq += 1;
 		inputText = getChatDraft(targetChatId);
 		compatReport.reset();
 		configureCompatHooks();
@@ -533,6 +671,18 @@
 			});
 
 			await loadScripts(detail);
+			if (chat?.id !== targetChatId) return;
+			const lastMsgOnLoad =
+				detail.messages.length > 0 ? detail.messages[detail.messages.length - 1] : null;
+			if (!getLoadedCompat() && isMvuPendingMessage(lastMsgOnLoad)) {
+				await ensureCompatLoaded(targetChatId);
+				if (chat?.id !== targetChatId) return;
+				compatReady = true;
+			}
+			if (getLoadedCompat()) {
+				await emitStickyHostEventIfLoaded('app_initialized');
+				await emitStickyHostEventIfLoaded('app_ready');
+			}
 			const scriptsLoaded =
 				compatReady && activeScripts.length > 0
 					? waitForActiveScriptsLoaded([...activeScripts], 1500)
@@ -552,7 +702,13 @@
 			loading = false;
 		}
 		if (chat?.id === targetChatId && !notFound) {
-			await emitMessagesRendered(chat.messages);
+			const latestMsg = chat.messages.length > 0 ? chat.messages[chat.messages.length - 1] : null;
+			if (isMvuPendingMessage(latestMsg)) {
+				await maybeAutoParseMvuMessageIfLoaded(latestMsg.floor);
+			}
+			if (chat?.id === targetChatId) {
+				await emitMessagesRendered(chat.messages);
+			}
 		}
 	}
 
@@ -560,6 +716,7 @@
 		unsubCompat = compatReport.subscribe((s) => {
 			compatSnap = s;
 		});
+		document.addEventListener('visibilitychange', handleVisibilityChange);
 	});
 
 	// Only `id` may be a dependency: loadChat reads and resets a lot of component state
@@ -599,7 +756,47 @@
 		return () => observer.disconnect();
 	});
 
+	// Batch PT [RENDER] fetch for recent floors within renderDepth (Scheme 3).
+	$effect(() => {
+		const currentChat = chat;
+		const isGen = generating;
+		const depthLimit = effectiveRenderDepth;
+		const epoch = ptRenderEpoch;
+		const noRenderChatId = ptNoRenderEntriesChatId;
+		if (!currentChat || isGen || loading || notFound) return;
+		if (noRenderChatId === currentChat.id) return;
+
+		const msgs = currentChat.messages;
+		const items: CompatRenderItem[] = [];
+		const parts: string[] = [];
+		for (let i = 0; i < msgs.length; i++) {
+			const m = msgs[i];
+			const depth = msgs.length - 1 - i;
+			if (m.id > 0 && depth < depthLimit) {
+				const contentHash = hashMessageContent(m.content);
+				items.push({ message_id: m.id, content_hash: contentHash });
+				parts.push(`${m.id}:${contentHash}`);
+			}
+		}
+		if (items.length === 0) return;
+		const batchKey = `${currentChat.id}|${currentChat.current_leaf_id ?? 0}|${depthLimit}|${epoch}|${parts.join(',')}`;
+		if (batchKey === ptLastBatchKey) return;
+
+		const timer = setTimeout(() => {
+			ptLastBatchKey = batchKey;
+			untrack(() => {
+				void fetchBatchPtRender(currentChat, items);
+			});
+		}, 80);
+		return () => clearTimeout(timer);
+	});
+
 	onDestroy(() => {
+		document.removeEventListener('visibilitychange', handleVisibilityChange);
+		if (visibilityRefreshTimer) {
+			clearTimeout(visibilityRefreshTimer);
+			visibilityRefreshTimer = null;
+		}
 		if (unsubCompat) unsubCompat();
 		if (unsubJobs) unsubJobs();
 		if (abortCtrl) abortCtrl.abort();
@@ -817,18 +1014,28 @@
 					chat = fresh;
 					await refreshSidePanels(fresh);
 					await refreshCompatIfLoaded(fresh.id);
+					const mvuTargetFloor = saved?.floor ?? generatedFloor;
+					const mvuTargetMsg =
+						fresh.messages.find((message) => message.floor === mvuTargetFloor) ?? saved ?? null;
+					if (!getLoadedCompat() && isMvuPendingMessage(mvuTargetMsg)) {
+						await ensureCompatLoaded(fresh.id);
+					}
+					const mvuCommitted = await maybeAutoParseMvuMessageIfLoaded(saved?.floor);
+					const currentChat = mvuCommitted && chat?.id === chatId ? chat : fresh;
 					await emitMvuVariableUpdatesIfLoaded(oldMvuData);
 					finishGenerationInjectsIfLoaded();
-					await emitIfCompatLoaded('generation_ended', fresh.messages.length);
+					await emitIfCompatLoaded('generation_ended', currentChat.messages.length);
 					await emitIfCompatLoaded(
 						'message_received',
-						saved?.floor ?? Math.max(0, fresh.messages.length - 1),
+						saved?.floor ?? Math.max(0, currentChat.messages.length - 1),
 						compatRenderType
 					);
 					resetStreamState();
 					regenInPlaceId = null;
 					const renderedMessage =
-						saved ?? fresh.messages.find((message) => message.floor === generatedFloor);
+						currentChat.messages.find(
+							(message) => message.floor === (saved?.floor ?? generatedFloor)
+						) ?? saved;
 					if (renderedMessage) {
 						await emitMessagesRendered([renderedMessage], compatRenderType);
 					}
@@ -1102,6 +1309,8 @@
 								editFrame={isPolishing ? editFrame : null}
 								editing={editingMsgId === msg.id}
 								{savingEdit}
+								ptRender={ptRenderMap[msg.id]}
+								refreshVersion={ptFloorVersions[msg.floor] ?? 0}
 								promptMode={promptMsgId === msg.id ? promptMode : null}
 								oncopy={() => copyText(msg.content)}
 								onstartEdit={() => (editingMsgId = msg.id)}
@@ -1282,6 +1491,7 @@
 								}}
 								onlorebooksChange={(next) => {
 									chatLorebooks = next;
+									invalidatePtRender();
 									if (chat) void refreshCompatIfLoaded(chat.id);
 								}}
 								onreloadBooks={() => refreshSettingsPanelData(chat!)}

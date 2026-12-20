@@ -6,8 +6,9 @@
 	import { formatCostUSD } from '../../format.ts';
 	import { formatDateTime, formatNumber, t } from '../../i18n/index.ts';
 	import { sumTokenUsage } from '../../lib/tokenBreakdown.ts';
+	import { registerMessageElementIfLoaded } from '../../lib/display/compatLoader.ts';
 	import FrameBlock from '../../lib/display/FrameBlock.svelte';
-	import { runDisplayPipeline } from '../../lib/display/pipeline.ts';
+	import { runDisplayPipeline, type DisplayPTRender } from '../../lib/display/pipeline.ts';
 	import { shadowHtml } from '../../lib/display/shadow.ts';
 	import type { ChatDetail, ChatMessage } from '../../lib/types.ts';
 	import { appearance, settingsStore } from '../../stores/settings.svelte.ts';
@@ -30,6 +31,8 @@
 		editFrame: EditFrame | null;
 		editing: boolean;
 		savingEdit: boolean;
+		ptRender?: DisplayPTRender;
+		refreshVersion?: number;
 		promptMode: 'polish' | 'fix' | null;
 		oncopy: () => void;
 		onstartEdit: () => void;
@@ -57,6 +60,8 @@
 		editFrame,
 		editing,
 		savingEdit,
+		ptRender,
+		refreshVersion = 0,
 		promptMode,
 		oncopy,
 		onstartEdit,
@@ -75,11 +80,30 @@
 	let editDraft = $state('');
 	let touchActionsOpen = $state(false);
 	let breakdownOpen = $state(false);
+	let hiddenExpanded = $state(false);
+	let articleEl: HTMLElement | undefined = $state();
 
 	$effect(() => {
 		if (editing) {
 			editDraft = msg.content;
 		}
+	});
+
+	$effect(() => {
+		if (!msg.is_hidden) {
+			hiddenExpanded = false;
+		}
+	});
+
+	$effect(() => {
+		const el = articleEl;
+		const floor = msg.floor;
+		const msgId = msg.id;
+		if (!el || msgId <= 0) return;
+		registerMessageElementIfLoaded(floor, el);
+		return () => {
+			registerMessageElementIfLoaded(floor, null);
+		};
 	});
 
 	let speaker = $derived(
@@ -118,21 +142,26 @@
 			(msg.role === 'user' || (msg.role === 'assistant' && msg.floor > 0))
 	);
 
-	let segments = $derived(
-		editing || isPolishing || live
-			? []
-			: runDisplayPipeline(msg.content, {
-					role: msg.role,
-					isStreaming: false,
-					depth,
-					macros: {
-						charName: chat.display?.char_name ?? chat.character_name,
-						userName: chat.display?.user_name ?? chat.persona_name
-					},
-					footerWidget: chat.display?.footer_widget ?? '',
-					regexes: chat.display?.regex ?? []
-				})
+	let isHiddenCollapsed = $derived(
+		Boolean(msg.is_hidden) && !hiddenExpanded && !editing && !isPolishing && !live
 	);
+
+	let segments = $derived.by(() => {
+		void refreshVersion;
+		if (editing || isPolishing || live || isHiddenCollapsed) return [];
+		return runDisplayPipeline(msg.content, {
+			role: msg.role,
+			isStreaming: false,
+			depth,
+			macros: {
+				charName: chat.display?.char_name ?? chat.character_name,
+				userName: chat.display?.user_name ?? chat.persona_name
+			},
+			footerWidget: chat.display?.footer_widget ?? '',
+			regexes: chat.display?.regex ?? [],
+			ptRender
+		});
+	});
 
 	function handleMessageClick(e: MouseEvent) {
 		if (window.matchMedia('(hover: hover)').matches) return;
@@ -145,12 +174,17 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <article
+	bind:this={articleEl}
 	class="msg mes"
 	class:user={msg.role === 'user'}
+	class:is-hidden={Boolean(msg.is_hidden)}
+	class:is-hidden-collapsed={isHiddenCollapsed}
 	class:actions-open={touchActionsOpen}
+	data-mesid={msg.floor}
 	mesid={msg.floor}
 	is_user={String(msg.role === 'user')}
 	is_system={String(msg.role === 'system')}
+	is_hidden={String(Boolean(msg.is_hidden))}
 	onclick={handleMessageClick}
 >
 	<div class="mes_block">
@@ -174,8 +208,21 @@
 				{#if appearance.stats.timestamp && msg.created_at}
 					<span class="meta-dim muted">{formatDateTime(msg.created_at)}</span>
 				{/if}
-				{#if msg.role === 'assistant' && !editing && !live}
+				{#if msg.role === 'assistant' && !editing && !live && !isHiddenCollapsed}
 					<StatsLine metrics={msg.metrics} charCount={msg.content.length} />
+				{/if}
+				{#if msg.is_hidden}
+					<span class="hidden-badge">{t('chat.hiddenBadge')}</span>
+					<button
+						type="button"
+						class="hidden-toggle"
+						onclick={(e) => {
+							e.stopPropagation();
+							hiddenExpanded = !hiddenExpanded;
+						}}
+					>
+						{hiddenExpanded ? t('chat.hideMessageBody') : t('chat.showMessageBody')}
+					</button>
 				{/if}
 			</div>
 
@@ -251,7 +298,7 @@
 			{/if}
 		</div>
 
-		{#if msg.role === 'assistant' && !live}
+		{#if msg.role === 'assistant' && !live && !isHiddenCollapsed}
 			<ProcessFold
 				scratch={msg.scratch}
 				toolSteps={msg.tool_steps}
@@ -286,7 +333,7 @@
 			</div>
 		{:else if isPolishing}
 			<DraftText text={polishDraftText} frame={editFrame} />
-		{:else}
+		{:else if !isHiddenCollapsed}
 			<div class="msg-segments mes_text">
 				{#each segments as seg, idx (idx)}
 					{#if seg.kind === 'html'}
@@ -306,7 +353,7 @@
 			</div>
 		{/if}
 
-		{#if showSwipe && !editing && !isPolishing}
+		{#if showSwipe && !editing && !isPolishing && !isHiddenCollapsed}
 			<div class="foot-meta">
 				<div class="swipe">
 					<button
@@ -424,6 +471,49 @@
 		padding: 12px 16px;
 		border-radius: var(--radius-float);
 		background: rgba(var(--surface-float-rgb), var(--msg-alpha, 0.85));
+	}
+
+	.msg.is-hidden {
+		opacity: 0.72;
+		border: 1px dashed var(--line);
+	}
+
+	.msg.is-hidden-collapsed {
+		opacity: 0.58;
+		padding-top: 8px;
+		padding-bottom: 8px;
+		filter: grayscale(0.45);
+	}
+
+	.msg.is-hidden-collapsed .meta-row {
+		margin-bottom: 0;
+	}
+
+	.hidden-badge {
+		font-size: 11px;
+		line-height: 1.4;
+		padding: 0 6px;
+		border-radius: var(--radius-pill);
+		border: 1px solid var(--line);
+		color: var(--muted);
+		background: var(--surface-2);
+		flex-shrink: 0;
+	}
+
+	.hidden-toggle {
+		font-size: 11px;
+		line-height: 1.4;
+		padding: 1px 7px;
+		border-radius: var(--radius-pill);
+		border: 1px solid var(--line);
+		color: var(--muted);
+		background: transparent;
+		flex-shrink: 0;
+	}
+
+	.hidden-toggle:hover {
+		color: var(--text);
+		border-color: var(--muted);
 	}
 
 	.mes_block {

@@ -510,6 +510,9 @@ export const zhCN: Record<string, string> = {
 	'chat.polishOriginal': '原文',
 	'chat.polishEdits': '修改（{count}）',
 	'chat.polishNoEdits': '无修改',
+	'chat.hiddenBadge': '已隐藏',
+	'chat.showMessageBody': '展开',
+	'chat.hideMessageBody': '折叠',
 
 	// 聊天右侧工具与面板
 	'chat.toolMenu': '工具菜单',
