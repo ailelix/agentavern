@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -40,12 +41,14 @@ func NewHTTPClient(opts ClientOptions) *http.Client {
 	}
 
 	rt := newFingerprintedTransport(opts)
+	jar, _ := cookiejar.New(nil)
 	return &http.Client{
 		Timeout:   opts.Timeout,
 		Transport: rt,
+		Jar:       jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("stopped after 5 redirects")
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
 			}
 			return nil
 		},

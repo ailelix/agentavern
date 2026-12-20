@@ -137,8 +137,43 @@ func TestHTTPClientRedirectLimitAndGuard(t *testing.T) {
 		resp.Body.Close()
 		t.Fatal("expected redirect limit error, got nil")
 	}
-	if !strings.Contains(err.Error(), "stopped after 5 redirects") {
-		t.Fatalf("error = %q, want substring %q", err.Error(), "stopped after 5 redirects")
+	if !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Fatalf("error = %q, want substring %q", err.Error(), "stopped after 10 redirects")
+	}
+}
+
+func TestHTTPClientCookieJar(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/search" {
+			ck, err := r.Cookie("bv_ok")
+			if err != nil || ck.Value != "1" {
+				http.Redirect(w, r, "/_bv/y?orig=/search", http.StatusFound)
+				return
+			}
+			_, _ = w.Write([]byte("search-ok"))
+			return
+		}
+		if r.URL.Path == "/_bv/y" {
+			http.SetCookie(w, &http.Cookie{Name: "bv_ok", Value: "1", Path: "/"})
+			http.Redirect(w, r, "/search", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	client := NewHTTPClient(ClientOptions{Timeout: 5 * time.Second})
+	resp, err := client.Get(srv.URL + "/search")
+	if err != nil {
+		t.Fatalf("GET with cookie redirect failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if string(body) != "search-ok" {
+		t.Fatalf("body = %q, want %q", body, "search-ok")
 	}
 }
 
