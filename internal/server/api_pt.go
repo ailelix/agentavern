@@ -8,6 +8,8 @@ import (
 	"github.com/ailelix/AgenTavern/internal/chat"
 )
 
+const maxPTRenderItems = 100
+
 func (s *Server) registerPTRoutes(api *gin.RouterGroup) {
 	api.POST("/chats/:id/render", s.renderChatPT)
 }
@@ -20,6 +22,10 @@ func (s *Server) renderChatPT(c *gin.Context) {
 	var req chat.PTRenderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "无效的渲染请求参数")
+		return
+	}
+	if len(req.Items) > maxPTRenderItems {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, "单次渲染消息数量不能超过 100 条")
 		return
 	}
 	resp, err := s.chat.RenderPT(c.Request.Context(), chatID, req)
