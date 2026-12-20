@@ -9,7 +9,7 @@ import {
 	parseJSON,
 	type EjsJsonPatchOp
 } from '../../compat/ejsTemplate.ts';
-import { prepareDisplayText, runDisplayPipeline } from './pipeline.ts';
+import { prepareDisplayForFrames, prepareDisplayText, runDisplayPipeline } from './pipeline.ts';
 import {
 	applyDisplayRegexes,
 	applyFooterWidgetRegexes,
@@ -458,24 +458,41 @@ test('EjsTemplate: evalTemplate passes options, returns result, and throws backe
 		}
 	});
 
-	// Default dryRun=true, save=false
+	// Default omits dry_run (so backend defaults to !save = true) and sets save=false
 	const out1 = await tpl.evalTemplate('<%= 1 + 1 %>', { extra: 9 });
 	assert.equal(out1, 'ok:<%= 1 + 1 %>');
 	assert.equal(calls[0].chatId, 42);
 	assert.deepEqual(calls[0].req, {
 		eval_code: '<%= 1 + 1 %>',
 		extra_context: { extra: 9 },
-		dry_run: true,
 		save: false
 	});
+	assert.equal('dry_run' in calls[0].req, false);
+
+	// Explicit save=true with dryRun omitted must NOT force dry_run=true
+	const outSave = await tpl.evalTemplate('<% setvar("y", 2) %>', undefined, { save: true });
+	assert.equal(outSave, 'ok:<% setvar("y", 2) %>');
+	assert.deepEqual(calls[1].req, {
+		eval_code: '<% setvar("y", 2) %>',
+		save: true
+	});
+	assert.equal('dry_run' in calls[1].req, false);
 
 	// Explicit save=true, dryRun=false via compileTemplate
 	const fn = tpl.compileTemplate('<% setvar("x", 1) %>', { dryRun: false, save: true });
 	const out2 = await fn();
 	assert.equal(out2, 'ok:<% setvar("x", 1) %>');
-	assert.deepEqual(calls[1].req, {
+	assert.deepEqual(calls[2].req, {
 		eval_code: '<% setvar("x", 1) %>',
 		dry_run: false,
+		save: true
+	});
+
+	// Explicit save=true, dryRun=true still forwards dry_run=true
+	await tpl.evalTemplate('<% setvar("z", 3) %>', undefined, { save: true, dryRun: true });
+	assert.deepEqual(calls[3].req, {
+		eval_code: '<% setvar("z", 3) %>',
+		dry_run: true,
 		save: true
 	});
 
@@ -486,7 +503,7 @@ test('EjsTemplate: evalTemplate passes options, returns result, and throws backe
 
 	// refreshWorldInfo / saveVariables
 	await tpl.refreshWorldInfo();
-	assert.deepEqual(calls[3].req, { refresh_world_info: true });
+	assert.deepEqual(calls[5].req, { refresh_world_info: true });
 	await tpl.saveVariables();
 	assert.equal(flushed, 1);
 
@@ -626,4 +643,94 @@ test('jsonPatch applies RFC 6902 ops immutably', () => {
 	assert.throws(() => jsonPatch(original, [{ op: 'test', path: '/hp', value: 50 }]));
 	assert.throws(() => jsonPatch(original, [{ op: 'move', from: '/meta', path: '/meta/sub' }]));
 	assert.throws(() => jsonPatch(original, [{ op: 'add', path: '/__proto__/polluted', value: 1 }]));
+});
+
+test('pipeline: respects ptRender.messageFormatting and ptRender.isIframe', () => {
+	const rule = makeRule({ find_regex: '/token/g', replace_string: 'REPLACED' });
+
+	// messageFormatting: false keeps card-author HTML untouched while formatting body and stripping EJS
+	const unformatted = prepareDisplayText('Body <% hack() %>token', {
+		role: 'assistant',
+		depth: 0,
+		macros,
+		regexes: [rule],
+		ptRender: {
+			before: '<div class="hdr">token</div>',
+			after: '<div class="ftr">token</div>',
+			messageFormatting: false,
+			isIframe: false
+		}
+	});
+	assert.equal(
+		unformatted,
+		'<div class="hdr">token</div>\nBody REPLACED\n<div class="ftr">token</div>'
+	);
+
+	// messageFormatting: true runs display regexes on before/after and body
+	const formatted = prepareDisplayText('Body token', {
+		role: 'assistant',
+		depth: 0,
+		macros,
+		regexes: [rule],
+		ptRender: {
+			before: '<div class="hdr">token</div>',
+			after: '<div class="ftr">token</div>',
+			messageFormatting: true,
+			isIframe: false
+		}
+	});
+	assert.equal(
+		formatted,
+		'<div class="hdr">REPLACED</div>\nBody REPLACED\n<div class="ftr">REPLACED</div>'
+	);
+
+	// isIframe: true with raw HTML fragment + messageFormatting: false lifts fragment as iframe without running body regex
+	const rawFragPrepared = prepareDisplayForFrames('Body token', {
+		role: 'assistant',
+		depth: 0,
+		macros,
+		regexes: [rule],
+		ptRender: {
+			before: '<div class="card">token</div>',
+			messageFormatting: false,
+			isIframe: true
+		}
+	});
+	const rawFragSplit = extractIframeBlocks(rawFragPrepared);
+	assert.equal(rawFragSplit.frames.length, 1);
+	assert.equal(rawFragSplit.frames[0].kind, 'html');
+	assert.match(rawFragSplit.frames[0].code, /<div class="card">token<\/div>/);
+	assert.ok(rawFragSplit.text.includes('Body REPLACED'));
+
+	// isIframe: true with raw <!DOCTYPE html> + messageFormatting: true formats then extracts frame without nesting html
+	const docPrepared = prepareDisplayForFrames('Body', {
+		role: 'assistant',
+		depth: 0,
+		macros,
+		regexes: [rule],
+		ptRender: {
+			after: '<!DOCTYPE html><html><body>token</body></html>',
+			messageFormatting: true,
+			isIframe: true
+		}
+	});
+	const docSplit = extractIframeBlocks(docPrepared);
+	assert.equal(docSplit.frames.length, 1);
+	assert.equal(docSplit.frames[0].code, '<!DOCTYPE html><html><body>REPLACED</body></html>');
+
+	// Already fenced block is not double-wrapped when isIframe: true
+	const fencedPrepared = prepareDisplayForFrames('Body', {
+		role: 'assistant',
+		depth: 0,
+		macros,
+		regexes: [],
+		ptRender: {
+			before: '```html\n<div id="pre">ok</div>\n```',
+			messageFormatting: false,
+			isIframe: true
+		}
+	});
+	const fencedSplit = extractIframeBlocks(fencedPrepared);
+	assert.equal(fencedSplit.frames.length, 1);
+	assert.equal(fencedSplit.frames[0].code, '<div id="pre">ok</div>');
 });

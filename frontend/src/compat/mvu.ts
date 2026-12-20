@@ -529,11 +529,17 @@ export async function maybeAutoParseMvuMessage(opts: AutoParseMvuOptions): Promi
 	const modifiedContent =
 		context.message_content !== messageContent ? context.message_content : undefined;
 
+	const nextCompat: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(updated)) {
+		if (k !== 'stat_data') nextCompat[k] = deepClone(v);
+	}
+
 	let commitRes: { ok: boolean; state_snapshot_id: number };
 	try {
 		commitRes = await api.commitMessageMVU(messageDbId, {
 			expected_hash: expectedHash,
 			data: deepClone(updated.stat_data),
+			...(Object.keys(nextCompat).length > 0 ? { compat_vars: nextCompat } : {}),
 			...(modifiedContent !== undefined ? { content: modifiedContent } : {})
 		});
 	} catch (err) {
@@ -545,10 +551,6 @@ export async function maybeAutoParseMvuMessage(opts: AutoParseMvuOptions): Promi
 
 	// Update local cache without re-enqueueing PUT /state/raw.
 	if (cachedFloor) {
-		const nextCompat: Record<string, unknown> = {};
-		for (const [k, v] of Object.entries(updated)) {
-			if (k !== 'stat_data') nextCompat[k] = deepClone(v);
-		}
 		cachedFloor.compatVars = nextCompat;
 		cachedFloor.hasStatData = true;
 		cachedFloor.data = combineMessageVars(nextCompat, updated.stat_data, true);

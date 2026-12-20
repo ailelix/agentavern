@@ -85,7 +85,11 @@ export interface CompatGenerateRunnerDeps {
 }
 
 export type CallGenerateComponents =
-	string[] | Record<string, boolean | string | Record<string, unknown> | undefined>;
+	| string[]
+	| {
+			list?: string[];
+			[key: string]: boolean | string | string[] | Record<string, unknown> | undefined;
+	  };
 
 export interface CallGenerateExtendedOptions extends CallGenerateOptions {
 	/** Alias for presetName in LittleWhiteBox callGenerate. */
@@ -422,11 +426,24 @@ function resolveCallGenerateOptions(opts: CallGenerateExtendedOptions): {
 			orderedFromComponents = mapped;
 		}
 	} else if (opts.components && typeof opts.components === 'object') {
+		if (Array.isArray(opts.components.list)) {
+			const mapped: string[] = [];
+			for (const rawKey of opts.components.list) {
+				if (typeof rawKey !== 'string') continue;
+				const key = COMPONENT_KEY_MAP[rawKey];
+				if (key) mapped.push(key);
+			}
+			if (mapped.length > 0) {
+				orderedFromComponents = mapped;
+			}
+		}
+
 		const enabled: OrderedPromptPlaceholder[] = [];
 		const excluded = new Set<OrderedPromptPlaceholder>();
 		let hasTrueFlag = false;
 
 		for (const [rawKey, value] of Object.entries(opts.components)) {
+			if (rawKey === 'list') continue;
 			const key = COMPONENT_KEY_MAP[rawKey];
 			if (!key) continue;
 
@@ -453,10 +470,12 @@ function resolveCallGenerateOptions(opts: CallGenerateExtendedOptions): {
 			}
 		}
 
-		if (hasComponentExclusion) {
-			orderedFromComponents = ORDERED_PROMPT_PLACEHOLDERS.filter((p) => !excluded.has(p));
-		} else if (hasTrueFlag && enabled.length > 0) {
-			orderedFromComponents = enabled;
+		if (!orderedFromComponents) {
+			if (hasComponentExclusion) {
+				orderedFromComponents = ORDERED_PROMPT_PLACEHOLDERS.filter((p) => !excluded.has(p));
+			} else if (hasTrueFlag && enabled.length > 0) {
+				orderedFromComponents = enabled;
+			}
 		}
 	}
 
@@ -552,6 +571,24 @@ export class CompatGenerateRunner {
 
 		if (typeof config.max_chat_history === 'number' && Number.isFinite(config.max_chat_history)) {
 			req.max_chat_history = Math.max(0, Math.floor(config.max_chat_history));
+		}
+		if (typeof config.model === 'string' && config.model.length > 0) {
+			req.model = config.model;
+		}
+		if (typeof config.temperature === 'number' && Number.isFinite(config.temperature)) {
+			req.temperature = config.temperature;
+		}
+		if (typeof config.top_p === 'number' && Number.isFinite(config.top_p)) {
+			req.top_p = config.top_p;
+		}
+		if (typeof config.max_tokens === 'number' && Number.isFinite(config.max_tokens)) {
+			req.max_tokens = Math.max(1, Math.floor(config.max_tokens));
+		}
+		if (Array.isArray(config.stop) && config.stop.length > 0) {
+			const stops = config.stop.filter((s) => typeof s === 'string' && s.length > 0);
+			if (stops.length > 0) {
+				req.stop = stops;
+			}
 		}
 		if (config.custom_api && typeof config.custom_api === 'object') {
 			req.custom_api = cloneCustomApi(config.custom_api);

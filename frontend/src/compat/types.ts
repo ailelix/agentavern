@@ -79,6 +79,11 @@ export interface GenerateOptions {
 	overrides?: CompatGenerateOverrides;
 	injects?: CompatGenerateInject[];
 	max_chat_history?: number | 'all';
+	model?: string;
+	temperature?: number;
+	top_p?: number;
+	max_tokens?: number;
+	stop?: string[];
 	custom_api?: CompatGenerateCustomApi;
 	tools?: CompatGenerateToolDef[];
 	json_schema?: CompatGenerateJsonSchema;

@@ -728,9 +728,11 @@ export function createEjsTemplateGlobal(deps: EjsTemplateDeps): EjsTemplateGloba
 	): Promise<string> => {
 		const req: CompatRenderRequest = {
 			eval_code: code,
-			dry_run: options?.dryRun ?? true,
 			save: options?.save ?? false
 		};
+		if (options?.dryRun !== undefined) {
+			req.dry_run = options.dryRun;
+		}
 		if (context !== undefined) {
 			req.extra_context = toJsonSnapshot(context) as Record<string, unknown>;
 		}

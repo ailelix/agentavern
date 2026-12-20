@@ -21,15 +21,21 @@ registerHooks({
 	}
 });
 
+let buildXbGenRequestOptions: typeof import('./slash.ts').buildXbGenRequestOptions;
 let executeSlashCommand: typeof import('./slash.ts').executeSlashCommand;
 let parseStage: typeof import('./slash.ts').parseStage;
+let parseXbEdgePrompt: typeof import('./slash.ts').parseXbEdgePrompt;
+let resolveXbAddonPlaceholders: typeof import('./slash.ts').resolveXbAddonPlaceholders;
 let serializeToYaml: typeof import('./slash.ts').serializeToYaml;
 let splitPipeline: typeof import('./slash.ts').splitPipeline;
 
 before(async () => {
 	const mod = await import('./slash.ts');
+	buildXbGenRequestOptions = mod.buildXbGenRequestOptions;
 	executeSlashCommand = mod.executeSlashCommand;
 	parseStage = mod.parseStage;
+	parseXbEdgePrompt = mod.parseXbEdgePrompt;
+	resolveXbAddonPlaceholders = mod.resolveXbAddonPlaceholders;
 	serializeToYaml = mod.serializeToYaml;
 	splitPipeline = mod.splitPipeline;
 });
@@ -642,5 +648,125 @@ describe('XiaobaixStreamingManager', () => {
 		await assert.rejects(() => done, { message: 'stream failed' });
 		assert.equal(manager.getStatus(sessionId)?.isStreaming, false);
 		assert.equal(posted.length, 0);
+	});
+
+	it('broadcasts xiaobaix_streaming_completed to both top window and onBroadcast callback', async () => {
+		const topMessages: XbStreamCompletedMessage[] = [];
+		const broadcasts: XbStreamCompletedMessage[] = [];
+		const manager = new XiaobaixStreamingManager({
+			targetWindow: {
+				postMessage: (msg) => topMessages.push(msg as XbStreamCompletedMessage)
+			},
+			onBroadcast: (msg) => broadcasts.push(msg)
+		});
+
+		const ctrl = makeControlledStream('h-bcast');
+		const { done } = manager.start({ id: 'bcast-1', prompt: 'hi' }, () => ctrl.handle);
+		ctrl.finish('done-text');
+		await done;
+
+		assert.equal(topMessages.length, 1);
+		assert.equal(broadcasts.length, 1);
+		assert.deepEqual(broadcasts[0], topMessages[0]);
+		assert.equal(broadcasts[0].type, 'xiaobaix_streaming_completed');
+	});
+});
+
+describe('buildXbGenRequestOptions — top-level params, addon mapping, position=history, edge roles', () => {
+	it('places model/temperature/max_tokens/stop at top level without custom_api and falls back to length', () => {
+		const cfg1 = buildXbGenRequestOptions({
+			mode: 'generate',
+			prompt: 'hello',
+			id: 'g1',
+			model: 'gpt-4o',
+			temperature: 0.3,
+			max_tokens: 512,
+			length: 128,
+			stop: ['END']
+		});
+		assert.equal(cfg1.custom_api, undefined);
+		assert.equal(cfg1.model, 'gpt-4o');
+		assert.equal(cfg1.temperature, 0.3);
+		assert.equal(cfg1.max_tokens, 512);
+		assert.deepEqual(cfg1.stop, ['END']);
+		assert.equal(cfg1.should_stream, true);
+
+		const cfg2 = buildXbGenRequestOptions({
+			mode: 'generate',
+			prompt: 'hello',
+			nonstream: true,
+			length: 200
+		});
+		assert.equal(cfg2.custom_api, undefined);
+		assert.equal(cfg2.max_tokens, 200);
+		assert.equal(cfg2.should_stream, false);
+	});
+
+	it('maps /xbgenraw addon names to real ordered_prompts placeholders without injects', () => {
+		const resolved = resolveXbAddonPlaceholders([
+			'preset',
+			'chatHistory',
+			'worldInfo',
+			'charDescription',
+			'char_personality',
+			'SCENARIO',
+			'personaDescription',
+			'chat_history'
+		]);
+		assert.equal(resolved.includePreset, true);
+		assert.deepEqual(resolved.placeholders, [
+			'chat_history',
+			'world_info_before',
+			'world_info_after',
+			'char_description',
+			'char_personality',
+			'scenario',
+			'persona_description'
+		]);
+
+		const cfg = buildXbGenRequestOptions({
+			mode: 'raw',
+			prompt: 'raw task',
+			system: 'sys',
+			top: '+64+sys',
+			bottom: 'finish now+assistant',
+			as: 'user',
+			addon: ['preset', 'chatHistory', 'worldInfo', 'charDescription']
+		});
+		assert.equal(cfg.injects, undefined);
+		assert.equal(cfg.preset_name, 'in_use');
+		assert.deepEqual(cfg.ordered_prompts, [
+			{ role: 'system', content: 'sys' },
+			'chat_history',
+			'world_info_before',
+			'world_info_after',
+			'char_description',
+			{ role: 'user', content: 'raw task' },
+			{ role: 'assistant', content: 'finish now' }
+		]);
+	});
+
+	it('applies position=history for generate mode and honors opts.as and top/bottom suffixes', () => {
+		assert.deepEqual(parseXbEdgePrompt('+64+sys'), { role: 'system', content: '', count: 64 });
+		assert.deepEqual(parseXbEdgePrompt('head note+user'), { role: 'user', content: 'head note' });
+		assert.deepEqual(parseXbEdgePrompt('tail note+ai'), {
+			role: 'assistant',
+			content: 'tail note'
+		});
+
+		const cfg = buildXbGenRequestOptions({
+			mode: 'generate',
+			position: 'history',
+			as: 'assistant',
+			prompt: 'continue',
+			top: 'rule+sys',
+			bottom: 'end+user'
+		});
+		assert.deepEqual(cfg.ordered_prompts, [
+			{ role: 'system', content: 'rule' },
+			'chat_history',
+			{ role: 'assistant', content: 'continue' },
+			{ role: 'user', content: 'end' }
+		]);
 	});
 });

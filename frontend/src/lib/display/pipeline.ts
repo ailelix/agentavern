@@ -165,12 +165,31 @@ export function splitSanitizedSegments(
 	return segments;
 }
 
-/**
- * Synchronous steps 1–3 of the display pipeline: macro substitution, footer widget,
- * thinking / EJS stripping on assistant text (Scheme 3: never execute LLM `<% %>`),
- * optional card-author `ptRender.before` / `ptRender.after` splicing, and display regexes.
- */
-export function prepareDisplayText(rawText: string, opts: DisplayPipelineOptions): string {
+function wrapPtFragmentForIframe(fragment: string): string {
+	const trimmed = fragment.trim();
+	if (!trimmed) return '';
+	// Already contains a fenced iframe block — avoid double-wrapping.
+	if (extractIframeBlocks(trimmed).frames.length > 0) {
+		return fragment;
+	}
+	if (/<!doctype|<html/i.test(trimmed)) {
+		return `\`\`\`html\n${trimmed}\n\`\`\``;
+	}
+	return `\`\`\`html\n<!DOCTYPE html><html><body>${trimmed}</body></html>\n\`\`\``;
+}
+
+function splicePtFragments(before: string, body: string, after: string): string {
+	let out = body;
+	if (before) out = out ? `${before}\n${out}` : before;
+	if (after) out = out ? `${out}\n${after}` : after;
+	return out;
+}
+
+function prepareDisplayParts(
+	rawText: string,
+	opts: DisplayPipelineOptions,
+	wrapIframes: boolean
+): string {
 	// 1. Macro replacement
 	let text = applyDisplayMacros(rawText, opts.macros);
 
@@ -194,15 +213,72 @@ export function prepareDisplayText(rawText: string, opts: DisplayPipelineOptions
 	}
 
 	// 2.6. Splice pre-rendered card-author [RENDER:BEFORE/AFTER] fragments (Scheme 3)
-	if (opts.ptRender?.before) {
-		text = text ? `${opts.ptRender.before}\n${text}` : opts.ptRender.before;
-	}
-	if (opts.ptRender?.after) {
-		text = text ? `${text}\n${opts.ptRender.after}` : opts.ptRender.after;
+	// and apply display regexes according to ptRender.messageFormatting / isIframe.
+	const pt = opts.ptRender;
+	const ptBefore = pt?.before ?? '';
+	const ptAfter = pt?.after ?? '';
+	const hasPt = Boolean(ptBefore || ptAfter);
+	const shouldWrapIframes = Boolean(wrapIframes && pt?.isIframe);
+
+	if (!hasPt) {
+		return applyDisplayRegexes(opts.regexes, text, opts.role, opts.depth, opts.macros);
 	}
 
-	// 3. Display-side regex rules
-	return applyDisplayRegexes(opts.regexes, text, opts.role, opts.depth, opts.macros);
+	// Explicit messageFormatting: false keeps card-author HTML untouched by body display regexes.
+	if (pt?.messageFormatting === false) {
+		const formattedBody = applyDisplayRegexes(
+			opts.regexes,
+			text,
+			opts.role,
+			opts.depth,
+			opts.macros
+		);
+		const before = shouldWrapIframes ? wrapPtFragmentForIframe(ptBefore) : ptBefore;
+		const after = shouldWrapIframes ? wrapPtFragmentForIframe(ptAfter) : ptAfter;
+		return splicePtFragments(before, formattedBody, after);
+	}
+
+	if (shouldWrapIframes) {
+		const formattedBefore = ptBefore
+			? applyDisplayRegexes(opts.regexes, ptBefore, opts.role, opts.depth, opts.macros)
+			: '';
+		const formattedAfter = ptAfter
+			? applyDisplayRegexes(opts.regexes, ptAfter, opts.role, opts.depth, opts.macros)
+			: '';
+		const formattedBody = applyDisplayRegexes(
+			opts.regexes,
+			text,
+			opts.role,
+			opts.depth,
+			opts.macros
+		);
+		return splicePtFragments(
+			wrapPtFragmentForIframe(formattedBefore),
+			formattedBody,
+			wrapPtFragmentForIframe(formattedAfter)
+		);
+	}
+
+	const spliced = splicePtFragments(ptBefore, text, ptAfter);
+	return applyDisplayRegexes(opts.regexes, spliced, opts.role, opts.depth, opts.macros);
+}
+
+/**
+ * Synchronous steps 1–3 of the display pipeline: macro substitution, footer widget,
+ * thinking / EJS stripping on assistant text (Scheme 3: never execute LLM `<% %>`),
+ * optional card-author `ptRender.before` / `ptRender.after` splicing, and display regexes.
+ */
+export function prepareDisplayText(rawText: string, opts: DisplayPipelineOptions): string {
+	return prepareDisplayParts(rawText, opts, false);
+}
+
+/**
+ * Same as `prepareDisplayText`, but also wraps raw `ptRender.before` / `ptRender.after`
+ * fragments in fenced HTML blocks when `ptRender.isIframe` is true so `extractIframeBlocks`
+ * lifts them into isolated frame segments.
+ */
+export function prepareDisplayForFrames(rawText: string, opts: DisplayPipelineOptions): string {
+	return prepareDisplayParts(rawText, opts, true);
 }
 
 /**
@@ -213,7 +289,7 @@ export function runDisplayPipeline(
 	rawText: string,
 	opts: DisplayPipelineOptions
 ): DisplaySegment[] {
-	const text = prepareDisplayText(rawText, opts);
+	const text = prepareDisplayForFrames(rawText, opts);
 
 	// 4. Split iframe-eligible code blocks
 	const { text: withoutFrames, frames } = extractIframeBlocks(text);

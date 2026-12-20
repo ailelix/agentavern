@@ -27,6 +27,7 @@ export interface XiaobaixStreamingManagerOptions {
 	maxSessions?: number;
 	targetWindow?: { postMessage: (message: unknown, targetOrigin: string) => void } | null;
 	postMessage?: (message: XbStreamCompletedMessage, targetOrigin: string) => void;
+	onBroadcast?: (message: XbStreamCompletedMessage) => void;
 }
 
 interface XbSessionRecord {
@@ -197,14 +198,21 @@ export class XiaobaixStreamingManager {
 
 		if (this.options.postMessage) {
 			this.options.postMessage(message, '*');
-			return;
-		}
-		if (this.options.targetWindow) {
+		} else if (this.options.targetWindow) {
 			this.options.targetWindow.postMessage(message, '*');
-			return;
-		}
-		if (typeof globalThis.window !== 'undefined' && typeof globalThis.window.postMessage === 'function') {
+		} else if (
+			typeof globalThis.window !== 'undefined' &&
+			typeof globalThis.window.postMessage === 'function'
+		) {
 			globalThis.window.postMessage(message, '*');
+		}
+
+		if (this.options.onBroadcast) {
+			try {
+				this.options.onBroadcast(message);
+			} catch {
+				// Ignore broadcast failures from detached or cross-origin iframes.
+			}
 		}
 	}
 }

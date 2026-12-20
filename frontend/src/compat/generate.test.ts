@@ -221,36 +221,46 @@ describe('CompatGenerateRunner — request mapping and return contract (C7/C8)',
 		];
 		const { runner, requests } = createHarness({ activeInjects });
 
-		await runner.runGenerate({
-			preset_name: 'MyPreset',
-			user_input: 'hello',
-			image: 'data:image/png;base64,AAAA',
-			should_stream: false,
-			should_return_reasoning: false,
-			max_chat_history: 12,
-			overrides: { char_description: 'desc', scenario: 'scene' },
-			injects: [{ role: 'user', content: 'call-inj', position: 'in_chat', depth: 0 }],
-			custom_api: {
-				apiurl: 'https://example.test/v1',
-				model: 'gpt-x',
-				source: 'openai',
-				temperature: 0.5
-			},
-			tools: [{ type: 'function', function: { name: 'roll', parameters: {} } }],
-			json_schema: { name: 'Out', schema: { type: 'object' } },
-			ordered_prompts: [
-				...ORDERED_PROMPT_PLACEHOLDERS,
-				'unknown_marker',
-				{ role: 'assistant', content: 'ok' }
-			]
-		});
+			await runner.runGenerate({
+				preset_name: 'MyPreset',
+				user_input: 'hello',
+				image: 'data:image/png;base64,AAAA',
+				should_stream: false,
+				should_return_reasoning: false,
+				max_chat_history: 12,
+				model: 'override-model',
+				temperature: 0.4,
+				top_p: 0.9,
+				max_tokens: 300,
+				stop: ['STOP'],
+				overrides: { char_description: 'desc', scenario: 'scene' },
+				injects: [{ role: 'user', content: 'call-inj', position: 'in_chat', depth: 0 }],
+				custom_api: {
+					apiurl: 'https://example.test/v1',
+					model: 'gpt-x',
+					source: 'openai',
+					temperature: 0.5
+				},
+				tools: [{ type: 'function', function: { name: 'roll', parameters: {} } }],
+				json_schema: { name: 'Out', schema: { type: 'object' } },
+				ordered_prompts: [
+					...ORDERED_PROMPT_PLACEHOLDERS,
+					'unknown_marker',
+					{ role: 'assistant', content: 'ok' }
+				]
+			});
 
-		const genReq = requests[0].req;
-		assert.equal(genReq.mode, 'generate');
-		assert.equal(genReq.preset_name, 'MyPreset');
-		assert.equal(genReq.user_input, 'hello');
-		assert.equal(genReq.image, 'data:image/png;base64,AAAA');
-		assert.equal(genReq.max_chat_history, 12);
+			const genReq = requests[0].req;
+			assert.equal(genReq.mode, 'generate');
+			assert.equal(genReq.preset_name, 'MyPreset');
+			assert.equal(genReq.user_input, 'hello');
+			assert.equal(genReq.image, 'data:image/png;base64,AAAA');
+			assert.equal(genReq.max_chat_history, 12);
+			assert.equal(genReq.model, 'override-model');
+			assert.equal(genReq.temperature, 0.4);
+			assert.equal(genReq.top_p, 0.9);
+			assert.equal(genReq.max_tokens, 300);
+			assert.deepEqual(genReq.stop, ['STOP']);
 		assert.deepEqual(genReq.overrides, { char_description: 'desc', scenario: 'scene' });
 		assert.deepEqual(genReq.injects, [
 			{ role: 'system', content: 'active-sys', position: 'in_chat', depth: 1, order: 10 },
@@ -490,6 +500,21 @@ describe('CompatGenerateRunner — runCallGenerate (LittleWhiteBox contract)', (
 		assert.ok(Array.isArray(req.ordered_prompts));
 		assert.equal(req.ordered_prompts?.includes('dialogue_examples'), false);
 		assert.deepEqual(req.injects, [{ role: 'system', content: 'inj-1' }]);
+	});
+
+	it('supports components.list schema from LittleWhiteBox alongside overrides', async () => {
+		const { runner, requests } = createHarness();
+		const res = await runner.runCallGenerate({
+			userInput: 'hi',
+			components: {
+				list: ['charDescription', 'chatHistory', 'unknownKey'],
+				scenario: 'override-scene'
+			}
+		});
+		assert.equal(res.success, true);
+		assert.equal(res.metadata.mode, 'raw');
+		assert.deepEqual(requests[0].req.ordered_prompts, ['char_description', 'chat_history']);
+		assert.equal(requests[0].req.overrides?.scenario, 'override-scene');
 	});
 
 	it('triggers streaming automatically when onChunk is supplied even without enabled: true', async () => {
