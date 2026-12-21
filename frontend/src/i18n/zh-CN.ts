@@ -443,8 +443,7 @@ export const zhCN: Record<string, string> = {
 	'settings.userProfileExpand': '展开聊天列表',
 	'settings.userProfileCollapse': '收起聊天列表',
 	'settings.skillsInstall': '安装技能',
-	'settings.skillsEmpty':
-		'还没有技能。可以安装 SKILL.md 格式的写作技能，比如去 AI 味的 humanizer',
+	'settings.skillsEmpty': '无可用技能',
 	'settings.skillsRefresh': '从来源更新',
 	'settings.skillsRefreshing': '更新中…',
 	'settings.skillsRefreshed': '技能已更新',
@@ -536,8 +535,6 @@ export const zhCN: Record<string, string> = {
 	'chat.polishEdits': '修改（{count}）',
 	'chat.polishNoEdits': '无修改',
 	'chat.hiddenBadge': '已隐藏',
-	'chat.actionHide': '对 AI 隐藏',
-	'chat.actionUnhide': '取消隐藏',
 	'chat.showMessageBody': '展开',
 	'chat.hideMessageBody': '折叠',
 
