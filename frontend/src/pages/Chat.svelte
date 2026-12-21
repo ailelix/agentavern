@@ -1204,19 +1204,6 @@
 		}
 	}
 
-	async function toggleHidden(msg: ChatMessage) {
-		if (!chat) return;
-		try {
-			await api.patchMessageMeta(msg.id, { is_hidden: !Boolean(msg.is_hidden) });
-			const fresh = await api.getChat(chat.id);
-			chat = fresh;
-			await refreshSidePanels(fresh);
-			await refreshCompatIfLoaded(fresh.id);
-		} catch (err) {
-			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
-		}
-	}
-
 	async function confirmDeleteMessage() {
 		if (!chat || !deleteTarget) return;
 		const m = deleteTarget;
@@ -1350,7 +1337,6 @@
 								oncancelEdit={() => (editingMsgId = null)}
 								ondelete={() => (deleteTarget = msg)}
 								onbranch={() => branchMessage(msg)}
-								ontoggleHidden={() => toggleHidden(msg)}
 								onregenerate={handleRegenerate}
 								onopenPrompt={(mode) => {
 									if (promptMsgId === msg.id && promptMode === mode) {
