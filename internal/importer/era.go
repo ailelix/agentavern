@@ -19,7 +19,6 @@ var (
 	reERAGreetingInsert = regexp.MustCompile(`(?i)<VariableInsert(?:\s|>|/)`)
 	reERALoreMacro      = regexp.MustCompile(`(?i)\{\{\s*era(-withmeta)?\s*:`)
 	reERACmdMention     = regexp.MustCompile(`(?i)VariableInsert|VariableEdit|VariableDelete|VariablePatch|VariableThink`)
-	reERAOutputReq      = regexp.MustCompile(`输出|格式|必须|指令块|生成`)
 	reERACmdStrip       = []*regexp.Regexp{
 		regexp.MustCompile(`(?is)<VariableInsert(?:\s[^>]*)?>[\s\S]*?</VariableInsert>`),
 		regexp.MustCompile(`(?is)<VariableEdit(?:\s[^>]*)?>[\s\S]*?</VariableEdit>`),
@@ -184,21 +183,20 @@ func processCardERA(card *st.Card, entries []model.LoreEntry, scripts []model.Ca
 	// Categorize lorebook entries.
 	for i := range entries {
 		titleLower := strings.ToLower(entries[i].Title)
-		if strings.Contains(titleLower, "[era_update]") {
-			entries[i].Enabled = false
-			report.DisabledEntries = append(report.DisabledEntries, entries[i].Title)
-			addUnsupported("分步更新")
-			continue
-		}
 		if strings.Contains(titleLower, "[era_plan]") {
 			entries[i].Enabled = false
 			report.DisabledEntries = append(report.DisabledEntries, entries[i].Title)
 			addUnsupported("正文前规划")
 			continue
 		}
-		if reERACmdMention.MatchString(entries[i].Content) && reERAOutputReq.MatchString(entries[i].Content) {
+		if isERASyntaxEntry(entries[i].Title, entries[i].Content) {
 			entries[i].Enabled = false
 			report.OutputFormatEntries = append(report.OutputFormatEntries, entries[i].Title)
+			continue
+		}
+		if isERARuleEntry(entries[i].Title, entries[i].Content) {
+			entries[i].Content = convertERARuleEntry(entries[i].Content)
+			report.RuleEntries = append(report.RuleEntries, entries[i].Title)
 		}
 	}
 

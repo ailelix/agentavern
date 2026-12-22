@@ -84,8 +84,21 @@ func TestERACardSample(t *testing.T) {
 	if byTitle["ERA 变量操作规则"].Enabled {
 		t.Fatal("expected ERA 变量操作规则 to be disabled")
 	}
-	if byTitle["[era_update]更新规则"].Enabled {
-		t.Fatal("expected [era_update]更新规则 to be disabled")
+	if byTitle["ERA 表达式规则"].Enabled {
+		t.Fatal("expected ERA 表达式规则 to be disabled")
+	}
+
+	// The author's own variable rules must reach the model, pointed at state_patch instead of ERA blocks.
+	intent := byTitle["ERA 变量意图说明"]
+	wantIntent := eraRuleNote + "\n\n<变量说明>\n- `player.hp`：0到100，受伤时用 state_patch 减少，单楼最多-20。\n- `guild`：新成员登场时用 state_patch 新增完整条目。\n- 正文末尾必须写<小结>一句话</小结>。\n</变量说明>"
+	if !intent.Enabled || intent.Content != wantIntent {
+		t.Fatalf("ERA 变量意图说明 enabled=%v content:\n%s\nwant:\n%s", intent.Enabled, intent.Content, wantIntent)
+	}
+	if upd := byTitle["[era_update]更新规则"]; !upd.Enabled || !strings.Contains(upd.Content, "睡一觉加1，用 state_patch 更新") {
+		t.Fatalf("[era_update] rules should be kept and converted: enabled=%v %q", upd.Enabled, upd.Content)
+	}
+	if got := res.Report.ERA.RuleEntries; len(got) != 2 {
+		t.Fatalf("RuleEntries = %v, want the two author rule entries", got)
 	}
 	if !byTitle["状态说明"].Enabled {
 		t.Fatal("expected 状态说明 to stay enabled")
@@ -97,6 +110,22 @@ func TestERACardSample(t *testing.T) {
 	}
 	if len(scripts) != 1 || !scripts[0].IsERABundle {
 		t.Fatalf("expected ERA-Heron script IsERABundle=true, got %+v", scripts)
+	}
+}
+
+func TestConvertERARuleEntry(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"spaces around replaced tags", "用<VariableEdit>整体替换；`x` 用 <VariablePatch> 追加。", eraRuleNote + "\n\n用 state_patch 整体替换；`x` 用 state_patch 追加。"},
+		{"literal example blocks stay readable", "示例：\n<VariableEdit>\n{\"hp\":1}\n</VariableEdit>", eraRuleNote + "\n\n示例：\n<VariableEdit>\n{\"hp\":1}\n</VariableEdit>"},
+		{"single values keep updating", "体力 {{ERA:player.hp}}，低于20时改<VariableEdit>", eraRuleNote + "\n\n体力 {{ERA:player.hp}}，低于20时改 state_patch"},
+		{"wrapped dump removed, wrapper with other text kept", "<a>\n{{ era : $ALLDATA }}\n</a>\n<b>说明 {{ERA-withmeta:$ALLDATA}}</b>", eraRuleNote + "\n\n<b>说明</b>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := convertERARuleEntry(tt.in); got != tt.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
 	}
 }
 

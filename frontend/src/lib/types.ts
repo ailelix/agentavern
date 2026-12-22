@@ -20,6 +20,7 @@ export interface MVUReport {
 
 export interface ERAReport {
 	signals?: string[];
+	rule_entries?: string[];
 	output_format_entries?: string[];
 	disabled_entries?: string[];
 	bundle_scripts?: string[];

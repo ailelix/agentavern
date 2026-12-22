@@ -80,7 +80,8 @@ type MVUReport struct {
 type ERAReport struct {
 	Signals             []string `json:"signals,omitempty"`
 	OutputFormatEntries []string `json:"output_format_entries,omitempty"` // disabled
-	DisabledEntries     []string `json:"disabled_entries,omitempty"`      // [era_update] / [era_plan] etc., disabled
+	RuleEntries         []string `json:"rule_entries,omitempty"`          // author variable rules, kept and pointed at state_patch
+	DisabledEntries     []string `json:"disabled_entries,omitempty"`      // [era_plan], disabled
 	BundleScripts       []string `json:"bundle_scripts,omitempty"`        // marked as not executed
 	Unsupported         []string `json:"unsupported,omitempty"`           // recognized but unsupported features
 }

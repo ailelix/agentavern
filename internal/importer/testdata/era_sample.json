@@ -14,7 +14,10 @@
     "creator_notes": "Clean synthetic ERA sample card for tests.",
     "system_prompt": "",
     "post_history_instructions": "",
-    "tags": ["test", "era"],
+    "tags": [
+      "test",
+      "era"
+    ],
     "creator": "AgenTavern",
     "character_version": "1.0.0",
     "character_book": {
@@ -37,7 +40,7 @@
           "keys": [],
           "secondary_keys": [],
           "comment": "[era_update]更新规则",
-          "content": "分步更新规则说明。",
+          "content": "- `world.day`：睡一觉加1，用<VariableEdit>更新。",
           "constant": true,
           "selective": false,
           "insertion_order": 20,
@@ -55,6 +58,30 @@
           "insertion_order": 30,
           "enabled": true,
           "position": "before_char"
+        },
+        {
+          "id": 4,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "ERA 变量意图说明",
+          "content": "<变量说明>\n- `player.hp`：0到100，受伤时用<VariableEdit>减少，单楼最多-20。\n- `guild`：新成员登场时用<VariableInsert>新增完整条目。\n- 正文末尾必须写<小结>一句话</小结>。\n</变量说明>\n\n<变量结构>\n{{ERA-schema}}\n</变量结构>\n\n<当前变量>\n{{ERA:$ALLDATA}}\n</当前变量>\n\n{{ERA-issues}}",
+          "constant": true,
+          "selective": false,
+          "insertion_order": 4,
+          "enabled": true,
+          "position": "after_char"
+        },
+        {
+          "id": 5,
+          "keys": [],
+          "secondary_keys": [],
+          "comment": "ERA 表达式规则",
+          "content": "公式写在 <VariableEdit> 里，按格式输出。",
+          "constant": true,
+          "selective": false,
+          "insertion_order": 5,
+          "enabled": true,
+          "position": "after_char"
         }
       ]
     },
@@ -66,7 +93,9 @@
           "findRegex": "/<StatusPlaceHolderImpl\\/>/g",
           "replaceString": "```html\n<div id=\"status\">加载中…</div>\n<script>\nfunction render(stat) {\n  var p = (stat && stat.player) || {};\n  var el = document.getElementById('status');\n  if (el) el.textContent = (p.hp ?? '?') + ' / ' + (p.max_hp ?? '?') + ' | Gold: ' + (p.gold ?? '?');\n}\nasync function refresh() {\n  try {\n    if (typeof Era === 'undefined') return;\n    var res = typeof Era.getVarsAt === 'function' && typeof getCurrentMessageId === 'function'\n      ? await Era.getVarsAt(getCurrentMessageId())\n      : Era.getCurrentVars();\n    render(res && res.stat);\n  } catch (e) {}\n}\nif (typeof eventOn === 'function') {\n  eventOn('era:writeDone', function () { refresh(); });\n}\nrefresh();\n</script>\n```",
           "trimStrings": [],
-          "placement": [2],
+          "placement": [
+            2
+          ],
           "disabled": false,
           "markdownOnly": true,
           "promptOnly": false,

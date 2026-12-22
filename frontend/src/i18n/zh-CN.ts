@@ -76,6 +76,7 @@ export const zhCN: Record<string, string> = {
 	'report.mvuBundle': 'MVU 脚本包（内置接管）',
 	'report.era': 'ERA',
 	'report.eraSignals': '信号',
+	'report.eraRules': '变量规则（保留，改用 state_patch）',
 	'report.eraOutputFormat': '输出格式条目（已禁用）',
 	'report.eraDisabled': '已禁用条目',
 	'report.eraBundle': 'ERA 脚本包（内置接管）',

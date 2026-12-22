@@ -106,6 +106,9 @@
 				{#if report.era.signals?.length}
 					<li><span>{t('report.eraSignals')}：</span>{report.era.signals.join('、')}</li>
 				{/if}
+				{#if report.era.rule_entries?.length}
+					<li><span>{t('report.eraRules')}：</span>{report.era.rule_entries.join('、')}</li>
+				{/if}
 				{#if report.era.output_format_entries?.length}
 					<li>
 						<span>{t('report.eraOutputFormat')}：</span>{report.era.output_format_entries.join('、')}
