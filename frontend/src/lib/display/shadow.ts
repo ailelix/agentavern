@@ -55,6 +55,10 @@ details {
 	padding: 6px 10px;
 	margin: 0 0 0.7em;
 }
+/* Models write action choices as bare <option> tags, which browsers keep on one line by default. */
+option {
+	white-space: normal;
+}
 summary {
 	cursor: pointer;
 	color: var(--text-muted, #939db0);

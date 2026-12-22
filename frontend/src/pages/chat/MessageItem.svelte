@@ -627,6 +627,17 @@
 		min-width: 0;
 	}
 
+	/* The list never scrolls sideways; fixed-width card HTML scrolls inside its own message instead.
+	   The box reaches the bubble's edges (.msg side padding) so full-bleed cards don't become scrollable. */
+	@media (max-width: 767px) {
+		.shadow-host {
+			margin: 0 -16px;
+			padding: 0 16px;
+			overflow-x: auto;
+			overflow-y: hidden;
+		}
+	}
+
 	.edit-box {
 		display: flex;
 		flex-direction: column;
