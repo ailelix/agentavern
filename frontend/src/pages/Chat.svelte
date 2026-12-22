@@ -21,7 +21,7 @@
 	import { nextFollowBottom } from './chat/followBottom.ts';
 	import { consumeChatSSE, formatToolEventLine, type StreamMode } from './chat/stream.ts';
 	import { t } from '../i18n/index.ts';
-	import { api, ApiError, subscribeJobs } from '../lib/api.ts';
+	import { api, ApiError, openGetSSE, postSSE, subscribeJobs } from '../lib/api.ts';
 	import { compatReport, type CompatReportSnapshot } from '../lib/compatReport.ts';
 	import { clearChatDraft, getChatDraft, setChatDraft } from '../lib/navMemory.ts';
 	import { overlayIn, overlayOut, toolPanelIn, toolPanelOut } from '../lib/motion.ts';
@@ -49,6 +49,7 @@
 		ChatUsage,
 		CompatRenderItem,
 		JobInfo,
+		LiveInfo,
 		LorebookItem,
 		MessageStatePayload,
 		ModelProfile,
@@ -125,7 +126,12 @@
 	// Composer & streaming
 	let inputText = $state('');
 	let generating = $state(false);
+	let resuming = $state(false);
 	let abortCtrl: AbortController | null = null;
+	let destroyed = false;
+	let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	let wakeReconnect: ((reason: 'retry' | 'abort') => void) | null = null;
+	const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 10000];
 	let streamMode = $state<StreamMode | null>(null);
 	let polishTargetId = $state<number | null>(null);
 	let lastRetryAction = $state<(() => void) | null>(null);
@@ -338,8 +344,63 @@
 		}
 	}
 
+	function cancelReconnectWait() {
+		if (reconnectTimer) {
+			clearTimeout(reconnectTimer);
+			reconnectTimer = null;
+		}
+		const wake = wakeReconnect;
+		wakeReconnect = null;
+		if (wake) wake('abort');
+	}
+
+	function triggerReconnectNow() {
+		if (reconnectTimer) {
+			clearTimeout(reconnectTimer);
+			reconnectTimer = null;
+		}
+		const wake = wakeReconnect;
+		wakeReconnect = null;
+		if (wake) wake('retry');
+	}
+
+	function waitForReconnect(delayMs: number, signal: AbortSignal): Promise<'retry' | 'abort'> {
+		if (signal.aborted) return Promise.resolve('abort');
+		return new Promise((resolve) => {
+			const onAbort = () => {
+				cancelReconnectWait();
+			};
+			const finish = (reason: 'retry' | 'abort') => {
+				signal.removeEventListener('abort', onAbort);
+				if (reconnectTimer) {
+					clearTimeout(reconnectTimer);
+					reconnectTimer = null;
+				}
+				if (wakeReconnect === finish) {
+					wakeReconnect = null;
+				}
+				resolve(reason);
+			};
+			wakeReconnect = finish;
+			signal.addEventListener('abort', onAbort, { once: true });
+			if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+				reconnectTimer = setTimeout(() => finish('retry'), delayMs);
+			}
+		});
+	}
+
+	function handleOnline() {
+		if (resuming && generating) {
+			triggerReconnectNow();
+		}
+	}
+
 	function handleVisibilityChange() {
 		if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+		if (resuming && generating) {
+			triggerReconnectNow();
+			return;
+		}
 		if (!chat || generating || !getLoadedCompat()) return;
 		const now = Date.now();
 		if (now - lastVisibilityRefreshAt < VISIBILITY_REFRESH_MIN_MS) return;
@@ -427,8 +488,11 @@
 				if (failure) throw new Error(failure);
 			},
 			onStopGeneration: () => {
-				if (!abortCtrl) return false;
-				abortCtrl.abort();
+				if (!chat || (!generating && !abortCtrl)) return false;
+				void api.stopChatGeneration(chat.id).catch(() => {});
+				editPlayer.clear();
+				cancelReconnectWait();
+				abortCtrl?.abort();
 				return true;
 			},
 			onNewChat: async () => {
@@ -640,6 +704,15 @@
 	}
 
 	async function loadChat(targetChatId: number) {
+		cancelReconnectWait();
+		if (abortCtrl) {
+			abortCtrl.abort();
+			abortCtrl = null;
+		}
+		generating = false;
+		resuming = false;
+		streamMode = null;
+		polishTargetId = null;
 		cleanupScripts();
 		if (unsubJobs) {
 			unsubJobs();
@@ -722,6 +795,9 @@
 			if (chat?.id === targetChatId) {
 				await emitMessagesRendered(chat.messages);
 			}
+			if (chat?.id === targetChatId && !destroyed && !generating && chat.live && !chat.live.done) {
+				resumeLiveFromDetail(chat, chat.live);
+			}
 		}
 	}
 
@@ -730,6 +806,7 @@
 			compatSnap = s;
 		});
 		document.addEventListener('visibilitychange', handleVisibilityChange);
+		window.addEventListener('online', handleOnline);
 	});
 
 	// Only `id` may be a dependency: loadChat reads and resets a lot of component state
@@ -805,7 +882,10 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
 		document.removeEventListener('visibilitychange', handleVisibilityChange);
+		window.removeEventListener('online', handleOnline);
+		cancelReconnectWait();
 		if (visibilityRefreshTimer) {
 			clearTimeout(visibilityRefreshTimer);
 			visibilityRefreshTimer = null;
@@ -903,19 +983,44 @@
 		}
 	});
 
+	function resumeLiveFromDetail(detail: ChatDetail, live: LiveInfo) {
+		if (destroyed || chat?.id !== detail.id || generating) return;
+		const targetPolish =
+			live.kind === 'polish'
+				? detail.messages.find((m) => m.id === live.target_message_id)
+				: undefined;
+		void runSSEStream(
+			live.kind,
+			`/api/chats/${detail.id}/live`,
+			undefined,
+			undefined,
+			targetPolish,
+			undefined,
+			true
+		);
+	}
+
 	async function runSSEStream(
 		mode: StreamMode,
 		endpoint: string,
 		body: unknown,
 		optimisticUserText?: string,
 		targetMsgForPolish?: ChatMessage,
-		requestedCompatType?: CompatMessageRenderType
+		requestedCompatType?: CompatMessageRenderType,
+		resumeLive = false
 	): Promise<string | null> {
 		if (!chat || generating) return t('chat.generationBusy');
 		let failure: string | null = null;
 		const chatId = chat.id;
 		const prevMessages = chat.messages;
 		const previousLastMessage = prevMessages[prevMessages.length - 1];
+		let prevLastAssistantId: number | null = null;
+		for (let i = prevMessages.length - 1; i >= 0; i--) {
+			if (prevMessages[i].role === 'assistant' && prevMessages[i].id > 0) {
+				prevLastAssistantId = prevMessages[i].id;
+				break;
+			}
+		}
 		const optimisticUserFloor = optimisticUserText !== undefined ? prevMessages.length : null;
 		// MVU reports one update per AI floor; "before" is the state the turn started from.
 		const mvuBaseFloor = targetMsgForPolish?.floor ?? prevMessages.length - 1;
@@ -933,6 +1038,7 @@
 			requestedCompatType ?? (mode === 'regenerate' ? 'regenerate' : 'normal');
 
 		generating = true;
+		resuming = resumeLive;
 		streamMode = mode;
 		polishTargetId = targetMsgForPolish ? targetMsgForPolish.id : null;
 		resetStreamState();
@@ -962,140 +1068,281 @@
 			chat = { ...chat, messages: [...prevMessages, tempUser] };
 		}
 
-		abortCtrl = new AbortController();
-		// Sending shows the user's own message; other modes leave the view where the user put it.
-		if (mode === 'send') await scrollToBottom();
-		const compatGenType =
-			mode === 'send' ? 'normal' : mode === 'regenerate' ? 'regenerate' : 'polish';
-		if (optimisticUserFloor !== null) {
-			await emitIfCompatLoaded('message_sent', optimisticUserFloor, compatRenderType);
-			const optimisticUser = chat.messages[optimisticUserFloor];
-			if (optimisticUser) await emitMessagesRendered([optimisticUser]);
-		}
-		await emitIfCompatLoaded('generation_started', compatGenType, {}, false);
-		await emitIfCompatLoaded('GENERATION_AFTER_COMMANDS', compatGenType, {}, false);
-		await getLoadedCompat()?.flushWrites?.();
+		const localCtrl = new AbortController();
+		abortCtrl = localCtrl;
+		const signal = localCtrl.signal;
 
+		// Sending shows the user's own message; other modes leave the view where the user put it.
+		if (!resumeLive && mode === 'send') await scrollToBottom();
 		let requestBody = body;
-		if (mode === 'send' || mode === 'regenerate') {
-			const injects = consumeInjectedPromptsIfLoaded();
-			if (injects.length > 0) {
-				requestBody = body && typeof body === 'object' ? { ...body, injects } : { injects };
+		if (!resumeLive) {
+			const compatGenType =
+				mode === 'send' ? 'normal' : mode === 'regenerate' ? 'regenerate' : 'polish';
+			if (optimisticUserFloor !== null) {
+				await emitIfCompatLoaded('message_sent', optimisticUserFloor, compatRenderType);
+				const optimisticUser = chat.messages[optimisticUserFloor];
+				if (optimisticUser) await emitMessagesRendered([optimisticUser]);
+			}
+			await emitIfCompatLoaded('generation_started', compatGenType, {}, false);
+			await emitIfCompatLoaded('GENERATION_AFTER_COMMANDS', compatGenType, {}, false);
+			await getLoadedCompat()?.flushWrites?.();
+
+			if (mode === 'send' || mode === 'regenerate') {
+				const injects = consumeInjectedPromptsIfLoaded();
+				if (injects.length > 0) {
+					requestBody = body && typeof body === 'object' ? { ...body, injects } : { injects };
+				}
 			}
 		}
 
-		try {
-			await consumeChatSSE(endpoint, requestBody, abortCtrl.signal, {
-				onDelta: (step, txt) => {
-					activityTool = null;
-					if (!stepOrder.includes(step)) {
-						stepOrder = [...stepOrder, step];
-					}
-					stepTexts = { ...stepTexts, [step]: (stepTexts[step] ?? '') + txt };
-					const accumulated = stepOrder.map((s) => stepTexts[s] ?? '').join('');
-					void emitIfCompatLoaded('stream_token_received', accumulated);
-				},
-				onScratch: (step, txt) => {
-					const moved = txt || stepTexts[step] || '';
-					if (moved.trim()) {
-						streamScratches = [...streamScratches, moved];
-					}
-					if (step in stepTexts) {
-						const next = { ...stepTexts };
-						delete next[step];
-						stepTexts = next;
-						stepOrder = stepOrder.filter((s) => s !== step);
-					}
-				},
-				onToolCall: (_step, name, summary) => {
-					activityTool = name;
-					streamTools = [...streamTools, formatToolEventLine(name, summary)];
-				},
-				onToolResult: () => {
-					completedToolSteps += 1;
-				},
-				onDraftEdit: (oldStr, newStr) => {
-					editPlayer.enqueue(oldStr, newStr);
-				},
-				onDone: async (saved) => {
-					await editPlayer.whenIdle();
-					const mvuFloor = saved?.floor ?? generatedFloor;
-					const turnStartData = turnStartMvu?.[mvuBaseFloor];
-					const oldMvuData =
-						mvuFloor !== null && turnStartData ? { [mvuFloor]: turnStartData } : null;
+		const finishCompletedTurn = async (fresh: ChatDetail, saved: ChatMessage | undefined) => {
+			const mvuFloor = saved?.floor ?? generatedFloor;
+			const turnStartData = turnStartMvu?.[mvuBaseFloor];
+			const oldMvuData = mvuFloor !== null && turnStartData ? { [mvuFloor]: turnStartData } : null;
+			chat = fresh;
+			await refreshSidePanels(fresh);
+			await refreshCompatIfLoaded(fresh.id);
+			await emitEraWriteDoneIfLoaded();
+			const mvuTargetFloor = saved?.floor ?? generatedFloor;
+			const mvuTargetMsg =
+				fresh.messages.find((message) => message.floor === mvuTargetFloor) ?? saved ?? null;
+			if (!getLoadedCompat() && isMvuPendingMessage(mvuTargetMsg)) {
+				await ensureCompatLoaded(fresh.id);
+			}
+			const mvuCommitted = await maybeAutoParseMvuMessageIfLoaded(saved?.floor);
+			const currentChat = mvuCommitted && chat?.id === chatId ? chat : fresh;
+			await emitMvuVariableUpdatesIfLoaded(oldMvuData);
+			finishGenerationInjectsIfLoaded();
+			await emitIfCompatLoaded('generation_ended', currentChat.messages.length);
+			await emitIfCompatLoaded(
+				'message_received',
+				saved?.floor ?? Math.max(0, currentChat.messages.length - 1),
+				compatRenderType
+			);
+			resetStreamState();
+			regenInPlaceId = null;
+			const renderedMessage =
+				currentChat.messages.find(
+					(message) => message.floor === (saved?.floor ?? generatedFloor)
+				) ?? saved;
+			if (renderedMessage) {
+				await emitMessagesRendered([renderedMessage], compatRenderType);
+			}
+		};
+
+		const handleStreamError = async (
+			msg: string,
+			_receivedAnyEvent: boolean,
+			status?: number,
+			code?: string
+		) => {
+			editPlayer.clear();
+			failure = msg;
+			if (destroyed || chat?.id !== chatId) return;
+			if (status !== undefined) {
+				if (status === 409 && code === 'no_profile') {
+					noProfileError = true;
+				}
+				if (optimisticUserText !== undefined && chat) {
+					chat = { ...chat, messages: prevMessages };
+					inputText = optimisticUserText;
+					setChatDraft(chatId, optimisticUserText);
+				}
+			} else {
+				try {
 					const fresh = await api.getChat(chatId);
+					if (destroyed || chat?.id !== chatId) return;
+					chat = fresh;
+					const last = fresh.messages[fresh.messages.length - 1];
+					if (last?.role === 'user' && last.id > 0) {
+						lastRetryAction = () => handleRegenerate();
+					}
+				} catch {
+					// keep existing messages if refresh fails
+				}
+			}
+			streamError = msg;
+			finishGenerationInjectsIfLoaded();
+			await emitIfCompatLoaded('generation_stopped');
+		};
+
+		const handleAbortCleanup = async (receivedAnyEvent: boolean) => {
+			failure = t('chat.generationAborted');
+			if (destroyed || chat?.id !== chatId) return;
+			if (!receivedAnyEvent && optimisticUserText !== undefined && chat) {
+				chat = { ...chat, messages: prevMessages };
+			}
+			try {
+				const fresh = await api.getChat(chatId);
+				if (destroyed || chat?.id !== chatId) return;
+				chat = fresh;
+			} catch {
+				// ignore
+			}
+			resetStreamState();
+			regenInPlaceId = null;
+			finishGenerationInjectsIfLoaded();
+			await emitIfCompatLoaded('generation_stopped');
+		};
+
+		const handleNoLiveOnResume = async () => {
+			try {
+				const fresh = await api.getChat(chatId);
+				if (destroyed || chat?.id !== chatId) return;
+				const latest = fresh.messages[fresh.messages.length - 1];
+				if (latest?.role === 'assistant' && latest.id > 0 && latest.id !== prevLastAssistantId) {
+					await finishCompletedTurn(fresh, latest);
+				} else {
 					chat = fresh;
 					await refreshSidePanels(fresh);
 					await refreshCompatIfLoaded(fresh.id);
-					await emitEraWriteDoneIfLoaded();
-					const mvuTargetFloor = saved?.floor ?? generatedFloor;
-					const mvuTargetMsg =
-						fresh.messages.find((message) => message.floor === mvuTargetFloor) ?? saved ?? null;
-					if (!getLoadedCompat() && isMvuPendingMessage(mvuTargetMsg)) {
-						await ensureCompatLoaded(fresh.id);
-					}
-					const mvuCommitted = await maybeAutoParseMvuMessageIfLoaded(saved?.floor);
-					const currentChat = mvuCommitted && chat?.id === chatId ? chat : fresh;
-					await emitMvuVariableUpdatesIfLoaded(oldMvuData);
-					finishGenerationInjectsIfLoaded();
-					await emitIfCompatLoaded('generation_ended', currentChat.messages.length);
-					await emitIfCompatLoaded(
-						'message_received',
-						saved?.floor ?? Math.max(0, currentChat.messages.length - 1),
-						compatRenderType
-					);
-					resetStreamState();
-					regenInPlaceId = null;
-					const renderedMessage =
-						currentChat.messages.find(
-							(message) => message.floor === (saved?.floor ?? generatedFloor)
-						) ?? saved;
-					if (renderedMessage) {
-						await emitMessagesRendered([renderedMessage], compatRenderType);
-					}
-				},
-				onError: async (msg, receivedAnyEvent, status, code) => {
-					editPlayer.clear();
-					failure = msg;
-					if (status === 409 && code === 'no_profile') {
-						noProfileError = true;
-					}
-					if (!receivedAnyEvent && optimisticUserText !== undefined && chat) {
-						chat = { ...chat, messages: prevMessages };
-						inputText = optimisticUserText;
-						setChatDraft(chatId, optimisticUserText);
-					} else if (receivedAnyEvent) {
-						try {
-							chat = await api.getChat(chatId);
-						} catch {
-							// keep existing messages if refresh fails
-						}
-					}
-					streamError = msg;
-					finishGenerationInjectsIfLoaded();
-					await emitIfCompatLoaded('generation_stopped');
-				},
-				onAbort: async (receivedAnyEvent) => {
-					failure = t('chat.generationAborted');
-					if (!receivedAnyEvent && optimisticUserText !== undefined && chat) {
-						chat = { ...chat, messages: prevMessages };
-					}
-					try {
-						chat = await api.getChat(chatId);
-					} catch {
-						// ignore
-					}
 					resetStreamState();
 					regenInPlaceId = null;
 					finishGenerationInjectsIfLoaded();
 					await emitIfCompatLoaded('generation_stopped');
 				}
-			});
+			} catch {
+				// ignore refresh failure
+			}
+		};
+
+		try {
+			let currentMode: 'initial' | 'reconnect' = resumeLive ? 'reconnect' : 'initial';
+			let reconnectAttempt = 0;
+			let doneProcessing = false;
+
+			while (!doneProcessing && !signal.aborted && !destroyed) {
+				let source;
+				if (currentMode === 'initial') {
+					source = postSSE(endpoint, requestBody, signal);
+				} else {
+					resuming = true;
+					try {
+						source = await openGetSSE(`/api/chats/${chatId}/live`, signal);
+					} catch (err) {
+						if (
+							signal.aborted ||
+							destroyed ||
+							(err instanceof DOMException && err.name === 'AbortError')
+						) {
+							await handleAbortCleanup(false);
+							break;
+						}
+						if (err instanceof ApiError) {
+							await handleStreamError(err.message, false, err.status, err.code);
+							break;
+						}
+						const delay =
+							RECONNECT_BACKOFF_MS[Math.min(reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)];
+						reconnectAttempt += 1;
+						const wake = await waitForReconnect(delay, signal);
+						if (wake === 'abort' || destroyed) {
+							await handleAbortCleanup(false);
+							break;
+						}
+						continue;
+					}
+					if (source === null) {
+						await handleNoLiveOnResume();
+						break;
+					}
+					resetStreamState();
+					if (targetMsgForPolish) {
+						polishDraftText = targetMsgForPolish.content;
+					}
+					resuming = false;
+					reconnectAttempt = 0;
+				}
+
+				let shouldReconnect = false;
+				let retryImmediately = false;
+				let disconnectedAfterEvent = false;
+				await consumeChatSSE(source, signal, {
+					onDelta: (step, txt) => {
+						activityTool = null;
+						if (!stepOrder.includes(step)) {
+							stepOrder = [...stepOrder, step];
+						}
+						stepTexts = { ...stepTexts, [step]: (stepTexts[step] ?? '') + txt };
+						const accumulated = stepOrder.map((s) => stepTexts[s] ?? '').join('');
+						void emitIfCompatLoaded('stream_token_received', accumulated);
+					},
+					onScratch: (step, txt) => {
+						const moved = txt || stepTexts[step] || '';
+						if (moved.trim()) {
+							streamScratches = [...streamScratches, moved];
+						}
+						if (step in stepTexts) {
+							const next = { ...stepTexts };
+							delete next[step];
+							stepTexts = next;
+							stepOrder = stepOrder.filter((s) => s !== step);
+						}
+					},
+					onToolCall: (_step, name, summary) => {
+						activityTool = name;
+						streamTools = [...streamTools, formatToolEventLine(name, summary)];
+					},
+					onToolResult: () => {
+						completedToolSteps += 1;
+					},
+					onDraftEdit: (oldStr, newStr) => {
+						editPlayer.enqueue(oldStr, newStr);
+					},
+					onDone: async (saved) => {
+						doneProcessing = true;
+						await editPlayer.whenIdle();
+						if (destroyed || chat?.id !== chatId) return;
+						const fresh = await api.getChat(chatId);
+						if (destroyed || chat?.id !== chatId) return;
+						await finishCompletedTurn(fresh, saved);
+					},
+					onError: async (msg, receivedAnyEvent, status, code) => {
+						if (status === 409 && code === 'busy') {
+							shouldReconnect = true;
+							retryImmediately = true;
+							reconnectAttempt = 0;
+							return;
+						}
+						doneProcessing = true;
+						await handleStreamError(msg, receivedAnyEvent, status, code);
+					},
+					onDisconnect: async (receivedAnyEvent) => {
+						shouldReconnect = true;
+						retryImmediately = false;
+						disconnectedAfterEvent = receivedAnyEvent;
+					},
+					onAbort: async (receivedAnyEvent) => {
+						doneProcessing = true;
+						await handleAbortCleanup(receivedAnyEvent);
+					}
+				});
+
+				if (doneProcessing || !shouldReconnect || signal.aborted || destroyed) {
+					break;
+				}
+				currentMode = 'reconnect';
+				resuming = true;
+				if (!retryImmediately) {
+					const delay =
+						RECONNECT_BACKOFF_MS[Math.min(reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)];
+					reconnectAttempt += 1;
+					const wake = await waitForReconnect(delay, signal);
+					if (wake === 'abort' || destroyed) {
+						await handleAbortCleanup(disconnectedAfterEvent);
+						break;
+					}
+				}
+			}
 		} finally {
-			generating = false;
-			abortCtrl = null;
-			streamMode = null;
-			polishTargetId = null;
+			cancelReconnectWait();
+			if (abortCtrl === localCtrl) {
+				generating = false;
+				resuming = false;
+				abortCtrl = null;
+				streamMode = null;
+				polishTargetId = null;
+			}
 		}
 		return failure;
 	}
@@ -1418,14 +1665,18 @@
 						bind:value={inputText}
 						bind:menuButton={menuAnchorEl}
 						{generating}
-						activity={activityLabel(activityTool)}
+						activity={resuming ? t('chat.resumingGeneration') : activityLabel(activityTool)}
 						{noProfile}
 						onsend={handleSend}
 						oninput={(text) => {
 							if (chat) setChatDraft(chat.id, text);
 						}}
 						onstop={() => {
+							if (chat) {
+								void api.stopChatGeneration(chat.id).catch(() => {});
+							}
 							editPlayer.clear();
+							cancelReconnectWait();
 							abortCtrl?.abort();
 						}}
 						onmenu={() => (toolMenuOpen = !toolMenuOpen)}

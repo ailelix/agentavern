@@ -491,6 +491,7 @@ export const zhCN: Record<string, string> = {
 	'chat.inputPlaceholder': 'Enter 发送，Shift+Enter 换行',
 	'chat.generatingCompact': '生成中…（{k}/{max}）',
 	'chat.generatingWaiting': '生成中…',
+	'chat.resumingGeneration': '正在恢复生成…',
 	'chat.toolCallsProgress': '工具调用（{k}/{max}）',
 	'chat.toolCallsCount': '工具调用（{count}）',
 	'chat.streamError': '生成失败',

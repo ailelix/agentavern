@@ -664,6 +664,13 @@ export interface ChatDisplayInfo {
 	render_depth: number;
 }
 
+export interface LiveInfo {
+	kind: 'send' | 'regenerate' | 'polish';
+	target_message_id: number;
+	started_at: string;
+	done: boolean;
+}
+
 export interface ChatDetail {
 	id: number;
 	character_id: number;
@@ -677,6 +684,7 @@ export interface ChatDetail {
 	title: string;
 	current_leaf_id: number | null;
 	has_state: boolean;
+	live?: LiveInfo | null;
 	display: ChatDisplayInfo;
 	created_at: string;
 	updated_at: string;

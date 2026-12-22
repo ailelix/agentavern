@@ -1,8 +1,14 @@
 import { t } from '../../i18n/index.ts';
-import { ApiError, postSSE } from '../../lib/api.ts';
+import { ApiError } from '../../lib/apiError.ts';
 import type { ChatMessage } from '../../lib/types.ts';
 
 export type StreamMode = 'send' | 'regenerate' | 'polish';
+
+export interface SSEEvent {
+	event: string;
+	data: unknown;
+	id?: string;
+}
 
 export interface StreamHandlers {
 	onDelta: (step: number, text: string) => void;
@@ -12,6 +18,7 @@ export interface StreamHandlers {
 	onDraftEdit: (oldText: string, newText: string) => void;
 	onDone: (saved: ChatMessage | undefined) => Promise<void> | void;
 	onError: (msg: string, receivedAnyEvent: boolean, status?: number, code?: string) => Promise<void> | void;
+	onDisconnect: (receivedAnyEvent: boolean) => Promise<void> | void;
 	onAbort: (receivedAnyEvent: boolean) => Promise<void> | void;
 }
 
@@ -41,15 +48,14 @@ export function formatToolEventLine(name: string, summary: string): string {
 }
 
 export async function consumeChatSSE(
-	endpoint: string,
-	body: unknown,
+	source: AsyncIterable<SSEEvent>,
 	signal: AbortSignal,
 	handlers: StreamHandlers
 ): Promise<void> {
 	let receivedAnyEvent = false;
 	let sawDoneOrError = false;
 	try {
-		for await (const ev of postSSE(endpoint, body, signal)) {
+		for await (const ev of source) {
 			receivedAnyEvent = true;
 			const data = (ev.data ?? {}) as Record<string, unknown>;
 			switch (ev.event) {
@@ -100,8 +106,12 @@ export async function consumeChatSSE(
 				}
 			}
 		}
-		if (!sawDoneOrError && !signal.aborted) {
-			await handlers.onError(t('chat.streamError'), receivedAnyEvent);
+		if (!sawDoneOrError) {
+			if (signal.aborted) {
+				await handlers.onAbort(receivedAnyEvent);
+			} else {
+				await handlers.onDisconnect(receivedAnyEvent);
+			}
 		}
 	} catch (err) {
 		if (err instanceof DOMException && err.name === 'AbortError') {
@@ -109,7 +119,7 @@ export async function consumeChatSSE(
 		} else if (err instanceof ApiError) {
 			await handlers.onError(err.message, receivedAnyEvent, err.status, err.code);
 		} else {
-			await handlers.onError(t('chat.streamError'), receivedAnyEvent);
+			await handlers.onDisconnect(receivedAnyEvent);
 		}
 	}
 }

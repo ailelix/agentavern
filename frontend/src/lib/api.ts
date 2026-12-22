@@ -63,18 +63,9 @@ import type {
 } from './types.ts';
 import type { CharacterStateTemplate } from './types.ts';
 
-export class ApiError extends Error {
-	status: number;
-	code: string;
-	variableRevision?: number;
+import { ApiError } from './apiError.ts';
 
-	constructor(status: number, code: string, message: string, variableRevision?: number) {
-		super(message);
-		this.status = status;
-		this.code = code;
-		this.variableRevision = variableRevision;
-	}
-}
+export { ApiError };
 
 const variableRevisions = new Map<string, number>();
 
@@ -174,30 +165,10 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 export interface SSEEvent {
 	event: string;
 	data: unknown;
+	id?: string;
 }
 
-export async function* postSSE(
-	path: string,
-	body?: unknown,
-	signal?: AbortSignal
-): AsyncGenerator<SSEEvent> {
-	const headers: Record<string, string> = {};
-	let encoded: string | undefined;
-	if (body !== undefined) {
-		headers['Content-Type'] = 'application/json';
-		encoded = JSON.stringify(body);
-	}
-
-	const res = await fetch(path, {
-		method: 'POST',
-		headers,
-		body: encoded,
-		signal
-	});
-
-	if (!res.ok) {
-		throw await parseErrorResponse(res);
-	}
+async function* readSSEStream(res: Response): AsyncGenerator<SSEEvent> {
 	if (!res.body) {
 		throw new ApiError(500, 'internal', '服务器未返回流式响应');
 	}
@@ -206,13 +177,16 @@ export async function* postSSE(
 	const decoder = new TextDecoder('utf-8');
 	let buffer = '';
 	let curEvent = '';
+	let curId = '';
 	let curData: string[] = [];
 
 	const flushFrame = (): SSEEvent | null => {
-		if (!curEvent && curData.length === 0) return null;
+		if (!curEvent && !curId && curData.length === 0) return null;
 		const eventName = curEvent || 'message';
 		const rawData = curData.join('\n');
+		const id = curId || undefined;
 		curEvent = '';
+		curId = '';
 		curData = [];
 		let parsed: unknown = rawData;
 		if (rawData) {
@@ -222,7 +196,7 @@ export async function* postSSE(
 				parsed = rawData;
 			}
 		}
-		return { event: eventName, data: parsed };
+		return id !== undefined ? { event: eventName, data: parsed, id } : { event: eventName, data: parsed };
 	};
 
 	try {
@@ -247,7 +221,9 @@ export async function* postSSE(
 				if (line.startsWith(':')) {
 					continue;
 				}
-				if (line.startsWith('event:')) {
+				if (line.startsWith('id:')) {
+					curId = line.slice(3).trim();
+				} else if (line.startsWith('event:')) {
 					curEvent = line.slice(6).trim();
 				} else if (line.startsWith('data:')) {
 					curData.push(line.slice(5).trimStart());
@@ -259,7 +235,9 @@ export async function* postSSE(
 		if (tail) buffer += tail;
 		if (buffer.trim()) {
 			for (const rawLine of buffer.split(/\r?\n/)) {
-				if (rawLine.startsWith('event:')) {
+				if (rawLine.startsWith('id:')) {
+					curId = rawLine.slice(3).trim();
+				} else if (rawLine.startsWith('event:')) {
 					curEvent = rawLine.slice(6).trim();
 				} else if (rawLine.startsWith('data:')) {
 					curData.push(rawLine.slice(5).trimStart());
@@ -271,6 +249,55 @@ export async function* postSSE(
 	} finally {
 		reader.releaseLock();
 	}
+}
+
+export async function* postSSE(
+	path: string,
+	body?: unknown,
+	signal?: AbortSignal
+): AsyncGenerator<SSEEvent> {
+	const headers: Record<string, string> = {};
+	let encoded: string | undefined;
+	if (body !== undefined) {
+		headers['Content-Type'] = 'application/json';
+		encoded = JSON.stringify(body);
+	}
+
+	const res = await fetch(path, {
+		method: 'POST',
+		headers,
+		body: encoded,
+		signal
+	});
+
+	if (!res.ok) {
+		throw await parseErrorResponse(res);
+	}
+	yield* readSSEStream(res);
+}
+
+export async function* getSSE(path: string, signal?: AbortSignal): AsyncGenerator<SSEEvent> {
+	const stream = await openGetSSE(path, signal);
+	if (!stream) return;
+	yield* stream;
+}
+
+/** Opens a GET SSE stream, returning null on 204 No Content so callers can distinguish idle from EOF. */
+export async function openGetSSE(
+	path: string,
+	signal?: AbortSignal
+): Promise<AsyncGenerator<SSEEvent> | null> {
+	const res = await fetch(path, {
+		method: 'GET',
+		signal
+	});
+	if (res.status === 204) {
+		return null;
+	}
+	if (!res.ok) {
+		throw await parseErrorResponse(res);
+	}
+	return readSSEStream(res);
 }
 
 export function subscribeJobs(chatId: number, onUpdate: (jobs: JobInfo[]) => void): () => void {
@@ -1014,5 +1041,7 @@ export const api = {
 		apiFetch<Skill[]>(`/api/chats/${chatId}/skills`, {
 			method: 'PUT',
 			body: JSON.stringify({ ids })
-		})
+		}),
+	stopChatGeneration: (chatId: number) =>
+		apiFetch<void>(`/api/chats/${chatId}/stop`, { method: 'POST' })
 };
