@@ -111,26 +111,35 @@ func (r *liveRun) stop() bool {
 	return true
 }
 
-func (r *liveRun) pump(s *Service, out <-chan Event, mu *sync.Mutex, cancel context.CancelFunc) {
-	for ev := range out {
-		r.mu.Lock()
-		r.nextSeq++
-		seqEv := SeqEvent{
-			Seq:   r.nextSeq,
-			Event: ev,
-		}
-		r.events = append(r.events, seqEv)
-		for sub := range r.subs {
-			select {
-			case sub.ch <- seqEv:
-			default:
-				delete(r.subs, sub)
-				close(sub.ch)
-			}
-		}
-		r.mu.Unlock()
-	}
+func (r *liveRun) setTargetMsgID(id uint64) {
+	r.mu.Lock()
+	r.targetMsgID = id
+	r.mu.Unlock()
+}
 
+func (r *liveRun) emit(ev Event) {
+	r.mu.Lock()
+	r.nextSeq++
+	seqEv := SeqEvent{
+		Seq:   r.nextSeq,
+		Event: ev,
+	}
+	r.events = append(r.events, seqEv)
+	for sub := range r.subs {
+		select {
+		case sub.ch <- seqEv:
+		default:
+			delete(r.subs, sub)
+			close(sub.ch)
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *liveRun) finish(s *Service, mu *sync.Mutex, cancel context.CancelFunc, finalErr error) {
+	if finalErr != nil {
+		r.emit(Event{Kind: "error", Err: finalErr})
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -157,6 +166,24 @@ func (r *liveRun) pump(s *Service, out <-chan Event, mu *sync.Mutex, cancel cont
 	}
 }
 
+func (r *liveRun) run(s *Service, mu *sync.Mutex, cancel context.CancelFunc, work func(out chan<- Event)) *Subscription {
+	out := make(chan Event, 64)
+	sub, _ := r.subscribe()
+
+	go func() {
+		for ev := range out {
+			r.emit(ev)
+		}
+		r.finish(s, mu, cancel, nil)
+	}()
+	go func() {
+		defer close(out)
+		work(out)
+	}()
+
+	return sub
+}
+
 func (s *Service) liveRetention() time.Duration {
 	if s.liveRetentionDur > 0 {
 		return s.liveRetentionDur
@@ -164,15 +191,7 @@ func (s *Service) liveRetention() time.Duration {
 	return defaultLiveRetention
 }
 
-func (s *Service) startLive(
-	chatID uint64,
-	kind string,
-	targetMsgID uint64,
-	mu *sync.Mutex,
-	cancel context.CancelFunc,
-	work func(out chan<- Event),
-) *Subscription {
-	out := make(chan Event, 64)
+func (s *Service) beginLive(chatID uint64, kind string, targetMsgID uint64, cancel context.CancelFunc) *liveRun {
 	r := &liveRun{
 		chatID:      chatID,
 		kind:        kind,
@@ -181,16 +200,8 @@ func (s *Service) startLive(
 		cancel:      cancel,
 		subs:        make(map[*liveSub]struct{}),
 	}
-	sub, _ := r.subscribe()
 	s.live.Store(chatID, r)
-
-	go r.pump(s, out, mu, cancel)
-	go func() {
-		defer close(out)
-		work(out)
-	}()
-
-	return sub
+	return r
 }
 
 // Attach subscribes to an active or recently finished generation for chatID.

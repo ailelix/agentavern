@@ -87,6 +87,7 @@ type Service struct {
 	locks            sync.Map // chatID (uint64) -> *sync.Mutex
 	live             sync.Map // chatID (uint64) -> *liveRun
 	liveRetentionDur time.Duration
+	beforePrep       func(ctx context.Context, chatID uint64) error // optional test hook
 	userProfileMu    sync.Mutex
 }
 
@@ -660,30 +661,38 @@ func (s *Service) renderGreeting(ctx context.Context, ch *model.Character, chatI
 	return rendered
 }
 
+func (s *Service) runPrepHook(ctx context.Context, chatID uint64) error {
+	if s.beforePrep != nil {
+		if err := s.beforePrep(ctx, chatID); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
 // Send applies storage-side user regexes, appends the user message, and runs an Agent turn
 // detached from ctx. Cancelling ctx does not stop the generation; call Stop to cancel it.
-func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects ...prompt.ScriptInject) (*Subscription, error) {
+func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects ...prompt.ScriptInject) (sub *Subscription, retErr error) {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	keepCancel := false
-	defer func() {
-		if !keepCancel {
-			cancel()
-		}
-	}()
 
 	mu := s.chatLock(chatID)
 	if !mu.TryLock() {
+		cancel()
 		return nil, ErrBusy
 	}
 
-	unlockOnErr := true
+	live := s.beginLive(chatID, "send", 0, cancel)
+	started := false
 	defer func() {
-		if unlockOnErr {
-			mu.Unlock()
+		if !started {
+			live.finish(s, mu, cancel, retErr)
 		}
 	}()
 
 	s.waitPendingJobs(runCtx, chatID)
+	if err := s.runPrepHook(runCtx, chatID); err != nil {
+		return nil, err
+	}
 
 	turnCtx, err := s.loadTurnContext(runCtx, chatID)
 	if err != nil {
@@ -708,18 +717,22 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects 
 	userRules := prompt.Select(turnCtx.regexes, 1, false)
 	storedText := prompt.ApplyScripts(userRules, text, 0, turnCtx.macros)
 
+	if err := runCtx.Err(); err != nil {
+		return nil, err
+	}
+
 	if leaf != nil && leaf.Role == "user" && string(leaf.Content) == storedText {
 		children, err := s.store.Children(runCtx, &leaf.ID, turnCtx.chat.ID)
 		if err != nil {
 			return nil, fmt.Errorf("check leaf children: %w", err)
 		}
 		if len(children) == 0 {
-			sub, err := s.startTurn(runCtx, cancel, "send", mu, turnCtx, leaf.ID)
+			live.setTargetMsgID(leaf.ID)
+			sub, err = s.startTurn(runCtx, cancel, live, mu, turnCtx, leaf.ID)
 			if err != nil {
 				return nil, err
 			}
-			unlockOnErr = false
-			keepCancel = true
+			started = true
 			return sub, nil
 		}
 	}
@@ -735,43 +748,42 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects 
 	if err := s.store.AppendMessage(runCtx, userMsg); err != nil {
 		return nil, fmt.Errorf("append user message: %w", err)
 	}
+	live.setTargetMsgID(userMsg.ID)
 	if turnCtx.userProfileEnabled {
 		s.recordSendSignals(runCtx, turnCtx.chat, turnCtx.char.ID, userMsg.ID)
 	}
 
-	sub, err := s.startTurn(runCtx, cancel, "send", mu, turnCtx, userMsg.ID)
+	sub, err = s.startTurn(runCtx, cancel, live, mu, turnCtx, userMsg.ID)
 	if err != nil {
 		return nil, err
 	}
-	unlockOnErr = false
-	keepCancel = true
+	started = true
 	return sub, nil
 }
 
 // Regenerate generates a new Swipe sibling for the current assistant leaf's parent user message,
 // detached from ctx.
-func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prompt.ScriptInject) (*Subscription, error) {
+func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prompt.ScriptInject) (sub *Subscription, retErr error) {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	keepCancel := false
-	defer func() {
-		if !keepCancel {
-			cancel()
-		}
-	}()
 
 	mu := s.chatLock(chatID)
 	if !mu.TryLock() {
+		cancel()
 		return nil, ErrBusy
 	}
 
-	unlockOnErr := true
+	live := s.beginLive(chatID, "regenerate", 0, cancel)
+	started := false
 	defer func() {
-		if unlockOnErr {
-			mu.Unlock()
+		if !started {
+			live.finish(s, mu, cancel, retErr)
 		}
 	}()
 
 	s.waitPendingJobs(runCtx, chatID)
+	if err := s.runPrepHook(runCtx, chatID); err != nil {
+		return nil, err
+	}
 
 	turnCtx, err := s.loadTurnContext(runCtx, chatID)
 	if err != nil {
@@ -794,59 +806,62 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prom
 		}
 		parentID = *leaf.ParentID
 	}
+	live.setTargetMsgID(parentID)
 
-	sub, err := s.startTurn(runCtx, cancel, "regenerate", mu, turnCtx, parentID)
+	sub, err = s.startTurn(runCtx, cancel, live, mu, turnCtx, parentID)
 	if err != nil {
 		return nil, err
 	}
-	unlockOnErr = false
-	keepCancel = true
+	started = true
 	return sub, nil
 }
 
 // Polish edits an existing assistant message in place using draft tools, detached from ctx.
 // mode is "polish" (instruction optional) or "fix" (instruction required).
-func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instruction string) (*Subscription, error) {
+func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instruction string) (sub *Subscription, retErr error) {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	keepCancel := false
-	defer func() {
-		if !keepCancel {
-			cancel()
-		}
-	}()
 
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
 		mode = "polish"
 	}
 	if mode != "polish" && mode != "fix" {
+		cancel()
 		return nil, fmt.Errorf("invalid polish mode %q", mode)
 	}
 	if mode == "fix" && strings.TrimSpace(instruction) == "" {
+		cancel()
 		return nil, errors.New("chat: fix mode requires instruction")
 	}
 
 	targetMsg, err := s.store.GetMessage(runCtx, messageID)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("load message: %w", err)
 	}
 	if targetMsg.Role != "assistant" {
+		cancel()
 		return nil, ErrCannotPolish
 	}
 
 	mu := s.chatLock(targetMsg.ChatID)
 	if !mu.TryLock() {
+		cancel()
 		return nil, ErrBusy
 	}
 
-	unlockOnErr := true
+	live := s.beginLive(targetMsg.ChatID, "polish", targetMsg.ID, cancel)
+	started := false
 	defer func() {
-		if unlockOnErr {
-			mu.Unlock()
+		if !started {
+			live.finish(s, mu, cancel, retErr)
 		}
 	}()
 
 	s.waitPendingJobs(runCtx, targetMsg.ChatID)
+	if err := s.runPrepHook(runCtx, targetMsg.ChatID); err != nil {
+		return nil, err
+	}
 
 	turnCtx, err := s.loadTurnContext(runCtx, targetMsg.ChatID)
 	if err != nil {
@@ -873,6 +888,9 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	if err != nil {
 		return nil, err
 	}
+	if err := runCtx.Err(); err != nil {
+		return nil, err
+	}
 
 	if turnCtx.userProfileEnabled {
 		trimmedInst := strings.TrimSpace(instruction)
@@ -887,7 +905,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 		}
 	}
 
-	sub := s.startLive(targetMsg.ChatID, "polish", targetMsg.ID, mu, cancel, func(out chan<- Event) {
+	sub = live.run(s, mu, cancel, func(out chan<- Event) {
 		agent.RunPolish(runCtx, agent.PolishInput{
 			Store:        s.store,
 			Log:          s.log,
@@ -919,8 +937,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 		})
 	})
 
-	unlockOnErr = false
-	keepCancel = true
+	started = true
 	return sub, nil
 }
 
@@ -1215,7 +1232,7 @@ func (s *Service) resolveProfiles(ctx context.Context, ch *model.Chat) (main *re
 	return main, bg, nil
 }
 
-func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, kind string, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (*Subscription, error) {
+func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live *liveRun, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (*Subscription, error) {
 	if err := s.resolvePendingMVU(ctx, tc, parentMsgID); err != nil {
 		s.log.Warn("resolve pending MVU failed", "chat_id", tc.chat.ID, "leaf_id", parentMsgID, "err", err)
 	}
@@ -1244,13 +1261,16 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, kind
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	var webTools agent.WebTools
 	if s.web != nil && s.webSearchEnabled(ctx) {
 		webTools = s.web
 	}
 
-	sub := s.startLive(tc.chat.ID, kind, parentMsgID, mu, cancel, func(out chan<- Event) {
+	sub := live.run(s, mu, cancel, func(out chan<- Event) {
 		agent.RunTurn(ctx, agent.TurnInput{
 			Store:            s.store,
 			Log:              s.log,

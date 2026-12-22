@@ -380,3 +380,243 @@ func TestDetachedSlowSubscriberDoesNotBlock(t *testing.T) {
 		t.Fatalf("fast subscriber got deltas=%d gotDone=%v, want %d and true", deltas, gotDone, totalDeltas)
 	}
 }
+
+func TestDetachedLiveVisibleDuringPrepAndStreamsToDone(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, charID := setupChatTest(t)
+	stubSimpleReply(svc, "After prep")
+
+	enteredPrep := make(chan struct{})
+	releasePrep := make(chan struct{})
+	svc.beforePrep = func(prepCtx context.Context, _ uint64) error {
+		close(enteredPrep)
+		select {
+		case <-releasePrep:
+			return nil
+		case <-prepCtx.Done():
+			return prepCtx.Err()
+		}
+	}
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	type sendResult struct {
+		sub *Subscription
+		err error
+	}
+	sendDone := make(chan sendResult, 1)
+	go func() {
+		sub, err := svc.Send(ctx, chatObj.ID, "During prep")
+		sendDone <- sendResult{sub: sub, err: err}
+	}()
+
+	select {
+	case <-enteredPrep:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to enter prep phase")
+	}
+
+	// Live() must be active during prep phase.
+	info, ok := svc.Live(chatObj.ID)
+	if !ok {
+		t.Fatal("expected Live() to return ok during prep phase")
+	}
+	if info.Kind != "send" || info.Done {
+		t.Fatalf("LiveInfo during prep = %+v, want kind=send done=false", info)
+	}
+
+	// Attach() must succeed during prep phase and wait silently for turn events.
+	attached, attachInfo, ok := svc.Attach(chatObj.ID)
+	if !ok {
+		t.Fatal("expected Attach() to succeed during prep phase")
+	}
+	if attachInfo.Done {
+		t.Fatal("expected Attach() LiveInfo.Done == false during prep phase")
+	}
+	select {
+	case ev := <-attached.C:
+		t.Fatalf("did not expect any event during prep, got %+v", ev)
+	default:
+	}
+
+	close(releasePrep)
+
+	res := <-sendDone
+	if res.err != nil {
+		t.Fatalf("Send failed after prep released: %v", res.err)
+	}
+	for range res.sub.C {
+	}
+
+	var gotDone *model.Message
+	for ev := range attached.C {
+		if ev.Kind == "error" {
+			t.Fatalf("unexpected error on attached sub: %v", ev.Err)
+		}
+		if ev.Kind == "done" {
+			gotDone = ev.Message
+		}
+	}
+	if gotDone == nil || string(gotDone.Content) != "After prep" {
+		t.Fatalf("attached sub done message = %+v, want 'After prep'", gotDone)
+	}
+	afterInfo, ok := svc.Live(chatObj.ID)
+	if !ok || !afterInfo.Done || afterInfo.TargetMsgID == 0 {
+		t.Fatalf("after completion LiveInfo = %+v ok=%v, want done=true and non-zero TargetMsgID", afterInfo, ok)
+	}
+}
+
+func TestDetachedStopDuringPrepCancels(t *testing.T) {
+	ctx := context.Background()
+	svc, _, db, charID := setupChatTest(t)
+	stubSimpleReply(svc, "Should never run")
+
+	enteredPrep := make(chan struct{})
+	svc.beforePrep = func(prepCtx context.Context, _ uint64) error {
+		close(enteredPrep)
+		<-prepCtx.Done()
+		return prepCtx.Err()
+	}
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	sendErrCh := make(chan error, 1)
+	go func() {
+		_, err := svc.Send(ctx, chatObj.ID, "Cancel me in prep")
+		sendErrCh <- err
+	}()
+
+	select {
+	case <-enteredPrep:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to enter prep phase")
+	}
+
+	attached, _, ok := svc.Attach(chatObj.ID)
+	if !ok {
+		t.Fatal("expected Attach() to succeed during prep phase")
+	}
+
+	if !svc.Stop(chatObj.ID) {
+		t.Fatal("expected Stop() to return true during prep phase")
+	}
+
+	sendErr := <-sendErrCh
+	if sendErr == nil {
+		t.Fatal("expected Send to return cancellation error")
+	}
+
+	var gotErr bool
+	for ev := range attached.C {
+		if ev.Kind == "error" {
+			gotErr = true
+		}
+	}
+	if !gotErr {
+		t.Fatal("expected attached subscriber to receive error event when stopped in prep")
+	}
+
+	// User message must not have been saved since Stop fired before AppendMessage.
+	var userCount int64
+	db.Model(&model.Message{}).Where("chat_id = ? AND role = ?", chatObj.ID, "user").Count(&userCount)
+	if userCount != 0 {
+		t.Fatalf("expected 0 user messages after prep stop, got %d", userCount)
+	}
+
+	// Lock must be released so a subsequent Send succeeds.
+	svc.beforePrep = nil
+	sub2, err := svc.Send(ctx, chatObj.ID, "After prep stop")
+	if err != nil {
+		t.Fatalf("Send after prep stop failed: %v", err)
+	}
+	for range sub2.C {
+	}
+}
+
+func TestDetachedPrepFailureNotifiesAttachedSubscriber(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, charID := setupChatTest(t)
+
+	enteredPrep := make(chan struct{})
+	releasePrep := make(chan struct{})
+	prepErr := errPrepBoom{}
+	svc.beforePrep = func(_ context.Context, _ uint64) error {
+		close(enteredPrep)
+		<-releasePrep
+		return prepErr
+	}
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	sendErrCh := make(chan error, 1)
+	go func() {
+		_, err := svc.Send(ctx, chatObj.ID, "Will fail in prep")
+		sendErrCh <- err
+	}()
+
+	select {
+	case <-enteredPrep:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to enter prep phase")
+	}
+
+	attached, _, ok := svc.Attach(chatObj.ID)
+	if !ok {
+		t.Fatal("expected Attach() to succeed during prep phase")
+	}
+
+	close(releasePrep)
+
+	sendErr := <-sendErrCh
+	if sendErr != prepErr {
+		t.Fatalf("Send err = %v, want %v", sendErr, prepErr)
+	}
+
+	var gotErr error
+	for ev := range attached.C {
+		if ev.Kind == "error" {
+			gotErr = ev.Err
+		}
+	}
+	if gotErr != prepErr {
+		t.Fatalf("attached subscriber error = %v, want %v", gotErr, prepErr)
+	}
+
+	// Within retention, re-attach still replays the error event and closes.
+	replaySub, info, ok := svc.Attach(chatObj.ID)
+	if !ok || !info.Done {
+		t.Fatalf("expected retained finished run after prep failure, ok=%v info=%+v", ok, info)
+	}
+	var replayedErr error
+	for ev := range replaySub.C {
+		if ev.Kind == "error" {
+			replayedErr = ev.Err
+		}
+	}
+	if replayedErr != prepErr {
+		t.Fatalf("replayed error = %v, want %v", replayedErr, prepErr)
+	}
+
+	// Lock must be released.
+	svc.beforePrep = nil
+	stubSimpleReply(svc, "Ok")
+	sub2, err := svc.Send(ctx, chatObj.ID, "Retry")
+	if err != nil {
+		t.Fatalf("Send after prep failure failed: %v", err)
+	}
+	for range sub2.C {
+	}
+}
+
+type errPrepBoom struct{}
+
+func (errPrepBoom) Error() string { return "prep boom" }

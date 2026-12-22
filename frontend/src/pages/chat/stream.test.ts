@@ -133,4 +133,19 @@ describe('consumeChatSSE', () => {
 
 		assert.deepEqual(calls, [{ name: 'abort', args: [false] }]);
 	});
+
+	it('waits patiently with no events during prep without calling onDisconnect', async () => {
+		const { calls, handlers } = makeHandlers();
+		const ctrl = new AbortController();
+
+		async function* delayedDone(): AsyncGenerator<SSEEvent> {
+			await new Promise((r) => setTimeout(r, 80));
+			yield { event: 'done', data: { message: { id: 7, role: 'assistant', content: 'ready' } } };
+		}
+
+		await consumeChatSSE(delayedDone(), ctrl.signal, handlers);
+
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].name, 'done');
+	});
 });
