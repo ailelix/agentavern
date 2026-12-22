@@ -28,8 +28,8 @@ func TestParseCommands(t *testing.T) {
 			wantBodies: []string{`{"a":1}`, `{"b":2}`},
 		},
 		{
-			name: "fences_comments_trailing_comma",
-			input: "<VariableInsert>\n```json\n{\n  // 注释\n  \"url\": \"https://example.com\", /* 块注释 */\n  \"hp\": 100,\n}\n```\n</VariableInsert>",
+			name:       "fences_comments_trailing_comma",
+			input:      "<VariableInsert>\n```json\n{\n  // 注释\n  \"url\": \"https://example.com\", /* 块注释 */\n  \"hp\": 100,\n}\n```\n</VariableInsert>",
 			wantKinds:  []string{"insert"},
 			wantBodies: []string{`{"url":"https://example.com","hp":100}`},
 		},

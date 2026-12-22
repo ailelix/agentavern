@@ -331,14 +331,14 @@ func TestCompatV4CharactersPresetsScriptsRegex(t *testing.T) {
 	var stCard struct {
 		SpecVersion string `json:"spec_version"`
 		Data        struct {
-			Nickname           string `json:"nickname"`
-			Creator            string `json:"creator"`
-			CharacterVersion   string `json:"character_version"`
+			Nickname           string   `json:"nickname"`
+			Creator            string   `json:"creator"`
+			CharacterVersion   string   `json:"character_version"`
 			GroupOnlyGreetings []string `json:"group_only_greetings"`
 			Source             []string `json:"source"`
-			Assets             []any  `json:"assets"`
-			CreationDate       int64  `json:"creation_date"`
-			ModificationDate   int64  `json:"modification_date"`
+			Assets             []any    `json:"assets"`
+			CreationDate       int64    `json:"creation_date"`
+			ModificationDate   int64    `json:"modification_date"`
 		} `json:"data"`
 	}
 	_ = json.Unmarshal(body, &stCard)
@@ -570,17 +570,25 @@ func TestCompatV4BootstrapFilteringBudgetAndRedaction(t *testing.T) {
 	}
 
 	var boot struct {
-		CurrentPersonaID  *uint64                    `json:"current_persona_id"`
-		Presets           []struct{ Name string `json:"name"` } `json:"presets"`
+		CurrentPersonaID *uint64 `json:"current_persona_id"`
+		Presets          []struct {
+			Name string `json:"name"`
+		} `json:"presets"`
 		InUsePresetID     *uint64                    `json:"in_use_preset_id"`
 		InUsePresetRaw    map[string]any             `json:"in_use_preset_raw"`
 		WritingPresetsRaw map[string]json.RawMessage `json:"writing_presets_raw"`
 		Profiles          []string                   `json:"profiles"`
 		BackgroundProfile string                     `json:"background_profile"`
-		Characters        []struct{ Name string `json:"name"` } `json:"characters"`
-		ScriptTrees       struct {
-			Character []struct{ Name string `json:"name"` } `json:"character"`
-			Preset    []struct{ Name string `json:"name"` } `json:"preset"`
+		Characters        []struct {
+			Name string `json:"name"`
+		} `json:"characters"`
+		ScriptTrees struct {
+			Character []struct {
+				Name string `json:"name"`
+			} `json:"character"`
+			Preset []struct {
+				Name string `json:"name"`
+			} `json:"preset"`
 		} `json:"script_trees"`
 	}
 	if err := json.Unmarshal(body, &boot); err != nil {

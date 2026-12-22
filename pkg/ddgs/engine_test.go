@@ -107,8 +107,8 @@ func TestEngineParsers(t *testing.T) {
 
 func TestResolveRelativeAndFilterNonHTTP(t *testing.T) {
 	eng := &xpathEngine{
-		name:      "generic",
-		searchURL: "https://example.org/search",
+		name:       "generic",
+		searchURL:  "https://example.org/search",
 		itemsXPath: "//div[@class='item']",
 		elementsXPath: map[string]string{
 			"title": ".//a//text()",

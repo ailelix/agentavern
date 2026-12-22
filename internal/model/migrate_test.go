@@ -356,13 +356,13 @@ func TestMigrateV3ToV4(t *testing.T) {
 
 	// Simulate a v3 database before the v4 columns exist on characters, preset_entries, and messages.
 	type v3Character struct {
-		ID                      uint64 `gorm:"primaryKey"`
-		CreatedAt               time.Time
-		UpdatedAt               time.Time
-		Name                    string       `gorm:"size:255"`
-		RawJSON                 LongText     `gorm:"type:text"`
-		Report                  ImportReport `gorm:"serializer:json;type:text"`
-		UserProfileEnabled      bool
+		ID                 uint64 `gorm:"primaryKey"`
+		CreatedAt          time.Time
+		UpdatedAt          time.Time
+		Name               string       `gorm:"size:255"`
+		RawJSON            LongText     `gorm:"type:text"`
+		Report             ImportReport `gorm:"serializer:json;type:text"`
+		UserProfileEnabled bool
 	}
 	type v3PresetEntry struct {
 		ID           uint64 `gorm:"primaryKey"`
@@ -495,8 +495,8 @@ func TestMigrateV3ToV4(t *testing.T) {
 
 	// Verify messages.extra has no SQL DEFAULT (MySQL TEXT compatibility).
 	var cols []struct {
-		Name       string  `gorm:"column:name"`
-		DfltValue  *string `gorm:"column:dflt_value"`
+		Name      string  `gorm:"column:name"`
+		DfltValue *string `gorm:"column:dflt_value"`
 	}
 	if err := db.Raw("PRAGMA table_info(messages)").Scan(&cols).Error; err != nil {
 		t.Fatalf("pragma table_info(messages): %v", err)

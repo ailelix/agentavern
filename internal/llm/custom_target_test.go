@@ -24,11 +24,11 @@ import (
 
 func TestCustomLanguageModel_NoEnvSecretLeak(t *testing.T) {
 	sentinels := map[string]string{
-		"OPENAI_API_KEY":                "SENTINEL_OPENAI_DO_NOT_LEAK_9f1a",
-		"ANTHROPIC_API_KEY":             "SENTINEL_ANTHROPIC_DO_NOT_LEAK_8b2c",
-		"GEMINI_API_KEY":                "SENTINEL_GEMINI_DO_NOT_LEAK_7d3e",
-		"GOOGLE_GENERATIVE_AI_API_KEY":  "SENTINEL_GOOGLE_DO_NOT_LEAK_6f4a",
-		"DEEPSEEK_API_KEY":              "SENTINEL_DEEPSEEK_DO_NOT_LEAK_5c1b",
+		"OPENAI_API_KEY":               "SENTINEL_OPENAI_DO_NOT_LEAK_9f1a",
+		"ANTHROPIC_API_KEY":            "SENTINEL_ANTHROPIC_DO_NOT_LEAK_8b2c",
+		"GEMINI_API_KEY":               "SENTINEL_GEMINI_DO_NOT_LEAK_7d3e",
+		"GOOGLE_GENERATIVE_AI_API_KEY": "SENTINEL_GOOGLE_DO_NOT_LEAK_6f4a",
+		"DEEPSEEK_API_KEY":             "SENTINEL_DEEPSEEK_DO_NOT_LEAK_5c1b",
 	}
 	for k, v := range sentinels {
 		t.Setenv(k, v)

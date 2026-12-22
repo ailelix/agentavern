@@ -189,17 +189,17 @@ type Preset struct {
 }
 
 type PresetEntry struct {
-	ID           uint64 `gorm:"primaryKey"`
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
-	PresetID     uint64 `gorm:"index"`
-	Identifier   string `gorm:"size:255"`
-	Name         string `gorm:"size:512"`
-	Content      string `gorm:"type:text"`
-	Enabled      bool
-	Marker       bool
-	Order        int
-	Zone         string `gorm:"size:32"` // before | after
+	ID                uint64 `gorm:"primaryKey"`
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	PresetID          uint64 `gorm:"index"`
+	Identifier        string `gorm:"size:255"`
+	Name              string `gorm:"size:512"`
+	Content           string `gorm:"type:text"`
+	Enabled           bool
+	Marker            bool
+	Order             int
+	Zone              string `gorm:"size:32"` // before | after
 	OriginalRole      string `gorm:"size:32"`
 	HasEJS            bool
 	InjectionDepth    *int

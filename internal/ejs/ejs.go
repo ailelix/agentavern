@@ -134,18 +134,18 @@ type renderBudget struct {
 // Renderer executes EJS templates inside a single goja runtime.
 // Create at most one Renderer per turn.
 type Renderer struct {
-	mu           sync.Mutex
-	vm           *goja.Runtime
-	env          Env
-	log          *slog.Logger
-	errCount     atomic.Int64
-	inVM         atomic.Bool
-	budget       *renderBudget
-	evalDepth    int
-	nestedCall   bool
-	dirtyGlobal  bool
-	dirtyChat    bool
-	dirtyMessage bool
+	mu             sync.Mutex
+	vm             *goja.Runtime
+	env            Env
+	log            *slog.Logger
+	errCount       atomic.Int64
+	inVM           atomic.Bool
+	budget         *renderBudget
+	evalDepth      int
+	nestedCall     bool
+	dirtyGlobal    bool
+	dirtyChat      bool
+	dirtyMessage   bool
 	curRunType     string
 	tempDryRun     bool
 	schema         any
