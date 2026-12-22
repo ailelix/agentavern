@@ -33,6 +33,18 @@ func writeSSE(c *gin.Context, event string, data any) error {
 	return nil
 }
 
+func writeSSEWithID(c *gin.Context, id int, event string, data any) error {
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(c.Writer, "id: %d\nevent: %s\ndata: %s\n\n", id, event, payload); err != nil {
+		return err
+	}
+	c.Writer.Flush()
+	return nil
+}
+
 func writeSSEPing(c *gin.Context) error {
 	if _, err := fmt.Fprint(c.Writer, ": ping\n\n"); err != nil {
 		return err

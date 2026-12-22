@@ -172,6 +172,7 @@ func importTestFile(t *testing.T, env *testEnv, filename string, data []byte) (s
 }
 
 type sseFrame struct {
+	ID    string
 	Event string
 	Data  string
 }
@@ -180,16 +181,19 @@ func readSSEFrames(r io.Reader) ([]sseFrame, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var frames []sseFrame
+	var curID string
 	var curEvent string
 	var curData []string
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
-			if curEvent != "" || len(curData) > 0 {
+			if curID != "" || curEvent != "" || len(curData) > 0 {
 				frames = append(frames, sseFrame{
+					ID:    curID,
 					Event: curEvent,
 					Data:  strings.Join(curData, "\n"),
 				})
+				curID = ""
 				curEvent = ""
 				curData = nil
 			}
@@ -198,7 +202,9 @@ func readSSEFrames(r io.Reader) ([]sseFrame, error) {
 		if strings.HasPrefix(line, ":") {
 			continue
 		}
-		if v, ok := strings.CutPrefix(line, "event:"); ok {
+		if v, ok := strings.CutPrefix(line, "id:"); ok {
+			curID = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "event:"); ok {
 			curEvent = strings.TrimSpace(v)
 		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
 			curData = append(curData, strings.TrimSpace(v))
@@ -2153,5 +2159,320 @@ func TestBuildChatDisplayIncludesDualDisplayAndPromptRegexAndRespectsEmptyProfil
 	}
 	if len(detail.Display.Regex) != 0 {
 		t.Fatalf("expected 0 preset regexes for no-preset profile, got %+v", detail.Display.Regex)
+	}
+}
+
+func setupLiveChatTest(t *testing.T) (*testEnv, uint64) {
+	t.Helper()
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	prov := &model.Provider{Name: "LiveProv", Source: model.SourceCustomOpenAIChat, Secrets: model.ProviderSecrets{APIKey: "sk-test"}}
+	if err := env.store.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
+	}
+	prof := &model.ModelProfile{Name: "LiveProf", ProviderID: prov.ID, ModelID: "gpt-test"}
+	if err := env.store.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := env.store.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
+		t.Fatalf("PutSetting: %v", err)
+	}
+	ch := &model.Character{Name: "Iris", FirstMes: "Welcome."}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	return env, chatObj.ID
+}
+
+func readOneSSEFrame(t *testing.T, r *bufio.Reader) sseFrame {
+	t.Helper()
+	var id, event string
+	var data []string
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE line: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if id != "" || event != "" || len(data) > 0 {
+				return sseFrame{ID: id, Event: event, Data: strings.Join(data, "\n")}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "id:"); ok {
+			id = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "event:"); ok {
+			event = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+			data = append(data, strings.TrimSpace(v))
+		}
+	}
+}
+
+func TestSendDisconnectDoesNotCancel(t *testing.T) {
+	env, chatID := setupLiveChatTest(t)
+
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	env.chat.SetRunFunc(func(ctx context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 4)
+		go func() {
+			defer close(out)
+			defer close(finished)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "part1 "}
+			select {
+			case <-ctx.Done():
+				out <- llm.Event{Kind: llm.EventError, Err: ctx.Err()}
+				return
+			case <-release:
+			}
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "part2"}
+			out <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return out, nil
+	})
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, fmt.Sprintf("%s/api/chats/%d/send", env.ts.URL, chatID), strings.NewReader(`{"text":"keep going"}`))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /send: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	first := readOneSSEFrame(t, bufio.NewReader(resp.Body))
+	if first.Event != "delta" || first.ID != "1" {
+		t.Fatalf("first frame = %+v, want id=1 event=delta", first)
+	}
+
+	// Disconnect HTTP client while generation is paused.
+	cancel()
+	_ = resp.Body.Close()
+	close(release)
+
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("generation did not finish after client disconnect")
+	}
+
+	// Wait briefly for commit + verify AI message saved in DB.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ch, err := env.store.GetChat(context.Background(), chatID)
+		if err == nil && ch.CurrentLeafID != nil {
+			msg, mErr := env.store.GetMessage(context.Background(), *ch.CurrentLeafID)
+			if mErr == nil && msg.Role == "assistant" && string(msg.Content) == "part1 part2" {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("expected committed assistant message 'part1 part2' after disconnect")
+}
+
+func TestLiveEndpointReplays(t *testing.T) {
+	env, chatID := setupLiveChatTest(t)
+
+	// No generation yet -> 204.
+	resp0, err := env.client.Get(fmt.Sprintf("%s/api/chats/%d/live", env.ts.URL, chatID))
+	if err != nil {
+		t.Fatalf("GET /live idle: %v", err)
+	}
+	_ = resp0.Body.Close()
+	if resp0.StatusCode != http.StatusNoContent {
+		t.Fatalf("idle GET /live status = %d, want 204", resp0.StatusCode)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 4)
+		go func() {
+			defer close(out)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Hello "}
+			close(started)
+			<-release
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "live!"}
+			out <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return out, nil
+	})
+
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		resp, err := env.client.Post(fmt.Sprintf("%s/api/chats/%d/send", env.ts.URL, chatID), "application/json", strings.NewReader(`{"text":"Hi"}`))
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}()
+
+	<-started
+	liveResp, err := env.client.Get(fmt.Sprintf("%s/api/chats/%d/live", env.ts.URL, chatID))
+	if err != nil {
+		t.Fatalf("GET /live active: %v", err)
+	}
+	defer liveResp.Body.Close()
+	if liveResp.StatusCode != http.StatusOK {
+		t.Fatalf("active GET /live status = %d, want 200", liveResp.StatusCode)
+	}
+
+	close(release)
+	frames, err := readSSEFrames(liveResp.Body)
+	if err != nil {
+		t.Fatalf("readSSEFrames: %v", err)
+	}
+	<-sendDone
+
+	if len(frames) == 0 {
+		t.Fatal("expected replayed SSE frames")
+	}
+	if frames[0].ID != "1" {
+		t.Fatalf("first replayed frame ID = %q, want 1 (frame=%+v)", frames[0].ID, frames[0])
+	}
+	if frames[len(frames)-1].Event != "done" {
+		t.Fatalf("last replayed frame = %+v, want done", frames[len(frames)-1])
+	}
+}
+
+func TestStopEndpoint(t *testing.T) {
+	env, chatID := setupLiveChatTest(t)
+
+	started := make(chan struct{})
+	env.chat.SetRunFunc(func(ctx context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 2)
+		go func() {
+			defer close(out)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "working"}
+			close(started)
+			<-ctx.Done()
+			out <- llm.Event{Kind: llm.EventError, Err: ctx.Err()}
+		}()
+		return out, nil
+	})
+
+	type sendRes struct {
+		frames []sseFrame
+		err    error
+	}
+	sendDone := make(chan sendRes, 1)
+	go func() {
+		resp, err := env.client.Post(fmt.Sprintf("%s/api/chats/%d/send", env.ts.URL, chatID), "application/json", strings.NewReader(`{"text":"Stop me"}`))
+		if err != nil {
+			sendDone <- sendRes{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		frames, rErr := readSSEFrames(resp.Body)
+		sendDone <- sendRes{frames: frames, err: rErr}
+	}()
+
+	<-started
+	stopCode, stopRaw := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/chats/%d/stop", env.ts.URL, chatID), nil)
+	if stopCode != http.StatusNoContent {
+		t.Fatalf("POST /stop status = %d, want 204: %s", stopCode, stopRaw)
+	}
+
+	res := <-sendDone
+	if res.err != nil {
+		t.Fatalf("send stream err: %v", res.err)
+	}
+	var gotErr bool
+	for _, f := range res.frames {
+		if f.Event == "error" {
+			gotErr = true
+		}
+	}
+	if !gotErr {
+		t.Fatalf("expected error event on stopped stream, got %+v", res.frames)
+	}
+
+	// Second stop when idle -> 404 no_live_generation.
+	stopCode2, stopRaw2 := doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/chats/%d/stop", env.ts.URL, chatID), nil)
+	if stopCode2 != http.StatusNotFound {
+		t.Fatalf("second POST /stop status = %d, want 404: %s", stopCode2, stopRaw2)
+	}
+	var errResp server.ErrorResponse
+	if err := json.Unmarshal(stopRaw2, &errResp); err != nil || errResp.Code != "no_live_generation" {
+		t.Fatalf("second POST /stop body = %s, want code=no_live_generation", stopRaw2)
+	}
+}
+
+func TestChatDetailIncludesLiveInfo(t *testing.T) {
+	env, chatID := setupLiveChatTest(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	env.chat.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 2)
+		go func() {
+			defer close(out)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "hi"}
+			close(started)
+			<-release
+			out <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return out, nil
+	})
+
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		resp, err := env.client.Post(fmt.Sprintf("%s/api/chats/%d/send", env.ts.URL, chatID), "application/json", strings.NewReader(`{"text":"Status check"}`))
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}()
+
+	<-started
+	status, raw := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d", env.ts.URL, chatID), nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET chat during run status=%d body=%s", status, raw)
+	}
+	var during struct {
+		Live *chat.LiveInfo `json:"live"`
+	}
+	if err := json.Unmarshal(raw, &during); err != nil {
+		t.Fatalf("unmarshal during: %v", err)
+	}
+	if during.Live == nil || during.Live.Kind != "send" || during.Live.Done {
+		t.Fatalf("during.Live = %+v, want kind=send done=false", during.Live)
+	}
+
+	close(release)
+	<-sendDone
+
+	status2, raw2 := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d", env.ts.URL, chatID), nil)
+	if status2 != http.StatusOK {
+		t.Fatalf("GET chat after run status=%d body=%s", status2, raw2)
+	}
+	var after struct {
+		Live *chat.LiveInfo `json:"live"`
+	}
+	if err := json.Unmarshal(raw2, &after); err != nil {
+		t.Fatalf("unmarshal after: %v", err)
+	}
+	if after.Live != nil {
+		t.Fatalf("after.Live = %+v, want nil", after.Live)
 	}
 }

@@ -203,6 +203,8 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.DELETE("/chats/:id", s.deleteChat)
 	api.POST("/chats/:id/send", s.sendChatMessage)
 	api.POST("/chats/:id/regenerate", s.regenerateChat)
+	api.GET("/chats/:id/live", s.attachChatLive)
+	api.POST("/chats/:id/stop", s.stopChatGeneration)
 	api.POST("/chats/:id/messages", s.appendChatMessage)
 	api.POST("/chats/:id/messages/splice-delete", s.spliceDeleteMessages)
 	api.POST("/chats/:id/messages/rotate", s.rotateMessages)

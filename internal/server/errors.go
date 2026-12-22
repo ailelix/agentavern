@@ -18,6 +18,7 @@ const (
 	CodeBadRequest               = "bad_request"
 	CodeConflict                 = "conflict"
 	CodeBusy                     = "busy"
+	CodeNoLiveGeneration         = "no_live_generation"
 	CodeNoProfile                = "no_profile"
 	CodeSwipeNotLast             = "swipe_not_last"
 	CodeRegenerateNeedsAssistant = "regenerate_needs_assistant"

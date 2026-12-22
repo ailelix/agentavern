@@ -112,6 +112,7 @@ type chatDetailDTO struct {
 	Title           string         `json:"title"`
 	CurrentLeafID   *uint64        `json:"current_leaf_id"`
 	HasState        bool           `json:"has_state"`
+	Live            *chat.LiveInfo `json:"live"`
 	Display         chatDisplayDTO `json:"display"`
 	CreatedAt       time.Time      `json:"created_at"`
 	UpdatedAt       time.Time      `json:"updated_at"`
@@ -705,6 +706,31 @@ func (s *Server) polishMessage(c *gin.Context) {
 	s.streamChatEvents(c, msg.ChatID, sub)
 }
 
+func (s *Server) attachChatLive(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	sub, _, ok := s.chat.Attach(chatID)
+	if !ok {
+		c.Status(http.StatusNoContent)
+		return
+	}
+	s.streamChatEvents(c, chatID, sub)
+}
+
+func (s *Server) stopChatGeneration(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	if !s.chat.Stop(chatID) {
+		writeErr(c, http.StatusNotFound, CodeNoLiveGeneration, "当前没有进行中的生成")
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 func (s *Server) streamChatEvents(c *gin.Context, chatID uint64, sub *chat.Subscription) {
 	defer sub.Cancel()
 	initSSE(c)
@@ -772,7 +798,7 @@ func (s *Server) streamChatEvents(c *gin.Context, chatID uint64, sub *chat.Subsc
 					"summary": ev.Summary,
 				}
 			}
-			if err := writeSSE(c, ev.Kind, payload); err != nil {
+			if err := writeSSEWithID(c, ev.Seq, ev.Kind, payload); err != nil {
 				return
 			}
 		}
@@ -1192,6 +1218,12 @@ func (s *Server) buildChatDetailWithOptions(ctx context.Context, ch *model.Chat,
 		return nil, err
 	}
 
+	var liveInfo *chat.LiveInfo
+	if info, ok := s.chat.Live(ch.ID); ok && !info.Done {
+		infoCopy := info
+		liveInfo = &infoCopy
+	}
+
 	return &chatDetailDTO{
 		ID:              ch.ID,
 		CharacterID:     ch.CharacterID,
@@ -1205,6 +1237,7 @@ func (s *Server) buildChatDetailWithOptions(ctx context.Context, ch *model.Chat,
 		Title:           ch.Title,
 		CurrentLeafID:   ch.CurrentLeafID,
 		HasState:        hasState,
+		Live:            liveInfo,
 		Display:         display,
 		CreatedAt:       ch.CreatedAt,
 		UpdatedAt:       ch.UpdatedAt,
