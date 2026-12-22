@@ -122,7 +122,7 @@ func TestLiveCacheHit(t *testing.T) {
 		}
 		var usage model.TokenUsage
 		gotDone := false
-		for ev := range ch {
+		for ev := range ch.C {
 			switch ev.Kind {
 			case "done":
 				usage = ev.Usage

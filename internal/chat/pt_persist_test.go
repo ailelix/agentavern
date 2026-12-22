@@ -15,11 +15,11 @@ import (
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
-func drainChatEvents(t *testing.T, ch <-chan Event) (*model.Message, error) {
+func drainChatEvents(t *testing.T, sub *Subscription) (*model.Message, error) {
 	t.Helper()
 	var msg *model.Message
 	var retErr error
-	for ev := range ch {
+	for ev := range sub.C {
 		switch ev.Kind {
 		case "done":
 			msg = ev.Message

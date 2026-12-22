@@ -110,12 +110,12 @@ func TestChatCreateSendAndAgentRun(t *testing.T) {
 
 	var deltas strings.Builder
 	var doneEv *Event
-	for ev := range evCh {
+	for ev := range evCh.C {
 		switch ev.Kind {
 		case "delta":
 			deltas.WriteString(ev.Text)
 		case "done":
-			c := ev
+			c := ev.Event
 			doneEv = &c
 		case "error":
 			t.Fatalf("unexpected error event: %v", ev.Err)
@@ -185,7 +185,7 @@ func TestChatRegenerateSwipe(t *testing.T) {
 		t.Fatalf("Send: %v", err)
 	}
 	var firstReply *model.Message
-	for ev := range ch1 {
+	for ev := range ch1.C {
 		if ev.Kind == "done" {
 			firstReply = ev.Message
 		}
@@ -196,7 +196,7 @@ func TestChatRegenerateSwipe(t *testing.T) {
 		t.Fatalf("Regenerate: %v", err)
 	}
 	var secondReply *model.Message
-	for ev := range ch2 {
+	for ev := range ch2.C {
 		if ev.Kind == "done" {
 			secondReply = ev.Message
 		}
@@ -248,8 +248,9 @@ func TestChatCancelDuringStream(t *testing.T) {
 	}
 	<-started
 	cancel()
+	svc.Stop(chat.ID)
 
-	for range evCh {
+	for range evCh.C {
 	}
 
 	// Only the floor-0 greetings + user message should exist; no assistant reply saved.
@@ -309,7 +310,7 @@ func TestChatConcurrentSendBusy(t *testing.T) {
 	}
 
 	close(release)
-	for range evCh {
+	for range evCh.C {
 	}
 
 	// Lock should be released once stream finishes.
@@ -320,7 +321,7 @@ func TestChatConcurrentSendBusy(t *testing.T) {
 			done <- err
 			return
 		}
-		for range ch2 {
+		for range ch2.C {
 		}
 		done <- nil
 	}()
@@ -381,7 +382,7 @@ func TestPTInjectPromptStickyAcrossTurns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Send %d: %v", i+1, err)
 		}
-		for ev := range evCh {
+		for ev := range evCh.C {
 			if ev.Kind == "error" {
 				t.Fatalf("turn %d error: %v", i+1, ev.Err)
 			}
@@ -428,7 +429,7 @@ func TestRegenerateRetriesFailedTurn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	for range ch1 {
+	for range ch1.C {
 	}
 	afterFail, _ := st.GetChat(ctx, chat.ID)
 	leaf, _ := st.GetMessage(ctx, *afterFail.CurrentLeafID)
@@ -441,7 +442,7 @@ func TestRegenerateRetriesFailedTurn(t *testing.T) {
 		t.Fatalf("Regenerate on user leaf: %v", err)
 	}
 	var reply *model.Message
-	for ev := range ch2 {
+	for ev := range ch2.C {
 		if ev.Kind == "done" {
 			reply = ev.Message
 		}
@@ -506,7 +507,7 @@ func TestUserProfileSnapshotLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	for ev := range evCh {
+	for ev := range evCh.C {
 		if ev.Kind == "error" {
 			t.Fatalf("turn error: %v", ev.Err)
 		}
@@ -596,7 +597,7 @@ func TestUserProfileNotInjectedWhenOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	for range evCh {
+	for range evCh.C {
 	}
 	if strings.Contains(systemTextOf(gotReq), "<user_profile>") {
 		t.Fatalf("user_profile must not be injected when chat mode is off")
@@ -635,7 +636,7 @@ func TestUserProfileBackfill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	for range evCh {
+	for range evCh.C {
 	}
 
 	if !strings.Contains(systemTextOf(gotReq), "留白") {
@@ -660,10 +661,10 @@ func stubSimpleReply(svc *Service, reply string) {
 	}
 }
 
-func drainTurn(t *testing.T, evCh <-chan Event) *model.Message {
+func drainTurn(t *testing.T, sub *Subscription) *model.Message {
 	t.Helper()
 	var msg *model.Message
-	for ev := range evCh {
+	for ev := range sub.C {
 		if ev.Kind == "error" {
 			t.Fatalf("turn error: %v", ev.Err)
 		}
@@ -938,7 +939,7 @@ func TestSendIdenticalUnansweredUserIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
-	for range ev1 {
+	for range ev1.C {
 	}
 
 	afterFirst, err := st.GetChat(ctx, chatObj.ID)
@@ -955,7 +956,7 @@ func TestSendIdenticalUnansweredUserIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Send: %v", err)
 	}
-	for range ev2 {
+	for range ev2.C {
 	}
 
 	var userMsgs []model.Message
@@ -988,7 +989,7 @@ func TestSendIdenticalUnansweredUserIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("third Send: %v", err)
 	}
-	for range ev3 {
+	for range ev3.C {
 	}
 
 	userMsgs = nil

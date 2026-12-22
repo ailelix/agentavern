@@ -123,7 +123,7 @@ func TestLiveAgentToolThenProse(t *testing.T) {
 	var toolCalls int
 	var doneMsg *model.Message
 	var usage model.TokenUsage
-	for ev := range evCh {
+	for ev := range evCh.C {
 		switch ev.Kind {
 		case "tool_call":
 			toolCalls++

@@ -84,8 +84,10 @@ type Service struct {
 	stream        StreamFunc
 	run           agent.RunFunc
 	build         BuildFunc
-	locks         sync.Map // chatID (uint64) -> *sync.Mutex
-	userProfileMu sync.Mutex
+	locks            sync.Map // chatID (uint64) -> *sync.Mutex
+	live             sync.Map // chatID (uint64) -> *liveRun
+	liveRetentionDur time.Duration
+	userProfileMu    sync.Mutex
 }
 
 // New constructs a chat Service using llm.Run and prompt.Build.
@@ -658,8 +660,17 @@ func (s *Service) renderGreeting(ctx context.Context, ch *model.Character, chatI
 	return rendered
 }
 
-// Send applies storage-side user regexes, appends the user message, and runs an Agent turn.
-func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects ...prompt.ScriptInject) (<-chan Event, error) {
+// Send applies storage-side user regexes, appends the user message, and runs an Agent turn
+// detached from ctx. Cancelling ctx does not stop the generation; call Stop to cancel it.
+func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects ...prompt.ScriptInject) (*Subscription, error) {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	keepCancel := false
+	defer func() {
+		if !keepCancel {
+			cancel()
+		}
+	}()
+
 	mu := s.chatLock(chatID)
 	if !mu.TryLock() {
 		return nil, ErrBusy
@@ -672,9 +683,9 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects 
 		}
 	}()
 
-	s.waitPendingJobs(ctx, chatID)
+	s.waitPendingJobs(runCtx, chatID)
 
-	turnCtx, err := s.loadTurnContext(ctx, chatID)
+	turnCtx, err := s.loadTurnContext(runCtx, chatID)
 	if err != nil {
 		return nil, err
 	}
@@ -683,7 +694,7 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects 
 	var userSnapID *uint64
 	var leaf *model.Message
 	if turnCtx.chat.CurrentLeafID != nil {
-		branch, err := s.store.Branch(ctx, *turnCtx.chat.CurrentLeafID)
+		branch, err := s.store.Branch(runCtx, *turnCtx.chat.CurrentLeafID)
 		if err != nil {
 			return nil, fmt.Errorf("load branch snapshot: %w", err)
 		}
@@ -698,17 +709,18 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects 
 	storedText := prompt.ApplyScripts(userRules, text, 0, turnCtx.macros)
 
 	if leaf != nil && leaf.Role == "user" && string(leaf.Content) == storedText {
-		children, err := s.store.Children(ctx, &leaf.ID, turnCtx.chat.ID)
+		children, err := s.store.Children(runCtx, &leaf.ID, turnCtx.chat.ID)
 		if err != nil {
 			return nil, fmt.Errorf("check leaf children: %w", err)
 		}
 		if len(children) == 0 {
-			ch, err := s.startTurn(ctx, mu, turnCtx, leaf.ID)
+			sub, err := s.startTurn(runCtx, cancel, "send", mu, turnCtx, leaf.ID)
 			if err != nil {
 				return nil, err
 			}
 			unlockOnErr = false
-			return ch, nil
+			keepCancel = true
+			return sub, nil
 		}
 	}
 
@@ -720,23 +732,33 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects 
 		Status:          "committed",
 		StateSnapshotID: userSnapID,
 	}
-	if err := s.store.AppendMessage(ctx, userMsg); err != nil {
+	if err := s.store.AppendMessage(runCtx, userMsg); err != nil {
 		return nil, fmt.Errorf("append user message: %w", err)
 	}
 	if turnCtx.userProfileEnabled {
-		s.recordSendSignals(ctx, turnCtx.chat, turnCtx.char.ID, userMsg.ID)
+		s.recordSendSignals(runCtx, turnCtx.chat, turnCtx.char.ID, userMsg.ID)
 	}
 
-	ch, err := s.startTurn(ctx, mu, turnCtx, userMsg.ID)
+	sub, err := s.startTurn(runCtx, cancel, "send", mu, turnCtx, userMsg.ID)
 	if err != nil {
 		return nil, err
 	}
 	unlockOnErr = false
-	return ch, nil
+	keepCancel = true
+	return sub, nil
 }
 
-// Regenerate generates a new Swipe sibling for the current assistant leaf's parent user message.
-func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prompt.ScriptInject) (<-chan Event, error) {
+// Regenerate generates a new Swipe sibling for the current assistant leaf's parent user message,
+// detached from ctx.
+func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prompt.ScriptInject) (*Subscription, error) {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	keepCancel := false
+	defer func() {
+		if !keepCancel {
+			cancel()
+		}
+	}()
+
 	mu := s.chatLock(chatID)
 	if !mu.TryLock() {
 		return nil, ErrBusy
@@ -749,9 +771,9 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prom
 		}
 	}()
 
-	s.waitPendingJobs(ctx, chatID)
+	s.waitPendingJobs(runCtx, chatID)
 
-	turnCtx, err := s.loadTurnContext(ctx, chatID)
+	turnCtx, err := s.loadTurnContext(runCtx, chatID)
 	if err != nil {
 		return nil, err
 	}
@@ -759,7 +781,7 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prom
 	if turnCtx.chat.CurrentLeafID == nil {
 		return nil, ErrCannotRegenerate
 	}
-	leaf, err := s.store.GetMessage(ctx, *turnCtx.chat.CurrentLeafID)
+	leaf, err := s.store.GetMessage(runCtx, *turnCtx.chat.CurrentLeafID)
 	if err != nil {
 		return nil, fmt.Errorf("load current leaf: %w", err)
 	}
@@ -773,17 +795,26 @@ func (s *Service) Regenerate(ctx context.Context, chatID uint64, injects ...prom
 		parentID = *leaf.ParentID
 	}
 
-	ch, err := s.startTurn(ctx, mu, turnCtx, parentID)
+	sub, err := s.startTurn(runCtx, cancel, "regenerate", mu, turnCtx, parentID)
 	if err != nil {
 		return nil, err
 	}
 	unlockOnErr = false
-	return ch, nil
+	keepCancel = true
+	return sub, nil
 }
 
-// Polish edits an existing assistant message in place using draft tools.
+// Polish edits an existing assistant message in place using draft tools, detached from ctx.
 // mode is "polish" (instruction optional) or "fix" (instruction required).
-func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instruction string) (<-chan Event, error) {
+func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instruction string) (*Subscription, error) {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	keepCancel := false
+	defer func() {
+		if !keepCancel {
+			cancel()
+		}
+	}()
+
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
 		mode = "polish"
@@ -795,7 +826,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 		return nil, errors.New("chat: fix mode requires instruction")
 	}
 
-	targetMsg, err := s.store.GetMessage(ctx, messageID)
+	targetMsg, err := s.store.GetMessage(runCtx, messageID)
 	if err != nil {
 		return nil, fmt.Errorf("load message: %w", err)
 	}
@@ -815,21 +846,21 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 		}
 	}()
 
-	s.waitPendingJobs(ctx, targetMsg.ChatID)
+	s.waitPendingJobs(runCtx, targetMsg.ChatID)
 
-	turnCtx, err := s.loadTurnContext(ctx, targetMsg.ChatID)
+	turnCtx, err := s.loadTurnContext(runCtx, targetMsg.ChatID)
 	if err != nil {
 		return nil, err
 	}
-	branch, err := s.store.Branch(ctx, targetMsg.ID)
+	branch, err := s.store.Branch(runCtx, targetMsg.ID)
 	if err != nil {
 		return nil, fmt.Errorf("load branch: %w", err)
 	}
-	ws, err := s.loadWorkingState(ctx, turnCtx.char.ID, turnCtx.stateSchema, branch)
+	ws, err := s.loadWorkingState(runCtx, turnCtx.char.ID, turnCtx.stateSchema, branch)
 	if err != nil {
 		return nil, err
 	}
-	activeMem, err := s.loadActiveMemory(ctx, targetMsg.ID)
+	activeMem, err := s.loadActiveMemory(runCtx, targetMsg.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -838,7 +869,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
 	}
-	renderer, _, err := s.buildRenderer(ctx, turnCtx.char, targetMsg.ChatID, turnCtx.macros.User, turnCtx.preset, initData, branch)
+	renderer, _, err := s.buildRenderer(runCtx, turnCtx.char, targetMsg.ChatID, turnCtx.macros.User, turnCtx.preset, initData, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -846,7 +877,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	if turnCtx.userProfileEnabled {
 		trimmedInst := strings.TrimSpace(instruction)
 		if mode == "fix" || (mode == "polish" && trimmedInst != "") {
-			s.recordUserSignal(ctx, &model.UserSignal{
+			s.recordUserSignal(runCtx, &model.UserSignal{
 				Kind:        mode,
 				ChatID:      turnCtx.chat.ID,
 				CharacterID: turnCtx.char.ID,
@@ -856,11 +887,8 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 		}
 	}
 
-	out := make(chan Event, 64)
-	go func() {
-		defer close(out)
-		defer mu.Unlock()
-		agent.RunPolish(ctx, agent.PolishInput{
+	sub := s.startLive(targetMsg.ChatID, "polish", targetMsg.ID, mu, cancel, func(out chan<- Event) {
+		agent.RunPolish(runCtx, agent.PolishInput{
 			Store:        s.store,
 			Log:          s.log,
 			RunFn:        s.resolveRunFunc(),
@@ -887,12 +915,13 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Renderer:     renderer,
 			Skills:       turnCtx.skills,
 		}, func(ev agent.Event) {
-			forwardAgentEvent(ctx, out, ev)
+			forwardAgentEvent(runCtx, out, ev)
 		})
-	}()
+	})
 
 	unlockOnErr = false
-	return out, nil
+	keepCancel = true
+	return sub, nil
 }
 
 // PromptMessage, GenerateRequest, Generate, GenerateWithResult, GenerateStream live in generate_compat.go.
@@ -1186,7 +1215,7 @@ func (s *Service) resolveProfiles(ctx context.Context, ch *model.Chat) (main *re
 	return main, bg, nil
 }
 
-func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (<-chan Event, error) {
+func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, kind string, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (*Subscription, error) {
 	if err := s.resolvePendingMVU(ctx, tc, parentMsgID); err != nil {
 		s.log.Warn("resolve pending MVU failed", "chat_id", tc.chat.ID, "leaf_id", parentMsgID, "err", err)
 	}
@@ -1221,10 +1250,7 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 		webTools = s.web
 	}
 
-	out := make(chan Event, 64)
-	go func() {
-		defer close(out)
-		defer mu.Unlock()
+	sub := s.startLive(tc.chat.ID, kind, parentMsgID, mu, cancel, func(out chan<- Event) {
 		agent.RunTurn(ctx, agent.TurnInput{
 			Store:            s.store,
 			Log:              s.log,
@@ -1364,8 +1390,8 @@ func (s *Service) startTurn(ctx context.Context, mu *sync.Mutex, tc *turnContext
 		}, func(ev agent.Event) {
 			forwardAgentEvent(ctx, out, ev)
 		})
-	}()
-	return out, nil
+	})
+	return sub, nil
 }
 
 func (s *Service) loadWorkingState(ctx context.Context, charID uint64, schema *state.Schema, branch []model.Message) (*agent.WorkingState, error) {

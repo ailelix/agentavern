@@ -683,7 +683,7 @@ func TestOnCommittedMVUPendingAndSkipStateExtract(t *testing.T) {
 		t.Fatalf("Send 1: %v", err)
 	}
 	var doneMsg1 *model.Message
-	for ev := range evCh {
+	for ev := range evCh.C {
 		if ev.Kind == "done" {
 			doneMsg1 = ev.Message
 		}
@@ -719,7 +719,7 @@ func TestOnCommittedMVUPendingAndSkipStateExtract(t *testing.T) {
 		t.Fatalf("Send 2: %v", err)
 	}
 	var doneMsg2 *model.Message
-	for ev := range evCh {
+	for ev := range evCh.C {
 		if ev.Kind == "done" {
 			doneMsg2 = ev.Message
 		}
@@ -1056,7 +1056,7 @@ func TestOnCommittedMVUCancelledParentContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	for range evCh {
+	for range evCh.C {
 	}
 
 	var msgs []model.Message

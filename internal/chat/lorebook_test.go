@@ -119,7 +119,7 @@ func TestDeleteLorebookCleansBindings(t *testing.T) {
 		t.Fatalf("Send after DeleteLorebook: %v", err)
 	}
 	var gotDone bool
-	for ev := range evCh {
+	for ev := range evCh.C {
 		if ev.Kind == "error" {
 			t.Fatalf("unexpected error event: %v", ev.Err)
 		}

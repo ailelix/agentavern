@@ -339,10 +339,10 @@ func lastUserTailText(req llm.Request) string {
 	return ""
 }
 
-func drainDoneMessage(t *testing.T, ch <-chan Event) *model.Message {
+func drainDoneMessage(t *testing.T, sub *Subscription) *model.Message {
 	t.Helper()
 	var msg *model.Message
-	for ev := range ch {
+	for ev := range sub.C {
 		if ev.Kind == "error" {
 			t.Fatalf("unexpected turn error: %v", ev.Err)
 		}

@@ -632,12 +632,12 @@ func (s *Server) sendChatMessage(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "发送内容不能为空")
 		return
 	}
-	evCh, err := s.chat.Send(c.Request.Context(), chatID, req.Text, toScriptInjects(req.Injects)...)
+	sub, err := s.chat.Send(c.Request.Context(), chatID, req.Text, toScriptInjects(req.Injects)...)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	s.streamChatEvents(c, chatID, evCh)
+	s.streamChatEvents(c, chatID, sub)
 }
 
 func (s *Server) regenerateChat(c *gin.Context) {
@@ -659,12 +659,12 @@ func (s *Server) regenerateChat(c *gin.Context) {
 			return
 		}
 	}
-	evCh, err := s.chat.Regenerate(c.Request.Context(), chatID, toScriptInjects(req.Injects)...)
+	sub, err := s.chat.Regenerate(c.Request.Context(), chatID, toScriptInjects(req.Injects)...)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	s.streamChatEvents(c, chatID, evCh)
+	s.streamChatEvents(c, chatID, sub)
 }
 
 func (s *Server) polishMessage(c *gin.Context) {
@@ -697,15 +697,16 @@ func (s *Server) polishMessage(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	evCh, err := s.chat.Polish(c.Request.Context(), msgID, mode, req.Instruction)
+	sub, err := s.chat.Polish(c.Request.Context(), msgID, mode, req.Instruction)
 	if err != nil {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	s.streamChatEvents(c, msg.ChatID, evCh)
+	s.streamChatEvents(c, msg.ChatID, sub)
 }
 
-func (s *Server) streamChatEvents(c *gin.Context, chatID uint64, evCh <-chan chat.Event) {
+func (s *Server) streamChatEvents(c *gin.Context, chatID uint64, sub *chat.Subscription) {
+	defer sub.Cancel()
 	initSSE(c)
 	ticker := time.NewTicker(sseHeartbeatInterval)
 	defer ticker.Stop()
@@ -719,7 +720,7 @@ func (s *Server) streamChatEvents(c *gin.Context, chatID uint64, evCh <-chan cha
 			if err := writeSSEPing(c); err != nil {
 				return
 			}
-		case ev, ok := <-evCh:
+		case ev, ok := <-sub.C:
 			if !ok {
 				return
 			}
