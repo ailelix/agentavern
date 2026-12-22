@@ -386,9 +386,9 @@ func (s *Service) GenerateStream(ctx context.Context, chatID uint64, req Generat
 			case llm.EventDone:
 				finish = ev.Finish
 				res := GenerateResult{
-					Text:               textBuf.String(),
-					ToolCalls:          toolCalls,
-					Finish:             finish,
+					Text:      textBuf.String(),
+					ToolCalls: toolCalls,
+					Finish:    finish,
 				}
 				if req.ReturnReasoning {
 					res.Reasoning = reasonBuf.String()

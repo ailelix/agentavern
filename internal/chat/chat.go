@@ -76,14 +76,14 @@ type BuildFunc func(in prompt.Input) (prompt.Built, error)
 
 // Service orchestrates chats, Agent turns, polish/fix runs, and per-chat concurrency locks.
 type Service struct {
-	store         *store.Store
-	catalog       *catalog.Service
-	web           *websearch.Service
-	log           *slog.Logger
-	jobs          *jobs.Queue
-	stream        StreamFunc
-	run           agent.RunFunc
-	build         BuildFunc
+	store            *store.Store
+	catalog          *catalog.Service
+	web              *websearch.Service
+	log              *slog.Logger
+	jobs             *jobs.Queue
+	stream           StreamFunc
+	run              agent.RunFunc
+	build            BuildFunc
 	locks            sync.Map // chatID (uint64) -> *sync.Mutex
 	live             sync.Map // chatID (uint64) -> *liveRun
 	liveRetentionDur time.Duration
