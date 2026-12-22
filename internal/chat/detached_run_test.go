@@ -11,7 +11,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
-func TestLiveRunSurvivesCallerCancel(t *testing.T) {
+func TestDetachedRunSurvivesCallerCancel(t *testing.T) {
 	baseCtx := context.Background()
 	svc, st, _, charID := setupChatTest(t)
 
@@ -97,7 +97,7 @@ func TestLiveRunSurvivesCallerCancel(t *testing.T) {
 	}
 }
 
-func TestLiveAttachReplaysThenStreams(t *testing.T) {
+func TestDetachedAttachReplaysThenStreams(t *testing.T) {
 	ctx := context.Background()
 	svc, _, _, charID := setupChatTest(t)
 
@@ -179,7 +179,7 @@ func TestLiveAttachReplaysThenStreams(t *testing.T) {
 	}
 }
 
-func TestLiveAttachAfterDoneWithinRetention(t *testing.T) {
+func TestDetachedAttachAfterDoneWithinRetention(t *testing.T) {
 	ctx := context.Background()
 	svc, _, _, charID := setupChatTest(t)
 	svc.liveRetentionDur = 120 * time.Millisecond
@@ -244,7 +244,7 @@ func TestLiveAttachAfterDoneWithinRetention(t *testing.T) {
 	}
 }
 
-func TestLiveStopCancels(t *testing.T) {
+func TestDetachedStopCancels(t *testing.T) {
 	ctx := context.Background()
 	svc, _, db, charID := setupChatTest(t)
 
@@ -315,7 +315,7 @@ func TestLiveStopCancels(t *testing.T) {
 	}
 }
 
-func TestLiveSlowSubscriberDoesNotBlock(t *testing.T) {
+func TestDetachedSlowSubscriberDoesNotBlock(t *testing.T) {
 	ctx := context.Background()
 	svc, _, _, charID := setupChatTest(t)
 

@@ -2286,7 +2286,7 @@ func TestSendDisconnectDoesNotCancel(t *testing.T) {
 	t.Fatal("expected committed assistant message 'part1 part2' after disconnect")
 }
 
-func TestLiveEndpointReplays(t *testing.T) {
+func TestAttachEndpointReplays(t *testing.T) {
 	env, chatID := setupLiveChatTest(t)
 
 	// No generation yet -> 204.
