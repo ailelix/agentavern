@@ -910,3 +910,129 @@ func TestSignalPolishFix(t *testing.T) {
 		t.Fatalf("sigs[1] = %+v, want fix with instruction", sigs[1])
 	}
 }
+
+func TestSendIdenticalUnansweredUserIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	svc, st, db, charID := setupChatTest(t)
+
+	calls := 0
+	svc.stream = func(_ context.Context, _ *llm.Target, _ llm.Request) (<-chan llm.Event, error) {
+		calls++
+		ch := make(chan llm.Event, 2)
+		if calls <= 2 {
+			ch <- llm.Event{Kind: llm.EventError, Err: errors.New("upstream failed")}
+		} else {
+			ch <- llm.Event{Kind: llm.EventText, Text: "ok"}
+			ch <- llm.Event{Kind: llm.EventDone}
+		}
+		close(ch)
+		return ch, nil
+	}
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	ev1, err := svc.Send(ctx, chatObj.ID, "你好")
+	if err != nil {
+		t.Fatalf("first Send: %v", err)
+	}
+	for range ev1 {
+	}
+
+	afterFirst, err := st.GetChat(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("GetChat after first: %v", err)
+	}
+	firstUserID := *afterFirst.CurrentLeafID
+
+	// Also verify no duplicate user_message signal is recorded on idempotent resend.
+	_ = st.PutSetting(ctx, store.SettingUserProfileEnabled, "1")
+	_ = st.ApplyUserProfileScope(ctx, map[uint64]bool{charID: true}, nil)
+
+	ev2, err := svc.Send(ctx, chatObj.ID, "你好")
+	if err != nil {
+		t.Fatalf("second Send: %v", err)
+	}
+	for range ev2 {
+	}
+
+	var userMsgs []model.Message
+	if err := db.Where("chat_id = ? AND role = ?", chatObj.ID, "user").Order("id asc").Find(&userMsgs).Error; err != nil {
+		t.Fatalf("query user msgs: %v", err)
+	}
+	if len(userMsgs) != 1 {
+		t.Fatalf("expected 1 user message after idempotent resend, got %d: %+v", len(userMsgs), userMsgs)
+	}
+	if userMsgs[0].ID != firstUserID {
+		t.Fatalf("user msg ID = %d, want %d", userMsgs[0].ID, firstUserID)
+	}
+
+	var runs []model.AgentRun
+	if err := db.Where("chat_id = ? AND kind = ?", chatObj.ID, "turn").Order("id asc").Find(&runs).Error; err != nil {
+		t.Fatalf("query runs: %v", err)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("expected 2 turn runs, got %d", len(runs))
+	}
+	if runs[1].MessageID == nil || *runs[1].MessageID != firstUserID {
+		t.Fatalf("second run MessageID = %v, want %d", runs[1].MessageID, firstUserID)
+	}
+	if cnt, _ := st.CountUnprocessedSignals(ctx); cnt != 0 {
+		t.Fatalf("expected 0 user signals on idempotent resend, got %d", cnt)
+	}
+
+	// Different text should create a new user message under the previous user message.
+	ev3, err := svc.Send(ctx, chatObj.ID, "你好啊")
+	if err != nil {
+		t.Fatalf("third Send: %v", err)
+	}
+	for range ev3 {
+	}
+
+	userMsgs = nil
+	if err := db.Where("chat_id = ? AND role = ?", chatObj.ID, "user").Order("id asc").Find(&userMsgs).Error; err != nil {
+		t.Fatalf("query user msgs after third send: %v", err)
+	}
+	if len(userMsgs) != 2 {
+		t.Fatalf("expected 2 user messages after different text, got %d", len(userMsgs))
+	}
+	if userMsgs[1].ParentID == nil || *userMsgs[1].ParentID != firstUserID {
+		t.Fatalf("third send ParentID = %v, want %d", userMsgs[1].ParentID, firstUserID)
+	}
+	if string(userMsgs[1].Content) != "你好啊" {
+		t.Fatalf("third send Content = %q, want %q", userMsgs[1].Content, "你好啊")
+	}
+}
+
+func TestSendIdenticalAnsweredUserCreatesNew(t *testing.T) {
+	ctx := context.Background()
+	svc, _, db, charID := setupChatTest(t)
+	stubSimpleReply(svc, "AI reply")
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	ev1, err := svc.Send(ctx, chatObj.ID, "你好")
+	if err != nil {
+		t.Fatalf("first Send: %v", err)
+	}
+	drainTurn(t, ev1)
+
+	ev2, err := svc.Send(ctx, chatObj.ID, "你好")
+	if err != nil {
+		t.Fatalf("second Send: %v", err)
+	}
+	drainTurn(t, ev2)
+
+	var userMsgs []model.Message
+	if err := db.Where("chat_id = ? AND role = ?", chatObj.ID, "user").Order("id asc").Find(&userMsgs).Error; err != nil {
+		t.Fatalf("query user msgs: %v", err)
+	}
+	if len(userMsgs) != 2 {
+		t.Fatalf("expected 2 user messages when first was answered, got %d", len(userMsgs))
+	}
+}

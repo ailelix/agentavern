@@ -681,17 +681,36 @@ func (s *Service) Send(ctx context.Context, chatID uint64, text string, injects 
 	turnCtx.scriptInjects = filterScriptInjects(injects)
 
 	var userSnapID *uint64
+	var leaf *model.Message
 	if turnCtx.chat.CurrentLeafID != nil {
 		branch, err := s.store.Branch(ctx, *turnCtx.chat.CurrentLeafID)
 		if err != nil {
 			return nil, fmt.Errorf("load branch snapshot: %w", err)
 		}
 		userSnapID = latestSnapshotID(branch)
+		if len(branch) > 0 {
+			leaf = &branch[len(branch)-1]
+		}
 	}
 
 	// Apply storage-side user regex (placement 1, promptSide=false) before persisting.
 	userRules := prompt.Select(turnCtx.regexes, 1, false)
 	storedText := prompt.ApplyScripts(userRules, text, 0, turnCtx.macros)
+
+	if leaf != nil && leaf.Role == "user" && string(leaf.Content) == storedText {
+		children, err := s.store.Children(ctx, &leaf.ID, turnCtx.chat.ID)
+		if err != nil {
+			return nil, fmt.Errorf("check leaf children: %w", err)
+		}
+		if len(children) == 0 {
+			ch, err := s.startTurn(ctx, mu, turnCtx, leaf.ID)
+			if err != nil {
+				return nil, err
+			}
+			unlockOnErr = false
+			return ch, nil
+		}
+	}
 
 	userMsg := &model.Message{
 		ChatID:          turnCtx.chat.ID,
