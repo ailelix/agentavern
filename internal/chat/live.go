@@ -8,7 +8,7 @@ import (
 
 const (
 	defaultLiveRetention = 2 * time.Minute
-	liveSubBuffer        = 256
+	liveSubBuffer        = 1024 // live events a subscriber may lag behind before it is dropped (it can re-attach and replay)
 )
 
 // LiveInfo describes a chat's active (or recently finished) generation.

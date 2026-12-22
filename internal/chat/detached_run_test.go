@@ -319,7 +319,8 @@ func TestDetachedSlowSubscriberDoesNotBlock(t *testing.T) {
 	ctx := context.Background()
 	svc, _, _, charID := setupChatTest(t)
 
-	const totalDeltas = 400
+	// More events than a subscriber may buffer, so a subscriber that never reads must be dropped.
+	totalDeltas := liveSubBuffer + 200
 	proceed := make(chan struct{})
 	svc.stream = func(_ context.Context, _ *llm.Target, _ llm.Request) (<-chan llm.Event, error) {
 		ch := make(chan llm.Event, totalDeltas+2)
@@ -339,45 +340,57 @@ func TestDetachedSlowSubscriberDoesNotBlock(t *testing.T) {
 		t.Fatalf("CreateChat: %v", err)
 	}
 
-	// Slow subscriber: never reads from subSlow.C.
+	// Slow subscriber: never reads until the generation is over.
 	subSlow, err := svc.Send(ctx, chatObj.ID, "Burst")
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	_ = subSlow
-
-	// Fast subscriber.
-	subFast, _, ok := svc.Attach(chatObj.ID)
-	if !ok {
-		t.Fatal("expected Attach to succeed")
-	}
-
 	close(proceed)
 
-	deltas := 0
-	var gotDone bool
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for ev := range subFast.C {
-			switch ev.Kind {
-			case "delta":
-				deltas++
-			case "done":
-				gotDone = true
-			case "error":
-				t.Errorf("unexpected error: %v", ev.Err)
-			}
+	// The generation must finish even though subSlow is never drained.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		info, ok := svc.Live(chatObj.ID)
+		if ok && info.Done {
+			break
 		}
-	}()
+		if time.Now().After(deadline) {
+			t.Fatal("slow subscriber blocked the live run")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("slow subscriber blocked the live run or fast subscriber")
+	// subSlow was dropped: its channel is closed and it never saw done.
+	slowDone := false
+	for ev := range subSlow.C {
+		if ev.Kind == "done" {
+			slowDone = true
+		}
+	}
+	if slowDone {
+		t.Fatal("expected the never-read subscriber to be dropped before done")
+	}
+
+	// A re-attaching client gets the complete replay ending in done.
+	sub, _, ok := svc.Attach(chatObj.ID)
+	if !ok {
+		t.Fatal("expected Attach within retention to succeed")
+	}
+	deltas, gotDone, lastSeq := 0, false, 0
+	for ev := range sub.C {
+		if ev.Seq != lastSeq+1 {
+			t.Fatalf("replay seq gap: got %d after %d", ev.Seq, lastSeq)
+		}
+		lastSeq = ev.Seq
+		switch ev.Kind {
+		case "delta":
+			deltas++
+		case "done":
+			gotDone = true
+		}
 	}
 	if deltas != totalDeltas || !gotDone {
-		t.Fatalf("fast subscriber got deltas=%d gotDone=%v, want %d and true", deltas, gotDone, totalDeltas)
+		t.Fatalf("replay got deltas=%d gotDone=%v, want %d and true", deltas, gotDone, totalDeltas)
 	}
 }
 
