@@ -23,6 +23,7 @@
 	import { t } from '../i18n/index.ts';
 	import { api, ApiError, openGetSSE, postSSE, subscribeJobs } from '../lib/api.ts';
 	import { compatReport, type CompatReportSnapshot } from '../lib/compatReport.ts';
+	import { backDismiss } from '../lib/backDismiss.ts';
 	import { clearChatDraft, getChatDraft, setChatDraft } from '../lib/navMemory.ts';
 	import { overlayIn, overlayOut, toolPanelIn, toolPanelOut } from '../lib/motion.ts';
 	import {
@@ -196,6 +197,16 @@
 	// Don't leave the state panel open on a chat that has no state (e.g. after switching chats).
 	$effect(() => {
 		if (activePanel === 'state' && chat && !chat.has_state) activePanel = null;
+	});
+
+	// On phones the tool menu and panels cover the chat, so back closes them instead of leaving the page.
+	let overlayOpen = $derived(toolMenuOpen || activePanel !== null);
+	$effect(() => {
+		if (!overlayOpen || !window.matchMedia('(max-width: 767px)').matches) return;
+		return backDismiss?.open(() => {
+			toolMenuOpen = false;
+			activePanel = null;
+		});
 	});
 
 	let showScriptsTool = $derived(
@@ -1939,6 +1950,7 @@
 	.messages {
 		flex: 1;
 		min-height: 0;
+		overflow-x: hidden;
 		overflow-y: auto;
 	}
 

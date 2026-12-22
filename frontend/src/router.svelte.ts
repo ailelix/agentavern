@@ -1,3 +1,4 @@
+import { backDismiss } from './lib/backDismiss.ts';
 import { matchRoute, type Route } from './router.ts';
 
 function readInitialRoute(): Route {
@@ -9,7 +10,10 @@ function readInitialRoute(): Route {
 
 export const currentRoute: Route = $state(readInitialRoute());
 
+let syncedPath = typeof window === 'undefined' ? '' : window.location.pathname;
+
 function syncFromLocation() {
+	syncedPath = window.location.pathname;
 	const next = matchRoute(window.location.pathname);
 	currentRoute.name = next.name;
 	currentRoute.params = next.params;
@@ -20,7 +24,8 @@ export function navigate(path: string, opts?: { replace?: boolean }) {
 	const url = new URL(path, window.location.origin);
 	const target = url.pathname + url.search + url.hash;
 	const current = window.location.pathname + window.location.search + window.location.hash;
-	if (opts?.replace) {
+	// An open overlay's history entry gives way to the new page, so back returns to the page itself.
+	if (opts?.replace || (target !== current && backDismiss?.isOverlayEntry())) {
 		window.history.replaceState(null, '', target);
 	} else if (target !== current) {
 		window.history.pushState(null, '', target);
@@ -63,12 +68,16 @@ export function installLinkInterceptor(): () => void {
 	};
 
 	const onPopState = () => {
-		syncFromLocation();
+		backDismiss?.handlePop();
+		// Overlay entries share the page's URL; re-syncing would needlessly re-run route effects.
+		if (window.location.pathname !== syncedPath) syncFromLocation();
 	};
 
 	document.addEventListener('click', onClick);
 	window.addEventListener('popstate', onPopState);
 	syncFromLocation();
+	// Reloaded with an overlay open: the overlay is gone, so drop its leftover entry.
+	if (backDismiss?.isOverlayEntry()) window.history.back();
 
 	return () => {
 		document.removeEventListener('click', onClick);
