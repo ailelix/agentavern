@@ -381,7 +381,7 @@ func TestDetachedSlowSubscriberDoesNotBlock(t *testing.T) {
 	}
 }
 
-func TestDetachedLiveVisibleDuringPrepAndStreamsToDone(t *testing.T) {
+func TestDetachedVisibleDuringPrepAndStreamsToDone(t *testing.T) {
 	ctx := context.Background()
 	svc, _, _, charID := setupChatTest(t)
 	stubSimpleReply(svc, "After prep")
