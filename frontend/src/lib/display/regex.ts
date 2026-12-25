@@ -301,14 +301,10 @@ function expandReplacement(
 			continue;
 		}
 
+		// Like ST, only $n and $<name> expand; `$$` and `$&` stay literal because card HTML
+		// carries scripts that use them (`function $$(s)`, `replace(re, '\\$&')`).
 		const next = tpl[i + 1];
-		if (next === '$') {
-			out += '$';
-			i++;
-		} else if (next === '&') {
-			out += trimmedFull;
-			i++;
-		} else if (next === '<') {
+		if (next === '<') {
 			const end = tpl.indexOf('>', i + 2);
 			if (end !== -1) {
 				const name = tpl.slice(i + 2, end);

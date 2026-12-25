@@ -45,17 +45,28 @@ func TestRegexApplyTable(t *testing.T) {
 				ReplaceString: `{{char}}->[{{match}}|$1|$$|{{user}}]`,
 			},
 			input: "<say>hello</say>",
-			want:  "Alice->[<say>hello</say>|hello|$|Bob]",
+			want:  "Alice->[<say>hello</say>|hello|$$|Bob]",
 		},
 		{
-			name: "named_group_and_ampersand",
+			name: "double_dollar_before_group",
+			script: model.RegexScript{
+				Name:          "price",
+				FindRegex:     `/<p>(\d+)<\/p>/g`,
+				ReplaceString: `$$1`,
+			},
+			input: "<p>5</p>",
+			want:  "$5",
+		},
+		{
+			// SillyTavern only expands $n, $<name> and {{match}}.
+			name: "named_group_and_literal_ampersand",
 			script: model.RegexScript{
 				Name:          "named",
 				FindRegex:     `/(?<word>[a-z]+)/`,
 				ReplaceString: `$<word>:$&`,
 			},
 			input: "test",
-			want:  "test:test",
+			want:  "test:$&",
 		},
 		{
 			name: "lookbehind",

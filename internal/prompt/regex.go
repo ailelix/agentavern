@@ -245,7 +245,6 @@ func applyTrims(s string, trims []string) string {
 }
 
 func expandReplacement(tpl string, m *regexp2.Match, trimmedMatch string, trims []string) string {
-	// Normalize {{match}} -> $& unless escaped, handled directly in scan below.
 	var b strings.Builder
 	b.Grow(len(tpl))
 
@@ -261,14 +260,10 @@ func expandReplacement(tpl string, m *regexp2.Match, trimmedMatch string, trims 
 			continue
 		}
 
+		// Like ST, only $n and $<name> expand; `$$` and `$&` stay literal because card HTML
+		// carries scripts that use them.
 		next := tpl[i+1]
 		switch {
-		case next == '$':
-			b.WriteByte('$')
-			i++
-		case next == '&':
-			b.WriteString(trimmedMatch)
-			i++
 		case next == '<':
 			end := strings.IndexByte(tpl[i+2:], '>')
 			if end >= 0 {

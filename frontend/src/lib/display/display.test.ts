@@ -69,6 +69,20 @@ test('regex engine: global vs non-global, {{match}}, trimStrings, and /.../s fla
 	assert.equal(applySingleRegex(dotAll, '<note>line1\nline2</note>', macros), '(line1\nline2)');
 });
 
+test('regex replacement keeps $$ and $& literal like SillyTavern', () => {
+	const cases: Array<[string, string]> = [
+		['function $(s){} function $$(s){}', 'function $(s){} function $$(s){}'],
+		["s.replace(/[.*+]/g, '\\\\$&')", "s.replace(/[.*+]/g, '\\\\$&')"],
+		['$$1', '$x'],
+		['[$0|$1|$<name>|{{match}}]', '[<x>|x|x|<x>]'],
+		['cost: $', 'cost: $']
+	];
+	for (const [tpl, want] of cases) {
+		const rule = makeRule({ find_regex: '/<(?<name>x)>/g', replace_string: tpl });
+		assert.equal(applySingleRegex(rule, '<x>', macros), want);
+	}
+});
+
 test('regex engine: depth filtering and placement', () => {
 	const rules = [
 		makeRule({ id: 1, find_regex: '/secret/g', replace_string: '***', min_depth: 0, max_depth: 1 }),
