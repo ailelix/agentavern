@@ -80,13 +80,14 @@ func processCardMVU(card *st.Card, entries []model.LoreEntry, regexes []model.Re
 	}
 
 	// Step 1: Parse and merge all [InitVar] lore entries (enabled or disabled).
+	// Keep each entry's original Enabled and Content untouched so card scripts see the exact ST worldbook;
+	// prompt assembly and lore search suppress entries with MVURole != "".
 	var merged *state.OrderedValue
 	for i := range entries {
-		if !strings.Contains(strings.ToLower(entries[i].Title), "[initvar]") {
+		if model.ClassifyMVULoreEntry(entries[i].Title, entries[i].Content) != "initvar" {
 			continue
 		}
 		entries[i].MVURole = "initvar"
-		entries[i].Enabled = false
 		report.InitVarEntries = append(report.InitVarEntries, entries[i].Title)
 
 		parsed, err := state.ParseMVUData(entries[i].Content)
@@ -124,33 +125,21 @@ func processCardMVU(card *st.Card, entries []model.LoreEntry, regexes []model.Re
 		}
 	}
 
-	// Step 2: Classify rule and output_format lore entries.
-	schemaKeys := collectSchemaPaths(schema.Root)
+	// Step 2: Classify rule and output_format lore entries without mutating Enabled or Content.
+	// Prompt-time projection filters initvar/output_format and reads enabled rule entries live from the worldbook.
 	for i := range entries {
 		if entries[i].MVURole == "initvar" {
 			continue
 		}
-		content := entries[i].Content
-		isOutputFmt := looksLikeOutputFormat(content)
-		isRule := looksLikeRule(entries[i].Title, content, schemaKeys)
-
-		switch {
-		case isOutputFmt && isRule:
+		switch model.ClassifyMVULoreEntry(entries[i].Title, entries[i].Content) {
+		case "output_format":
 			entries[i].MVURole = "output_format"
-			entries[i].Enabled = false
 			report.OutputFormatEntries = append(report.OutputFormatEntries, entries[i].Title)
-			res.Warnings = append(res.Warnings, fmt.Sprintf("条目 %q 同时包含更新规则与输出格式要求，已归类为 output_format 并禁用", entries[i].Title))
-		case isOutputFmt:
-			entries[i].MVURole = "output_format"
-			entries[i].Enabled = false
-			report.OutputFormatEntries = append(report.OutputFormatEntries, entries[i].Title)
-		case isRule:
+		case "rule":
 			entries[i].MVURole = "rule"
-			entries[i].Enabled = false
 			report.RuleEntries = append(report.RuleEntries, entries[i].Title)
-			if schema.Root != nil {
-				appendNodeRule(schema.Root, content)
-				applyRuleToMatchingNodes(schema.Root, "", content)
+			if entries[i].Enabled && schema.Root != nil {
+				applyRuleToMatchingNodes(schema.Root, "", entries[i].Content)
 			}
 		}
 	}
@@ -343,87 +332,8 @@ func cardContainsModelOutputText(card *st.Card, entries []model.LoreEntry, needl
 	return false
 }
 
-func looksLikeOutputFormat(content string) bool {
-	return strings.Contains(content, "<UpdateVariable>") ||
-		strings.Contains(content, "<JSONPatch>") ||
-		strings.Contains(content, "_.set(") ||
-		strings.Contains(content, "_.add(") ||
-		strings.Contains(content, "_.assign(") ||
-		strings.Contains(content, "_.remove(") ||
-		strings.Contains(content, "_.insert(") ||
-		strings.Contains(content, "_.delete(") ||
-		strings.Contains(content, "_.move(")
-}
-
-// looksLikeRule is deliberately conservative: a rule entry gets disabled, so a
-// false positive silently removes world-building or persona text from the
-// prompt. Persona/world entries routinely mention character names and words
-// like 变化/范围, so require an explicit rule-ish title, skip EJS templates
-// (they read variables to adapt prose), and only accept dotted state paths.
-func looksLikeRule(title, content string, schemaPaths []string) bool {
-	if strings.Contains(content, "<%") {
-		return false
-	}
-	lowerTitle := strings.ToLower(title)
-	titleMarked := false
-	for _, w := range []string{"mvu", "变量", "规则", "update", "rule"} {
-		if strings.Contains(lowerTitle, w) {
-			titleMarked = true
-			break
-		}
-	}
-	if !titleMarked {
-		return false
-	}
-	hasRuleWord := false
-	for _, w := range []string{"更新", "变化", "规则", "范围", "每次", "增减", "上限", "下限"} {
-		if strings.Contains(content, w) {
-			hasRuleWord = true
-			break
-		}
-	}
-	if !hasRuleWord {
-		return false
-	}
-	if strings.Contains(content, "stat_data") {
-		return true
-	}
-	for _, p := range schemaPaths {
-		if strings.Contains(p, ".") && strings.Contains(content, p) {
-			return true
-		}
-	}
-	// A rule-titled entry with rule words but no explicit path (e.g. "好感度每次互动变化 -5~+8")
-	// is still a rule entry when it names a top-level state key.
-	for _, p := range schemaPaths {
-		if p != "" && !strings.Contains(p, ".") && strings.Contains(content, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func collectSchemaPaths(n *state.Node) []string {
-	if n == nil || n.Type != "object" {
-		return nil
-	}
-	var out []string
-	var walk func(prefix string, cur *state.Node)
-	walk = func(prefix string, cur *state.Node) {
-		if cur == nil || cur.Type != "object" {
-			return
-		}
-		for _, k := range cur.Order {
-			full := k
-			if prefix != "" {
-				full = prefix + "." + k
-			}
-			out = append(out, k, full)
-			walk(full, cur.Properties[k])
-		}
-	}
-	walk("", n)
-	return out
+func looksLikeRule(title, content string, _ []string) bool {
+	return model.ClassifyMVULoreEntry(title, content) == "rule"
 }
 
 func appendNodeRule(n *state.Node, rule string) {

@@ -103,7 +103,7 @@ func TestMVUCardSample(t *testing.T) {
 		t.Fatalf("expected <UpdateVariable> stripped from AltGreetings[0]: %q", card.AltGreetings[0])
 	}
 
-	// Three entry categories: MVURole and Enabled.
+	// Three entry categories: MVURole preserved with original Enabled untouched (lossless import).
 	roleByTitle := map[string]model.LoreEntry{}
 	for _, e := range entries {
 		roleByTitle[e.Title] = e
@@ -111,17 +111,20 @@ func TestMVUCardSample(t *testing.T) {
 	if e := roleByTitle["[InitVar]"]; e.MVURole != "initvar" || e.Enabled {
 		t.Fatalf("unexpected [InitVar] entry state: %+v", e)
 	}
-	if e := roleByTitle["[initvar]2"]; e.MVURole != "initvar" || e.Enabled {
-		t.Fatalf("unexpected [initvar]2 entry state: %+v", e)
+	if e := roleByTitle["[initvar]2"]; e.MVURole != "initvar" || !e.Enabled {
+		t.Fatalf("unexpected [initvar]2 entry state (must preserve enabled=true): %+v", e)
 	}
-	if e := roleByTitle["变量更新规则"]; e.MVURole != "rule" || e.Enabled {
-		t.Fatalf("unexpected rule entry state: %+v", e)
+	if e := roleByTitle["变量更新规则"]; e.MVURole != "rule" || !e.Enabled {
+		t.Fatalf("unexpected rule entry state (must preserve enabled=true): %+v", e)
 	}
-	if e := roleByTitle["变量输出格式"]; e.MVURole != "output_format" || e.Enabled {
-		t.Fatalf("unexpected output_format entry state: %+v", e)
+	if e := roleByTitle["变量输出格式"]; e.MVURole != "output_format" || !e.Enabled {
+		t.Fatalf("unexpected output_format entry state (must preserve enabled=true): %+v", e)
 	}
 
-	// Rule attached to schema.
+	// Rule attached to matching child schema node, NOT dumped into root.Rule.
+	if res.StateTemplate.Schema.Root.Rule != "" {
+		t.Fatalf("expected root.Rule empty (live projection from lore_entries), got %q", res.StateTemplate.Schema.Root.Rule)
+	}
 	if res.StateTemplate.Schema.Root.Properties["好感度"].Rule == "" {
 		t.Fatalf("expected rule text attached to 好感度 schema node")
 	}
@@ -163,7 +166,7 @@ func TestMVUScriptClassification(t *testing.T) {
 }
 
 // Persona/world entries mention character names and words like 变化 but must
-// never be classified as MVU rule entries (which get disabled).
+// never be classified as MVU rule entries.
 func TestLooksLikeRuleIsConservative(t *testing.T) {
 	paths := []string{"好感度", "冠红", "冠红.好感度"}
 	cases := []struct {
@@ -476,5 +479,64 @@ func TestParseMVUReplyOps(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMVULosslessImportRegression(t *testing.T) {
+	hybridRule := "---\n变量更新规则:\n  金钱:\n    check: 仅在 <JSONPatch> 中更新金钱变化。\n  名望:\n    check: 按剧情增减名望。"
+	outputFmt := "---\n变量输出格式:\n  rule:\n    - you must output the update analysis\n    - <UpdateVariable><JSONPatch>[]</JSONPatch></UpdateVariable>"
+	gameplay := "<rule_打脸与装逼机制>\n有真实冲突时触发；在 <UpdateVariable> 中同步名望变化。"
+	disabledDLCRule := "---\n变量更新规则:\n  金钱:\n    check: 可选高难DLC规则，不应写入 schema。"
+
+	entries := []model.LoreEntry{
+		{SourceUID: 1, Title: "[InitVar]初始变量", Content: "金钱: 100\n名望: 0", Enabled: true},
+		{SourceUID: 2, Title: "[mvu_update]变量更新规则", Content: hybridRule, Enabled: true},
+		{SourceUID: 3, Title: "[mvu_update]变量输出格式", Content: outputFmt, Enabled: true},
+		{SourceUID: 4, Title: "打脸与装逼机制", Content: gameplay, Enabled: true},
+		{SourceUID: 5, Title: "[mvu_update]DLC变量规则", Content: disabledDLCRule, Enabled: false},
+	}
+	origContents := map[int]string{}
+	origEnabled := map[int]bool{}
+	for _, e := range entries {
+		origContents[e.SourceUID] = e.Content
+		origEnabled[e.SourceUID] = e.Enabled
+	}
+
+	card := &st.Card{Name: "万界神豪回归测试"}
+	res := processCardMVU(card, entries, nil)
+	if res.MVUReport == nil || res.StateTemplate == nil {
+		t.Fatalf("expected MVUReport and StateTemplate, got %+v", res)
+	}
+
+	wantRoles := map[int]string{
+		1: "initvar",
+		2: "rule",
+		3: "output_format",
+		4: "",
+		5: "rule",
+	}
+	for _, e := range entries {
+		if e.Enabled != origEnabled[e.SourceUID] {
+			t.Errorf("uid %d (%q) Enabled mutated: got %v, want %v", e.SourceUID, e.Title, e.Enabled, origEnabled[e.SourceUID])
+		}
+		if e.Content != origContents[e.SourceUID] {
+			t.Errorf("uid %d (%q) Content mutated", e.SourceUID, e.Title)
+		}
+		if e.MVURole != wantRoles[e.SourceUID] {
+			t.Errorf("uid %d (%q) MVURole = %q, want %q", e.SourceUID, e.Title, e.MVURole, wantRoles[e.SourceUID])
+		}
+	}
+
+	// Root rule must NOT contain statically dumped lore entries.
+	if res.StateTemplate.Schema.Root.Rule != "" {
+		t.Fatalf("expected empty schema.Root.Rule, got %q", res.StateTemplate.Schema.Root.Rule)
+	}
+	// Enabled rule attaches to matching child node; disabled DLC rule must NOT attach.
+	moneyRule := res.StateTemplate.Schema.Root.Properties["金钱"].Rule
+	if !strings.Contains(moneyRule, "金钱") {
+		t.Fatalf("expected enabled rule attached to 金钱 node, got %q", moneyRule)
+	}
+	if strings.Contains(moneyRule, "可选高难DLC规则") {
+		t.Fatalf("disabled DLC rule leaked into 金钱 node rule: %q", moneyRule)
 	}
 }

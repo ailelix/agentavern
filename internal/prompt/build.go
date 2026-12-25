@@ -325,6 +325,9 @@ type loreBuckets struct {
 func classifyLore(in Input, rt *PTRuntime) loreBuckets {
 	var b loreBuckets
 	for i, e := range in.Lore {
+		if model.MVULoreSuppressed(e.MVURole) {
+			continue
+		}
 		var pt PTMeta
 		if rt != nil {
 			pt = rt.MetaAt(i)

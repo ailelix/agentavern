@@ -110,6 +110,12 @@
 	function handleEntryDeleted(entryId: number) {
 		entries = entries.filter((item) => item.id !== entryId);
 	}
+	function mvuRoleLabel(role: LoreEntry['mvu_role']): string {
+		if (role === 'initvar') return t('lorebook.mvuInitVar');
+		if (role === 'output_format') return t('lorebook.mvuOutputFormat');
+		if (role === 'rule') return t('lorebook.mvuRule');
+		return '';
+	}
 </script>
 
 {#if notFound}
@@ -175,6 +181,9 @@
 							<button type="button" class="entry-toggle" onclick={() => openEntryEditor(entry)}>
 								<span class="entry-title">{entry.title || t('lorebook.unnamedEntry')}</span>
 								<span class="entry-keys muted">{(entry.keys ?? []).join(', ')}</span>
+								{#if entry.mvu_role}
+									<span class="mvu-badge">{mvuRoleLabel(entry.mvu_role)}</span>
+								{/if}
 								<span class="zone-badge">{entry.zone}</span>
 							</button>
 							<Toggle checked={entry.enabled} onchange={() => toggleEnabled(entry)} />
@@ -332,12 +341,17 @@
 		font-size: 12.5px;
 	}
 
-	.zone-badge {
+	.zone-badge,
+	.mvu-badge {
 		font-size: 11px;
 		padding: 1px 6px;
 		border: 1px solid var(--line);
 		border-radius: var(--radius);
 		color: var(--muted);
 		flex-shrink: 0;
+	}
+
+	.mvu-badge {
+		border-style: dashed;
 	}
 </style>

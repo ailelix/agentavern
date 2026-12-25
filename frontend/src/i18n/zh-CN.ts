@@ -71,7 +71,7 @@ export const zhCN: Record<string, string> = {
 	'report.mvuSignals': '信号',
 	'report.mvuInitVar': '初始值条目',
 	'report.mvuRule': '规则条目',
-	'report.mvuOutputFormat': '输出格式条目（已禁用）',
+	'report.mvuOutputFormat': '输出格式条目（提示词已抑制）',
 	'report.mvuZod': 'Zod 脚本',
 	'report.mvuBundle': 'MVU 脚本包（内置接管）',
 	'report.era': 'ERA',
@@ -109,6 +109,9 @@ export const zhCN: Record<string, string> = {
 	'lorebook.zoneSearch': '按需检索 (search)',
 	'lorebook.deleteEntry': '删除条目',
 	'lorebook.unnamedEntry': '未命名条目',
+	'lorebook.mvuInitVar': 'MVU 初始值（不进提示词）',
+	'lorebook.mvuOutputFormat': 'MVU 格式（不进提示词）',
+	'lorebook.mvuRule': 'MVU 规则（state_patch）',
 
 	// 正则管理
 	'regex.title': '正则脚本',

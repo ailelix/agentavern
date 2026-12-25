@@ -290,7 +290,7 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 	// Pre-collect sticky entries that should force-activate on turn start.
 	var stickyCandidates []matchedLore
 	for i, e := range lore {
-		if e.ID == 0 || !isStickyNow(e) {
+		if e.ID == 0 || model.MVULoreSuppressed(e.MVURole) || !isStickyNow(e) {
 			continue
 		}
 		pt := ptMetas[i]
@@ -329,7 +329,7 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 	var cumulativeRecurse strings.Builder
 	hasPendingDelayUntilRecursion := func(round int) bool {
 		for i, e := range lore {
-			if matchedIdx[i] || (e.ID > 0 && (matchedIDs[e.ID] || alreadyLoaded[e.ID])) {
+			if model.MVULoreSuppressed(e.MVURole) || matchedIdx[i] || (e.ID > 0 && (matchedIDs[e.ID] || alreadyLoaded[e.ID])) {
 				continue
 			}
 			cfg := e.STConfig
@@ -372,7 +372,7 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 
 		recurseText := cumulativeRecurse.String()
 		for i, e := range lore {
-			if matchedIdx[i] || stickyIdxSet[i] || probFailed[i] {
+			if model.MVULoreSuppressed(e.MVURole) || matchedIdx[i] || stickyIdxSet[i] || probFailed[i] {
 				continue
 			}
 			pt := ptMetas[i]
@@ -573,6 +573,9 @@ func ScanKeywordsWithOptions(opts KeywordScanOptions) KeywordScanResult {
 			for i, e := range lore {
 				if e.ID != id {
 					continue
+				}
+				if model.MVULoreSuppressed(e.MVURole) {
+					break
 				}
 				pt := ptMetas[i]
 				if pt.DontActivate || pt.Render || pt.Initial || pt.OnlyPreload || pt.GenerateBefore || pt.GenerateAfter {

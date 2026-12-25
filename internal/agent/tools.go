@@ -139,6 +139,9 @@ func (tb *Toolbox) loreSearchTool() llm.Tool {
 			var hits []string
 			var allTitles []string
 			for _, e := range tb.Lore {
+				if model.MVULoreSuppressed(e.MVURole) {
+					continue
+				}
 				pt := prompt.ParsePT(e.Title, e.Content)
 				if pt.Render || pt.Initial || pt.OnlyPreload || pt.DontActivate {
 					continue

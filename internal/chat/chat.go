@@ -928,7 +928,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Instruction:  instruction,
 			Macros:       turnCtx.macros,
 			Model:        turnCtx.target.Model,
-			StateView:    agent.FormatStatePrompt(ws),
+			StateView:    agent.FormatStatePromptWithLore(ws, turnCtx.lore),
 			Render:       renderer.Render,
 			Renderer:     renderer,
 			Skills:       turnCtx.skills,
@@ -1251,7 +1251,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 	if err != nil {
 		return nil, err
 	}
-	stateView := agent.FormatStatePrompt(ws)
+	stateView := agent.FormatStatePromptWithLore(ws, tc.lore)
 
 	var initData *state.OrderedValue
 	if ws != nil && ws.HasState() {
@@ -1370,6 +1370,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 					if bgTarget == nil {
 						bgTarget = tc.target
 					}
+					stateRules := agent.CombineStateRules(ws, tc.lore)
 					s.jobs.Submit(tc.chat.ID, "state_extract", func(jobCtx context.Context) error {
 						return agent.RunStateExtract(jobCtx, agent.ExtractInput{
 							Store:            s.store,
@@ -1381,6 +1382,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 							Target:           bgTarget,
 							SystemPrompt:     extPrompt,
 							InitialStateView: c.InitialStateView,
+							StateRules:       stateRules,
 							MainPatches:      c.MainPatches,
 							UserText:         c.UserText,
 							AssistantText:    string(c.AssistantMsg.Content),

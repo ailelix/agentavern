@@ -6,15 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	"github.com/ailelix/AgenTavern/internal/state"
 )
 
 // CurrentSchemaVersion is the database schema version expected by this binary.
-const CurrentSchemaVersion = 4
+const CurrentSchemaVersion = 5
 
 // ErrNewerSchema indicates the database was created or migrated by a newer version of AgenTavern.
 var ErrNewerSchema = errors.New("database schema version is newer than supported")
@@ -28,6 +31,7 @@ var migrations = []schemaMigration{
 	{version: 2, run: migrateV1ToV2},
 	{version: 3, run: migrateV2ToV3},
 	{version: 4, run: migrateV3ToV4},
+	{version: 5, run: migrateV4ToV5},
 }
 
 var allModels = []any{
@@ -978,4 +982,341 @@ func decodeMigrateUnixSeconds(raw json.RawMessage) (int64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// migrateV4ToV5 restores MVU character lore entries that older imports disabled/misclassified,
+// reclassifies mvu_role using ClassifyMVULoreEntry, and strips statically copied lore-entry
+// dumps out of state_templates / state_schemas root rules so live lore_entries are authoritative.
+func migrateV4ToV5(tx *gorm.DB) error {
+	if !tx.Migrator().HasTable(&Character{}) || !tx.Migrator().HasTable(&LoreEntry{}) {
+		return nil
+	}
+
+	type charRow struct {
+		ID         uint64   `gorm:"column:id"`
+		Name       string   `gorm:"column:name"`
+		LorebookID *uint64  `gorm:"column:lorebook_id"`
+		RawJSON    LongText `gorm:"column:raw_json"`
+		Report     string   `gorm:"column:report"`
+	}
+	var chars []charRow
+	if err := tx.Table("characters").
+		Select("id", "name", "lorebook_id", "raw_json", "report").
+		Where("lorebook_id IS NOT NULL").
+		Order("id asc").
+		Find(&chars).Error; err != nil {
+		return fmt.Errorf("query characters for v5 mvu migration: %w", err)
+	}
+
+	hasStateTemplates := tx.Migrator().HasTable(&StateTemplate{})
+	hasStateSchemas := tx.Migrator().HasTable(&StateSchema{})
+	hasChats := tx.Migrator().HasTable(&Chat{})
+	hasPersonas := tx.Migrator().HasTable(&Persona{})
+
+	personaNames := map[uint64]string{}
+	if hasStateSchemas && hasChats && hasPersonas {
+		type personaRow struct {
+			ID   uint64 `gorm:"column:id"`
+			Name string `gorm:"column:name"`
+		}
+		var personas []personaRow
+		if err := tx.Table("personas").Select("id", "name").Find(&personas).Error; err != nil {
+			return fmt.Errorf("query personas for v5 mvu migration: %w", err)
+		}
+		for _, p := range personas {
+			personaNames[p.ID] = p.Name
+		}
+	}
+
+	for _, ch := range chars {
+		if ch.LorebookID == nil || *ch.LorebookID == 0 {
+			continue
+		}
+		var entries []LoreEntry
+		if err := tx.Where("lorebook_id = ?", *ch.LorebookID).Order("id asc").Find(&entries).Error; err != nil {
+			return fmt.Errorf("query lore entries for character %d: %w", ch.ID, err)
+		}
+		if len(entries) == 0 {
+			continue
+		}
+
+		isMVU := reportHasMVU(ch.Report)
+		if !isMVU {
+			for _, e := range entries {
+				if e.MVURole != "" {
+					isMVU = true
+					break
+				}
+			}
+		}
+		if !isMVU {
+			continue
+		}
+
+		rawEnabled := parseRawCardBookEnabled([]byte(ch.RawJSON))
+		oldRuleContents := make([]string, 0, len(entries))
+
+		for _, e := range entries {
+			if e.MVURole == "rule" && strings.TrimSpace(e.Content) != "" {
+				oldRuleContents = append(oldRuleContents, e.Content)
+			}
+
+			newRole := ClassifyMVULoreEntry(e.Title, e.Content)
+			updates := map[string]any{}
+			if newRole != e.MVURole {
+				updates["mvu_role"] = newRole
+			}
+			// Only restore Enabled for entries that the old MVU importer forcibly disabled.
+			if e.MVURole != "" && !e.Enabled {
+				if origOn, ok := rawEnabled.lookup(e.SourceUID, e.Title); ok && origOn {
+					updates["enabled"] = true
+				}
+			}
+			if len(updates) > 0 {
+				if err := tx.Model(&LoreEntry{}).Where("id = ?", e.ID).Updates(updates).Error; err != nil {
+					return fmt.Errorf("update lore entry %d in v5 migration: %w", e.ID, err)
+				}
+			}
+		}
+
+		if len(oldRuleContents) == 0 {
+			continue
+		}
+
+		if hasStateTemplates {
+			var tpl StateTemplate
+			if err := tx.Where("character_id = ?", ch.ID).First(&tpl).Error; err == nil && tpl.Schema.Root != nil {
+				if cleaned, changed := stripDumpedLoreRules(tpl.Schema.Root.Rule, oldRuleContents); changed {
+					tpl.Schema.Root.Rule = cleaned
+					rawSchema, err := json.Marshal(tpl.Schema)
+					if err != nil {
+						return fmt.Errorf("marshal state template %d schema in v5 migration: %w", tpl.ID, err)
+					}
+					if err := tx.Model(&StateTemplate{}).Where("id = ?", tpl.ID).Update("schema", string(rawSchema)).Error; err != nil {
+						return fmt.Errorf("update state template %d in v5 migration: %w", tpl.ID, err)
+					}
+				}
+			}
+		}
+
+		if hasStateSchemas && hasChats {
+			type chatRow struct {
+				ID        uint64  `gorm:"column:id"`
+				PersonaID *uint64 `gorm:"column:persona_id"`
+			}
+			var chatRows []chatRow
+			if err := tx.Table("chats").Select("id", "persona_id").Where("character_id = ?", ch.ID).Find(&chatRows).Error; err != nil {
+				return fmt.Errorf("query chats for character %d in v5 migration: %w", ch.ID, err)
+			}
+			if len(chatRows) > 0 {
+				chatIDs := make([]uint64, len(chatRows))
+				personaByChat := make(map[uint64]string, len(chatRows))
+				for i, cr := range chatRows {
+					chatIDs[i] = cr.ID
+					if cr.PersonaID != nil {
+						personaByChat[cr.ID] = personaNames[*cr.PersonaID]
+					}
+				}
+				var schemas []StateSchema
+				if err := tx.Where("chat_id IN ?", chatIDs).Find(&schemas).Error; err != nil {
+					return fmt.Errorf("query state schemas for character %d in v5 migration: %w", ch.ID, err)
+				}
+				for _, ss := range schemas {
+					if ss.Schema.Root == nil {
+						continue
+					}
+					candidates := oldRuleContents
+					userName := personaByChat[ss.ChatID]
+					if userName != "" || ch.Name != "" {
+						candidates = make([]string, 0, len(oldRuleContents)*2)
+						for _, c := range oldRuleContents {
+							candidates = append(candidates, c)
+							expanded := state.SubstituteSchemaMacros(state.Schema{Root: &state.Node{Rule: c}}, userName, ch.Name).Root.Rule
+							if expanded != c {
+								candidates = append(candidates, expanded)
+							}
+						}
+					}
+					if cleaned, changed := stripDumpedLoreRules(ss.Schema.Root.Rule, candidates); changed {
+						ss.Schema.Root.Rule = cleaned
+						rawSchema, err := json.Marshal(ss.Schema)
+						if err != nil {
+							return fmt.Errorf("marshal state schema %d in v5 migration: %w", ss.ID, err)
+						}
+						if err := tx.Model(&StateSchema{}).Where("id = ?", ss.ID).Update("schema", string(rawSchema)).Error; err != nil {
+							return fmt.Errorf("update state schema %d in v5 migration: %w", ss.ID, err)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func reportHasMVU(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed[0] != '{' {
+		return false
+	}
+	var doc struct {
+		MVU json.RawMessage `json:"mvu"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return false
+	}
+	mvu := bytes.TrimSpace(doc.MVU)
+	return len(mvu) > 0 && !bytes.Equal(mvu, []byte("null"))
+}
+
+type rawBookEnabledIndex struct {
+	byUIDTitle map[string]bool
+	byTitle    map[string]bool
+	titleCount map[string]int
+	byUID      map[int]bool
+	uidCount   map[int]int
+}
+
+func (idx *rawBookEnabledIndex) lookup(uid int, title string) (bool, bool) {
+	if idx == nil {
+		return false, false
+	}
+	key := fmt.Sprintf("%d\x00%s", uid, title)
+	if v, ok := idx.byUIDTitle[key]; ok {
+		return v, true
+	}
+	if idx.titleCount[title] == 1 {
+		if v, ok := idx.byTitle[title]; ok {
+			return v, true
+		}
+	}
+	if idx.uidCount[uid] == 1 {
+		if v, ok := idx.byUID[uid]; ok {
+			return v, true
+		}
+	}
+	return false, false
+}
+
+func parseRawCardBookEnabled(raw []byte) *rawBookEnabledIndex {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return nil
+	}
+	bookRaw := top["character_book"]
+	if len(bytes.TrimSpace(bookRaw)) == 0 {
+		if dataRaw, ok := top["data"]; ok {
+			var dataObj map[string]json.RawMessage
+			if err := json.Unmarshal(dataRaw, &dataObj); err == nil {
+				bookRaw = dataObj["character_book"]
+			}
+		}
+	}
+	bookTrim := bytes.TrimSpace(bookRaw)
+	if len(bookTrim) == 0 || bookTrim[0] != '{' {
+		return nil
+	}
+	var bookObj struct {
+		Entries json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(bookTrim, &bookObj); err != nil {
+		return nil
+	}
+	entriesTrim := bytes.TrimSpace(bookObj.Entries)
+	if len(entriesTrim) == 0 {
+		return nil
+	}
+	var rawEntries []map[string]json.RawMessage
+	switch entriesTrim[0] {
+	case '[':
+		if err := json.Unmarshal(entriesTrim, &rawEntries); err != nil {
+			return nil
+		}
+	case '{':
+		var entryMap map[string]map[string]json.RawMessage
+		if err := json.Unmarshal(entriesTrim, &entryMap); err != nil {
+			return nil
+		}
+		for _, v := range entryMap {
+			rawEntries = append(rawEntries, v)
+		}
+	default:
+		return nil
+	}
+
+	idx := &rawBookEnabledIndex{
+		byUIDTitle: make(map[string]bool, len(rawEntries)),
+		byTitle:    make(map[string]bool, len(rawEntries)),
+		titleCount: make(map[string]int, len(rawEntries)),
+		byUID:      make(map[int]bool, len(rawEntries)),
+		uidCount:   make(map[int]int, len(rawEntries)),
+	}
+	for _, entry := range rawEntries {
+		title, _ := decodeMigrateString(entry["comment"])
+		if title == "" {
+			title, _ = decodeMigrateString(entry["name"])
+		}
+		uid, hasUID := decodeMigrateInt(entry["id"])
+		if !hasUID {
+			uid, hasUID = decodeMigrateInt(entry["uid"])
+		}
+		enabled := true
+		if v, ok := decodeMigrateBool(entry["enabled"]); ok {
+			enabled = v
+		} else if d, ok := decodeMigrateBool(entry["disable"]); ok {
+			enabled = !d
+		}
+		if hasUID {
+			idx.byUIDTitle[fmt.Sprintf("%d\x00%s", uid, title)] = enabled
+			idx.byUID[uid] = enabled
+			idx.uidCount[uid]++
+		}
+		if title != "" {
+			idx.byTitle[title] = enabled
+			idx.titleCount[title]++
+		}
+	}
+	return idx
+}
+
+func stripDumpedLoreRules(rootRule string, loreContents []string) (string, bool) {
+	if strings.TrimSpace(rootRule) == "" {
+		return rootRule, false
+	}
+	ordered := slices.Clone(loreContents)
+	slices.SortFunc(ordered, func(a, b string) int {
+		if len(a) > len(b) {
+			return -1
+		}
+		if len(a) < len(b) {
+			return 1
+		}
+		return 0
+	})
+	out := rootRule
+	changed := false
+	for _, content := range ordered {
+		if content == "" {
+			continue
+		}
+		if strings.Contains(out, content) {
+			out = strings.ReplaceAll(out, content, "")
+			changed = true
+		}
+	}
+	if !changed {
+		return rootRule, false
+	}
+	// Collapse blank lines left behind by removed chunks.
+	var kept []string
+	for _, block := range strings.Split(out, "\n\n") {
+		if strings.TrimSpace(block) != "" {
+			kept = append(kept, strings.TrimSpace(block))
+		}
+	}
+	return strings.Join(kept, "\n\n"), true
 }

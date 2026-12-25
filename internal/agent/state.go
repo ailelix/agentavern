@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/state"
 )
 
@@ -104,6 +105,29 @@ func (ws *WorkingState) MarshalData() ([]byte, error) {
 // FormatStatePrompt builds the initial-state tail section injected at the start of ④.
 // Returns an empty string when ws has no state schema.
 func FormatStatePrompt(ws *WorkingState) string {
+	return FormatStatePromptWithLore(ws, nil)
+}
+
+// CombineStateRules combines any static schema root rule with currently enabled MVU rule lore entries.
+func CombineStateRules(ws *WorkingState, lore []model.LoreEntry) string {
+	var parts []string
+	var schemaRule string
+	if ws != nil && ws.Schema.Root != nil {
+		schemaRule = strings.TrimSpace(ws.Schema.Root.Rule)
+	}
+	liveRules := strings.TrimSpace(model.CollectActiveMVURules(lore))
+	if schemaRule != "" && (liveRules == "" || !strings.Contains(liveRules, schemaRule)) {
+		parts = append(parts, schemaRule)
+	}
+	if liveRules != "" {
+		parts = append(parts, liveRules)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// FormatStatePromptWithLore builds the initial-state tail section injected at the start of ④,
+// dynamically projecting currently enabled MVU rule lore entries into 【状态更新规则】.
+func FormatStatePromptWithLore(ws *WorkingState, lore []model.LoreEntry) string {
 	if !ws.HasState() {
 		return ""
 	}
@@ -113,10 +137,8 @@ func FormatStatePrompt(ws *WorkingState) string {
 	}
 	var parts []string
 	parts = append(parts, "【当前状态】\n"+view)
-	if ws.Schema.Root != nil {
-		if rule := strings.TrimSpace(ws.Schema.Root.Rule); rule != "" {
-			parts = append(parts, "【状态更新规则】\n"+rule)
-		}
+	if rule := CombineStateRules(ws, lore); rule != "" {
+		parts = append(parts, "【状态更新规则】\n"+rule)
 	}
 	parts = append(parts, "本轮如有状态变化，先调用 state_patch 再写正文")
 	return strings.Join(parts, "\n\n")

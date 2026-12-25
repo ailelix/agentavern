@@ -33,6 +33,7 @@ type ExtractInput struct {
 	Target           *llm.Target
 	SystemPrompt     string
 	InitialStateView string
+	StateRules       string
 	MainPatches      []state.PatchOp
 	UserText         string
 	AssistantText    string
@@ -199,6 +200,10 @@ func buildExtractPrompt(in ExtractInput) string {
 		b.WriteString(in.InitialStateView)
 	} else {
 		b.WriteString("（空）")
+	}
+	if rules := strings.TrimSpace(in.StateRules); rules != "" {
+		b.WriteString("\n\n【状态更新规则】\n")
+		b.WriteString(rules)
 	}
 
 	b.WriteString("\n\n【主流程已执行过的 state_patch】\n")

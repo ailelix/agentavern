@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -30,8 +31,8 @@ func openTestDB(t *testing.T) *gorm.DB {
 }
 
 func TestMigrateIdempotentAndVersionGuard(t *testing.T) {
-	if CurrentSchemaVersion != 4 {
-		t.Fatalf("expected CurrentSchemaVersion == 4, got %d", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 5 {
+		t.Fatalf("expected CurrentSchemaVersion == 5, got %d", CurrentSchemaVersion)
 	}
 
 	db := openTestDB(t)
@@ -511,8 +512,8 @@ func TestMigrateV3ToV4(t *testing.T) {
 	if err := db.Order("id asc").First(&sv).Error; err != nil {
 		t.Fatalf("query schema_version: %v", err)
 	}
-	if sv.Version != 4 {
-		t.Fatalf("expected schema_version == 4, got %d", sv.Version)
+	if sv.Version != CurrentSchemaVersion {
+		t.Fatalf("expected schema_version == %d, got %d", CurrentSchemaVersion, sv.Version)
 	}
 
 	// Verify Preset does NOT have st_settings_json column.
@@ -607,4 +608,228 @@ func TestMigrateV3ToV4(t *testing.T) {
 	if len(decoded.Fields) != 1 || decoded.Fields[0].Field != "assets" || decoded.Fields[0].Status != "imported" {
 		t.Fatalf("unexpected decoded ImportReport.Fields: %+v", decoded.Fields)
 	}
+}
+
+func TestMigrateV4ToV5(t *testing.T) {
+	db := openTestDB(t)
+
+	if err := db.AutoMigrate(allModels...); err != nil {
+		t.Fatalf("AutoMigrate allModels: %v", err)
+	}
+	if err := db.Create(&SchemaVersion{Version: 4}).Error; err != nil {
+		t.Fatalf("seed schema_version=4: %v", err)
+	}
+
+	persona := Persona{Name: "Ailelix", IsDefault: true}
+	if err := db.Create(&persona).Error; err != nil {
+		t.Fatalf("create persona: %v", err)
+	}
+
+	book := Lorebook{Name: "MVU Book"}
+	if err := db.Create(&book).Error; err != nil {
+		t.Fatalf("create lorebook: %v", err)
+	}
+
+	// Contents simulate old v4 DB state where MVU entries were disabled and misclassified.
+	initVarContent := "好感度: 0\n金钱: 100"
+	hybridRuleContent := "---\n变量更新规则:\n  金钱:\n    check: 用 <JSONPatch> 变更金钱"
+	outputFmtContent := "---\n变量输出格式:\n  rule:\n    - you must output the update analysis"
+	gameplayContent := "<rule_打脸与装逼机制>\n仅在有冲突时触发，提及 <UpdateVariable>。"
+	taskRuleContent := "---\n任务生成规则:\n  - 不强逼 {{user}} 打工，记住角色 {{char}}。"
+	shortRuleContent := "任务生成规则" // Deliberately a substring of taskRuleContent to test longest-first stripping.
+	disabledDLCContent := "<worldview_dlc>\n可选古朝世界观，提及 <UpdateVariable>。"
+	yamlRuleContent := "---\n变量更新规则:\n  玩法:\n    宝物事件:\n      type: '[]'"
+	ordinaryContent := "普通背景设定"
+	customRootRule := "用户自定义根规则：保持简洁。"
+
+	rawCard := `{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "万界神豪",
+			"character_book": {
+				"entries": [
+					{"id": 1, "comment": "[InitVar]初始变量", "enabled": false},
+					{"id": 2, "comment": "[mvu_update]变量更新规则", "enabled": true},
+					{"id": 3, "comment": "[mvu_update]变量输出格式", "enabled": true},
+					{"id": 4, "comment": "打脸与装逼机制", "enabled": true},
+					{"id": 5, "comment": "任务生成规则", "enabled": true},
+					{"id": 6, "comment": "短标题规则", "enabled": true},
+					{"id": 7, "comment": "世界观 · 架空古朝 · 皇权江湖", "enabled": false},
+					{"id": 8, "comment": "[玩法规则]宝物效果与事件", "enabled": true},
+					{"id": 9, "comment": "普通设定", "enabled": false}
+				]
+			}
+		}
+	}`
+
+	ch := Character{
+		Name:       "万界神豪",
+		LorebookID: &book.ID,
+		RawJSON:    LongText(rawCard),
+		Report: ImportReport{
+			MVU: &MVUReport{Signals: []string{"lore_initvar_title"}},
+		},
+	}
+	if err := db.Create(&ch).Error; err != nil {
+		t.Fatalf("create character: %v", err)
+	}
+
+	// Also seed a non-MVU character whose disabled entry must stay untouched.
+	nonMVUBook := Lorebook{Name: "Plain Book"}
+	if err := db.Create(&nonMVUBook).Error; err != nil {
+		t.Fatalf("create non-MVU lorebook: %v", err)
+	}
+	nonMVUChar := Character{
+		Name:       "Plain",
+		LorebookID: &nonMVUBook.ID,
+		RawJSON:    `{"data":{"character_book":{"entries":[{"id":1,"comment":"变量更新规则","enabled":true}]}}}`,
+	}
+	if err := db.Create(&nonMVUChar).Error; err != nil {
+		t.Fatalf("create non-MVU character: %v", err)
+	}
+
+	seedEntries := []LoreEntry{
+		{LorebookID: book.ID, SourceUID: 1, Title: "[InitVar]初始变量", Content: initVarContent, Enabled: false, MVURole: "initvar"},
+		{LorebookID: book.ID, SourceUID: 2, Title: "[mvu_update]变量更新规则", Content: hybridRuleContent, Enabled: false, MVURole: "output_format"},
+		{LorebookID: book.ID, SourceUID: 3, Title: "[mvu_update]变量输出格式", Content: outputFmtContent, Enabled: false, MVURole: "output_format"},
+		{LorebookID: book.ID, SourceUID: 4, Title: "打脸与装逼机制", Content: gameplayContent, Enabled: false, MVURole: "output_format"},
+		{LorebookID: book.ID, SourceUID: 5, Title: "任务生成规则", Content: taskRuleContent, Enabled: false, MVURole: "rule"},
+		{LorebookID: book.ID, SourceUID: 6, Title: "短标题规则", Content: shortRuleContent, Enabled: false, MVURole: "rule"},
+		{LorebookID: book.ID, SourceUID: 7, Title: "世界观 · 架空古朝 · 皇权江湖", Content: disabledDLCContent, Enabled: false, MVURole: "output_format"},
+		{LorebookID: book.ID, SourceUID: 8, Title: "[玩法规则]宝物效果与事件", Content: yamlRuleContent, Enabled: false, MVURole: "rule"},
+		{LorebookID: book.ID, SourceUID: 9, Title: "普通设定", Content: ordinaryContent, Enabled: false, MVURole: ""},
+		{LorebookID: nonMVUBook.ID, SourceUID: 1, Title: "变量更新规则", Content: "普通非MVU规则", Enabled: false, MVURole: ""},
+	}
+	if err := db.Create(&seedEntries).Error; err != nil {
+		t.Fatalf("seed lore entries: %v", err)
+	}
+
+	dumpedTemplateRule := strings.Join([]string{customRootRule, shortRuleContent, taskRuleContent, yamlRuleContent}, "\n\n")
+	tpl := StateTemplate{
+		CharacterID: ch.ID,
+		Schema: state.Schema{
+			Root: &state.Node{Type: "object", Rule: dumpedTemplateRule},
+		},
+		Initial: `{}`,
+	}
+	if err := db.Create(&tpl).Error; err != nil {
+		t.Fatalf("create state_template: %v", err)
+	}
+
+	chat := Chat{CharacterID: ch.ID, PersonaID: &persona.ID, Title: "Test Chat"}
+	if err := db.Create(&chat).Error; err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	// Simulate state_schemas created with {{user}}/{{char}} macro substitution.
+	expandedTaskRule := state.SubstituteSchemaMacros(
+		state.Schema{Root: &state.Node{Rule: taskRuleContent}},
+		persona.Name,
+		ch.Name,
+	).Root.Rule
+	ss := StateSchema{
+		ChatID: chat.ID,
+		Schema: state.Schema{
+			Root: &state.Node{
+				Type: "object",
+				Rule: strings.Join([]string{customRootRule, shortRuleContent, expandedTaskRule, yamlRuleContent}, "\n\n"),
+			},
+		},
+	}
+	if err := db.Create(&ss).Error; err != nil {
+		t.Fatalf("create state_schema: %v", err)
+	}
+
+	// Run v4 -> v5 migration.
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate v4->v5 failed: %v", err)
+	}
+
+	verify := func(phase string) {
+		t.Helper()
+		var sv SchemaVersion
+		if err := db.First(&sv).Error; err != nil {
+			t.Fatalf("%s: query schema_version: %v", phase, err)
+		}
+		if sv.Version != CurrentSchemaVersion {
+			t.Fatalf("%s: version = %d, want %d", phase, sv.Version, CurrentSchemaVersion)
+		}
+
+		var gotEntries []LoreEntry
+		if err := db.Where("lorebook_id = ?", book.ID).Order("source_uid asc").Find(&gotEntries).Error; err != nil {
+			t.Fatalf("%s: query entries: %v", phase, err)
+		}
+		want := map[int]struct {
+			role    string
+			enabled bool
+		}{
+			1: {"initvar", false},
+			2: {"rule", true},
+			3: {"output_format", true},
+			4: {"", true},
+			5: {"", true},
+			6: {"", true},
+			7: {"", false},
+			8: {"rule", true},
+			9: {"", false},
+		}
+		for _, e := range gotEntries {
+			w := want[e.SourceUID]
+			if e.MVURole != w.role || e.Enabled != w.enabled {
+				t.Errorf("%s: uid %d (%q): got (role=%q, enabled=%v), want (role=%q, enabled=%v)",
+					phase, e.SourceUID, e.Title, e.MVURole, e.Enabled, w.role, w.enabled)
+			}
+		}
+
+		// Non-MVU character entry must stay untouched.
+		var plainEntry LoreEntry
+		if err := db.Where("lorebook_id = ?", nonMVUBook.ID).First(&plainEntry).Error; err != nil {
+			t.Fatalf("%s: query plain entry: %v", phase, err)
+		}
+		if plainEntry.MVURole != "" || plainEntry.Enabled {
+			t.Errorf("%s: non-MVU entry mutated: role=%q enabled=%v", phase, plainEntry.MVURole, plainEntry.Enabled)
+		}
+
+		var gotTpl StateTemplate
+		if err := db.Where("character_id = ?", ch.ID).First(&gotTpl).Error; err != nil {
+			t.Fatalf("%s: query state_template: %v", phase, err)
+		}
+		if gotTpl.Schema.Root.Rule != customRootRule {
+			t.Errorf("%s: state_template root.rule = %q, want %q", phase, gotTpl.Schema.Root.Rule, customRootRule)
+		}
+
+		var gotSS StateSchema
+		if err := db.Where("chat_id = ?", chat.ID).First(&gotSS).Error; err != nil {
+			t.Fatalf("%s: query state_schema: %v", phase, err)
+		}
+		if gotSS.Schema.Root.Rule != customRootRule {
+			t.Errorf("%s: state_schema root.rule = %q, want %q", phase, gotSS.Schema.Root.Rule, customRootRule)
+		}
+	}
+
+	verify("first run")
+
+	// Simulate user manually disabling uid=2 after migration, then rewind schema_version to verify idempotency.
+	if err := db.Model(&LoreEntry{}).Where("lorebook_id = ? AND source_uid = ?", book.ID, 2).Update("enabled", false).Error; err != nil {
+		t.Fatalf("disable uid 2: %v", err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("second Migrate (idempotent no-op) failed: %v", err)
+	}
+	var uid2 LoreEntry
+	if err := db.Where("lorebook_id = ? AND source_uid = ?", book.ID, 2).First(&uid2).Error; err != nil {
+		t.Fatalf("query uid 2: %v", err)
+	}
+	if uid2.Enabled {
+		t.Fatal("idempotent rerun at v5 must not overwrite user changes")
+	}
+
+	// Also verify re-running migrateV4ToV5 directly does not disturb already-cleaned state.
+	if err := db.Model(&LoreEntry{}).Where("lorebook_id = ? AND source_uid = ?", book.ID, 2).Update("enabled", true).Error; err != nil {
+		t.Fatalf("re-enable uid 2: %v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error { return migrateV4ToV5(tx) }); err != nil {
+		t.Fatalf("rerun migrateV4ToV5: %v", err)
+	}
+	verify("direct rerun")
 }

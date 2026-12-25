@@ -670,7 +670,7 @@ func (s *Service) prepareGenerateModeRequest(
 		Branch:      buildBranch,
 		Memory:      buildMem,
 		UserProfile: tc.userProfile,
-		StateView:   agent.FormatStatePrompt(ws),
+		StateView:   agent.FormatStatePromptWithLore(ws, buildLore),
 		Model:       modelName,
 		Render:      renderer.Render,
 		Renderer:    renderer,
@@ -1094,6 +1094,9 @@ func resolveCompatLoreBuckets(
 	}
 
 	for i, e := range lore {
+		if model.MVULoreSuppressed(e.MVURole) {
+			continue
+		}
 		var pt prompt.PTMeta
 		if ptRT != nil {
 			pt = ptRT.MetaAt(i)
