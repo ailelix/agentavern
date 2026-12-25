@@ -9,7 +9,13 @@ import {
 	parseJSON,
 	type EjsJsonPatchOp
 } from '../../compat/ejsTemplate.ts';
-import { prepareDisplayForFrames, prepareDisplayText, runDisplayPipeline } from './pipeline.ts';
+import {
+	hasInlineStyleTag,
+	prepareDisplayForFrames,
+	prepareDisplayText,
+	renderHtmlMarkdown,
+	runDisplayPipeline
+} from './pipeline.ts';
 import { substituteEraMacros } from './eraMacros.ts';
 import {
 	applyDisplayRegexes,
@@ -207,19 +213,15 @@ test('stripThinkingTags hides inline thinking tags while preserving code, commen
 		stripThinkingTags('<｜begin▁of▁thinking｜>先想一下\n好了<｜end▁of▁thinking｜>\n\n正文开始。'),
 		'正文开始。'
 	);
+	assert.equal(stripThinkingTags('<|begin_of_thinking|>plan<|end_of_thinking|>\nHello'), 'Hello');
 	assert.equal(
-		stripThinkingTags('<|begin_of_thinking|>plan<|end_of_thinking|>\nHello'),
-		'Hello'
-	);
-	assert.equal(
-		stripThinkingTags('<think>a</think>\n<thinking>b</thinking>\n<thought>c</thought>\n<seed:think>d</seed:think>\nVisible'),
+		stripThinkingTags(
+			'<think>a</think>\n<thinking>b</thinking>\n<thought>c</thought>\n<seed:think>d</seed:think>\nVisible'
+		),
 		'Visible'
 	);
 	// Dangling closing tag (prefill)
-	assert.equal(
-		stripThinkingTags('思考过程<｜end▁of▁thinking｜>\n\n正文'),
-		'正文'
-	);
+	assert.equal(stripThinkingTags('思考过程<｜end▁of▁thinking｜>\n\n正文'), '正文');
 	// Unclosed opening tag
 	assert.equal(stripThinkingTags('<｜begin▁of▁thinking｜>截断的思考'), '');
 	assert.equal(stripThinkingTags('正文\n<think>尾部思考'), '正文\n');
@@ -236,7 +238,10 @@ test('applyDisplayRegexes executes dual display_only + prompt_only rules', () =>
 		display_only: true,
 		prompt_only: true
 	});
-	assert.equal(applyDisplayRegexes([dual], 'hello noise world', 'assistant', 0, macros), 'hello  world');
+	assert.equal(
+		applyDisplayRegexes([dual], 'hello noise world', 'assistant', 0, macros),
+		'hello  world'
+	);
 });
 
 test('pipeline: runDisplayPipeline stays sync, splices ptRender.before/after, and still strips assistant <% %>', () => {
@@ -542,7 +547,9 @@ test('EjsTemplate: evalTemplate passes options, returns result, and throws backe
 	// defines reports compat gap and returns {}
 	compatReport.reset();
 	assert.deepEqual(tpl.defines, {});
-	assert.ok(compatReport.snapshot().unimplemented.some((u) => u.api.includes('EjsTemplate.defines')));
+	assert.ok(
+		compatReport.snapshot().unimplemented.some((u) => u.api.includes('EjsTemplate.defines'))
+	);
 
 	// initialVariables returns isolated snapshot
 	const initSnap = tpl.initialVariables;
@@ -776,4 +783,83 @@ test('prepareDisplayText substitutes ERA macros when isEraCard is true', () => {
 		eraStat: { player: { hp: 85 } }
 	});
 	assert.equal(out, '体力: 85');
+});
+
+test('renderHtmlMarkdown preserves textarea and pre interiors verbatim for card DOM scripts', () => {
+	const cotRule = makeRule({
+		id: 263,
+		name: 'sh-cot-dialog',
+		find_regex: '/<sh-cot-dialog>([\\s\\S]*?)<\\/sh-cot-dialog>/gi',
+		replace_string:
+			'\n<div class="shdlg-cot-render" data-shdlg-cot-render><textarea data-shdlg-cot-source hidden readonly>$1</textarea></div>\n'
+	});
+	const singleRule = makeRule({
+		id: 262,
+		name: 'sh-dialog',
+		find_regex:
+			'/<sh-dialog\\s+speaker="([^"]+)"\\s+avatar="([^"]*)">([\\s\\S]*?)<\\/sh-dialog>/gi',
+		replace_string:
+			'\n<div class="shdlg-render" data-shdlg-render data-shdlg-speaker="$1" data-shdlg-avatar="$2"><textarea data-shdlg-source hidden readonly>$3</textarea></div>\n'
+	});
+
+	const raw = [
+		'旁白第一段 *斜体*。',
+		'',
+		'<sh-cot-dialog>',
+		'苏灵漪：……这是刚才顺手买的甜品，*热乎*的。',
+		'',
+		'> 苏灵漪：你要是现在不吃，`等会儿`凉了。',
+		'</sh-cot-dialog>',
+		'',
+		'<sh-dialog speaker="苏灵漪" avatar="sly">别发呆了\n快点过来</sh-dialog>',
+		'',
+		'旁白第二段。'
+	].join('\n');
+
+	const prepared = prepareDisplayForFrames(raw, {
+		role: 'assistant',
+		depth: 0,
+		macros,
+		regexes: [cotRule, singleRule]
+	});
+	const html = renderHtmlMarkdown(prepared);
+
+	// Narrative paragraphs still get normal markdown rendering
+	assert.ok(html.includes('<p>旁白第一段 <em>斜体</em>。</p>'), html);
+	assert.ok(html.includes('<p>旁白第二段。</p>'), html);
+
+	// <textarea> inside <div class="shdlg-cot-render"> keeps raw newlines, blank lines, *, `, and > untouched
+	const expectedCot =
+		'<div class="shdlg-cot-render" data-shdlg-cot-render><textarea data-shdlg-cot-source hidden readonly>\n' +
+		'苏灵漪：……这是刚才顺手买的甜品，*热乎*的。\n\n' +
+		'> 苏灵漪：你要是现在不吃，`等会儿`凉了。\n' +
+		'</textarea></div>';
+	assert.ok(html.includes(expectedCot), html);
+
+	const expectedSingle =
+		'<div class="shdlg-render" data-shdlg-render data-shdlg-speaker="苏灵漪" data-shdlg-avatar="sly">' +
+		'<textarea data-shdlg-source hidden readonly>别发呆了\n快点过来</textarea></div>';
+	assert.ok(html.includes(expectedSingle), html);
+
+	// Multiline wrapper around <textarea> or <pre> does not inject stray <br>
+	const wrapped = renderHtmlMarkdown(
+		'<div class="box">\n<textarea hidden>\na\nb\n</textarea>\n</div>'
+	);
+	assert.equal(wrapped, '<div class="box"><textarea hidden>\na\nb\n</textarea></div>');
+
+	// Standalone <pre> is preserved verbatim without <p> wrapping
+	const standalonePre = renderHtmlMarkdown('<pre>line1\n\n*line2*</pre>');
+	assert.equal(standalonePre, '<pre>line1\n\n*line2*</pre>');
+});
+
+test('hasInlineStyleTag detects style tags only when present', () => {
+	assert.equal(hasInlineStyleTag('<style>.x{color:red}</style><div class="x">hi</div>'), true);
+	assert.equal(hasInlineStyleTag('<STYLE type="text/css">p{margin:0}</STYLE>'), true);
+	assert.equal(
+		hasInlineStyleTag(
+			'<div class="shdlg-cot-render" data-shdlg-cot-render><textarea data-shdlg-cot-source hidden readonly>hi</textarea></div>'
+		),
+		false
+	);
+	assert.equal(hasInlineStyleTag('<div style="color:red">inline attr only</div>'), false);
 });

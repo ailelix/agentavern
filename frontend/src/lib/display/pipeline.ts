@@ -13,8 +13,7 @@ import { extractIframeBlocks, type ExtractedFrame } from './split.ts';
 import { substituteEraMacros } from './eraMacros.ts';
 
 export type DisplaySegment =
-	| { kind: 'html'; html: string }
-	| { kind: 'frame'; frame: ExtractedFrame };
+	{ kind: 'html'; html: string } | { kind: 'frame'; frame: ExtractedFrame };
 
 export interface DisplayPTRender {
 	before?: string;
@@ -35,9 +34,15 @@ export interface DisplayPipelineOptions {
 	eraStat?: unknown;
 }
 
-const RE_OTHER_FENCE = /(^|\r?\n)[ \t]*```[^\n]*\r?\n([\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))/g;
+const RE_OTHER_FENCE =
+	/(^|\r?\n)[ \t]*```[^\n]*\r?\n([\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))/g;
 const RE_STYLE_BLOCK = /<style\b[^>]*>[\s\S]*?<\/style>/gi;
+const RE_RAW_HTML_BLOCK = /(<textarea\b[^>]*>[\s\S]*?<\/textarea>|<pre\b[^>]*>[\s\S]*?<\/pre>)/gi;
 const RE_FRAME_MARKER = /<div data-at-frame="(\d+)"><\/div>/g;
+
+export function hasInlineStyleTag(html: string): boolean {
+	return /<style\b/i.test(html);
+}
 
 function formatInlineAllowingHtml(line: string): string {
 	const codeTokens: string[] = [];
@@ -56,7 +61,7 @@ function formatInlineAllowingHtml(line: string): string {
 	});
 }
 
-function renderHtmlMarkdown(input: string): string {
+export function renderHtmlMarkdown(input: string): string {
 	if (!input) return '';
 
 	const protectedBlocks: string[] = [];
@@ -66,12 +71,22 @@ function renderHtmlMarkdown(input: string): string {
 		return `\n\n\u0000PBLK${idx}\u0000\n\n`;
 	};
 
-	// Protect non-iframe fenced code blocks (escaped) and <style> blocks verbatim.
+	const protectedInline: string[] = [];
+	const protectInline = (html: string): string => {
+		const idx = protectedInline.length;
+		protectedInline.push(html);
+		return `\u0000PRAW${idx}\u0000`;
+	};
+
+	// Protect non-iframe fenced code blocks (escaped) and <style> blocks verbatim,
+	// and protect <textarea>/<pre> blocks inline so enclosing HTML elements stay intact
+	// without mangling internal newlines or markdown punctuation.
 	let text = input.replace(/\r\n/g, '\n');
 	text = text.replace(RE_OTHER_FENCE, (_m, lead: string, code: string) => {
 		return `${lead}${protect(`<pre><code>${escapeHtml(code)}</code></pre>`)}`;
 	});
 	text = text.replace(RE_STYLE_BLOCK, (styleTag: string) => protect(styleTag));
+	text = text.replace(RE_RAW_HTML_BLOCK, (rawTag: string) => protectInline(rawTag));
 
 	const blocks = text.split(/\n\s*\n/);
 	const out: string[] = [];
@@ -81,6 +96,10 @@ function renderHtmlMarkdown(input: string): string {
 		if (!trimmed) continue;
 
 		if (/^\u0000PBLK\d+\u0000$/.test(trimmed)) {
+			out.push(trimmed);
+			continue;
+		}
+		if (/^\u0000PRAW\d+\u0000$/.test(trimmed)) {
 			out.push(trimmed);
 			continue;
 		}
@@ -109,7 +128,11 @@ function renderHtmlMarkdown(input: string): string {
 				if (!rawJoined) continue;
 				// If a block is structured HTML (starts with `<` and ends with `>`), keep tag structure without injecting <br> between tags.
 				if (rawJoined.startsWith('<') && rawJoined.endsWith('>')) {
-					out.push(rawJoined.replace(/>\s*\n\s*</g, '><').replace(/\n/g, '<br>'));
+					out.push(
+						rawJoined
+							.replace(/(>|(?:\u0000PRAW\d+\u0000))\s*\n\s*(?=<|\u0000PRAW\d+\u0000)/g, '$1')
+							.replace(/\n/g, '<br>')
+					);
 				} else {
 					out.push(`<p>${paraLines.join('<br>')}</p>`);
 				}
@@ -118,6 +141,9 @@ function renderHtmlMarkdown(input: string): string {
 	}
 
 	let joined = out.join('');
+	joined = joined.replace(/\u0000PRAW(\d+)\u0000/g, (_m, idxStr: string) => {
+		return protectedInline[Number(idxStr)] ?? '';
+	});
 	joined = joined.replace(/\u0000PBLK(\d+)\u0000/g, (_m, idxStr: string) => {
 		return protectedBlocks[Number(idxStr)] ?? '';
 	});

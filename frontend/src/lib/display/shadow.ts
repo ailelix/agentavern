@@ -67,8 +67,10 @@ summary {
 
 export function shadowHtml(node: HTMLElement, html: string) {
 	const root = node.shadowRoot ?? node.attachShadow({ mode: 'open' });
+	let lastHtml = '';
 
 	const render = (content: string) => {
+		lastHtml = content;
 		const styleEl = document.createElement('style');
 		styleEl.textContent = SHADOW_BASE_STYLE;
 		const bodyEl = document.createElement('div');
@@ -80,7 +82,21 @@ export function shadowHtml(node: HTMLElement, html: string) {
 
 	return {
 		update(nextHtml: string) {
+			if (nextHtml === lastHtml) return;
 			render(nextHtml);
+		}
+	};
+}
+
+export function lightHtml(node: HTMLElement, html: string) {
+	let lastHtml = html;
+	node.innerHTML = html;
+
+	return {
+		update(nextHtml: string) {
+			if (nextHtml === lastHtml) return;
+			lastHtml = nextHtml;
+			node.innerHTML = nextHtml;
 		}
 	};
 }

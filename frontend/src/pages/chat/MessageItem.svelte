@@ -8,8 +8,12 @@
 	import { sumTokenUsage } from '../../lib/tokenBreakdown.ts';
 	import { registerMessageElementIfLoaded } from '../../lib/display/compatLoader.ts';
 	import FrameBlock from '../../lib/display/FrameBlock.svelte';
-	import { runDisplayPipeline, type DisplayPTRender } from '../../lib/display/pipeline.ts';
-	import { shadowHtml } from '../../lib/display/shadow.ts';
+	import {
+		hasInlineStyleTag,
+		runDisplayPipeline,
+		type DisplayPTRender
+	} from '../../lib/display/pipeline.ts';
+	import { lightHtml, shadowHtml } from '../../lib/display/shadow.ts';
 	import type { ChatDetail, ChatMessage } from '../../lib/types.ts';
 	import { appearance, settingsStore } from '../../stores/settings.svelte.ts';
 	import DraftText from './DraftText.svelte';
@@ -343,7 +347,11 @@
 			<div class="msg-segments mes_text">
 				{#each segments as seg, idx (idx)}
 					{#if seg.kind === 'html'}
-						<div class="shadow-host" use:shadowHtml={seg.html}></div>
+						{#if hasInlineStyleTag(seg.html)}
+							<div class="shadow-host" use:shadowHtml={seg.html}></div>
+						{:else}
+							<div class="shadow-host html-seg" use:lightHtml={seg.html}></div>
+						{/if}
 					{:else}
 						<FrameBlock
 							frame={seg.frame}
@@ -625,6 +633,80 @@
 
 	.shadow-host {
 		min-width: 0;
+	}
+
+	.html-seg {
+		display: block;
+		color: var(--text, #e6e9f2);
+		font-family: var(--font-sans, sans-serif);
+		font-size: var(--font-size, 14px);
+		line-height: 1.6;
+		word-break: break-word;
+	}
+
+	/* Low-specificity base typography matching SHADOW_BASE_STYLE so card scripts can style light DOM cleanly. */
+	:global(:where(.html-seg) p) {
+		margin: 0 0 0.7em;
+	}
+
+	:global(:where(.html-seg) p:where(:last-child)) {
+		margin-bottom: 0;
+	}
+
+	:global(:where(.html-seg) blockquote) {
+		margin: 0 0 0.7em;
+		padding: 4px 12px;
+		border-left: 3px solid var(--accent, #7c6ef6);
+		color: var(--text-muted, var(--muted, #939db0));
+		background: rgba(124, 110, 246, 0.06);
+		border-radius: 0 6px 6px 0;
+	}
+
+	:global(:where(.html-seg) blockquote:where(:last-child)) {
+		margin-bottom: 0;
+	}
+
+	:global(:where(.html-seg) code) {
+		font-family: var(--font-mono, monospace);
+		font-size: 0.9em;
+		padding: 1px 5px;
+		border-radius: 4px;
+		background: var(--surface-3, var(--surface-2, #262c3d));
+	}
+
+	:global(:where(.html-seg) pre) {
+		margin: 0 0 0.7em;
+		padding: 10px 12px;
+		border-radius: 6px;
+		background: var(--bg, #0e1017);
+		border: 1px solid var(--border, #2c3347);
+		overflow-x: auto;
+	}
+
+	:global(:where(.html-seg) :where(pre) code) {
+		padding: 0;
+		background: transparent;
+	}
+
+	:global(:where(.html-seg) a) {
+		color: var(--accent-hover, #9185fb);
+		text-decoration: underline;
+	}
+
+	:global(:where(.html-seg) details) {
+		border: 1px solid var(--border, #2c3347);
+		border-radius: 6px;
+		padding: 6px 10px;
+		margin: 0 0 0.7em;
+	}
+
+	:global(:where(.html-seg) option) {
+		white-space: normal;
+	}
+
+	:global(:where(.html-seg) summary) {
+		cursor: pointer;
+		color: var(--text-muted, var(--muted, #939db0));
 	}
 
 	/* The list never scrolls sideways; fixed-width card HTML scrolls inside its own message instead.
