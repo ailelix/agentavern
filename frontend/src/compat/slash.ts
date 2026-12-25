@@ -189,6 +189,9 @@ export interface SlashExecContext {
 	refreshEjs?: () => Promise<void>;
 	getLastFloor?: () => number | undefined;
 	setMessageHidden?: (floor: number, hidden: boolean) => Promise<void>;
+	/** Replaces the text in the chat input box without sending it. */
+	setInput?: (text: string) => void;
+	worldbook?: SlashWorldbookOps;
 	echo: (text: string) => void;
 	send: (text: string) => Promise<void>;
 	sendAs: (name: string, text: string) => Promise<void>;
@@ -201,16 +204,29 @@ export interface SlashExecContext {
 	reportUnknown: (cmd: string) => void;
 }
 
+/** World-book access for `/getentryfield` and friends; entries use ST's flat field names. */
+export interface SlashWorldbookOps {
+	charBooks: () => { primary: string | null; additional: string[] };
+	/** Name of the chat's own book; creates one when `create` is true and none is bound. */
+	chatBook: (create: boolean, name?: string) => Promise<string>;
+	entries: (file: string) => Promise<Record<string, unknown>[]>;
+	createEntry: (file: string, fields: Record<string, unknown>) => Promise<number>;
+	patchEntry: (file: string, uid: number, fields: Record<string, unknown>) => Promise<void>;
+}
+
 interface ParsedToken {
 	raw: string;
 	value: string;
 	quoted: boolean;
 	key?: string;
 	val?: string;
+	/** Offset of the token in the stage body. */
+	start: number;
 }
 
 interface ParsedStage {
 	command: string;
+	body: string;
 	tokens: ParsedToken[];
 	hasPipeMacro: boolean;
 }
@@ -255,8 +271,44 @@ const KNOWN_NAMED_KEYS: Record<string, Set<string>> = {
 	ejs: new Set(['ctx', 'block']),
 	'ejs-refresh': new Set(),
 	hide: new Set(),
-	unhide: new Set()
+	unhide: new Set(),
+	getcharbook: new Set(['type', 'name', 'create']),
+	getchatbook: new Set(['name', 'create']),
+	findentry: new Set(['file', 'field']),
+	getentryfield: new Set(['file', 'field']),
+	createentry: new Set(['file', 'key']),
+	setentryfield: new Set(['file', 'uid', 'field'])
 };
+
+const COMMAND_ALIASES: Record<string, string> = {
+	getcharlore: 'getcharbook',
+	getcharwi: 'getcharbook',
+	getchatlore: 'getchatbook',
+	getchatwi: 'getchatbook',
+	findlore: 'findentry',
+	findwi: 'findentry',
+	getlorefield: 'getentryfield',
+	getwifield: 'getentryfield',
+	createlore: 'createentry',
+	createwi: 'createentry',
+	setlorefield: 'setentryfield',
+	setwifield: 'setentryfield'
+};
+
+/**
+ * A quote only delimits an argument at its start (`"…"` or `key="…"`) and when it is closed;
+ * anything else is text, such as the apostrophe in `I'm`.
+ */
+function opensQuote(s: string, i: number): boolean {
+	const ch = s[i];
+	if (ch !== '"' && ch !== "'") return false;
+	if (i > 0 && !/[\s=|]/.test(s[i - 1])) return false;
+	for (let j = i + 1; j < s.length; j++) {
+		if (s[j] === '\\') j++;
+		else if (s[j] === ch) return true;
+	}
+	return false;
+}
 
 /** Split an STscript command string into pipeline stages on unquoted `|`. */
 export function splitPipeline(input: string): string[] {
@@ -276,8 +328,8 @@ export function splitPipeline(input: string): string[] {
 			cur += ch;
 			continue;
 		}
-		if (ch === '"' || ch === "'") {
-			quote = ch;
+		if (opensQuote(input, i)) {
+			quote = ch as '"' | "'";
 			cur += ch;
 			continue;
 		}
@@ -326,6 +378,7 @@ export function parseStage(stage: string): ParsedStage | null {
 		while (i < body.length && /\s/.test(body[i])) i++;
 		if (i >= body.length) break;
 
+		const start = i;
 		let value = '';
 		let raw = '';
 		let quoted = false;
@@ -358,10 +411,10 @@ export function parseStage(stage: string): ParsedStage | null {
 				continue;
 			}
 
-			if (ch === '"' || ch === "'") {
+			if (opensQuote(body, i)) {
 				raw += ch;
 				quoted = true;
-				quote = ch;
+				quote = ch as '"' | "'";
 				if (eqSeenAt === -1) quoteBeforeEq = true;
 				i++;
 				continue;
@@ -381,10 +434,10 @@ export function parseStage(stage: string): ParsedStage | null {
 			val = value.slice(eqSeenAt + 1);
 		}
 
-		tokens.push({ raw, value, quoted, key, val });
+		tokens.push({ raw, value, quoted, key, val, start });
 	}
 
-	return { command, tokens, hasPipeMacro };
+	return { command: COMMAND_ALIASES[command] ?? command, body, tokens, hasPipeMacro };
 }
 
 function readChatVarPath(ctx: SlashExecContext, path: string): unknown {
@@ -633,6 +686,44 @@ function extractArgs(stage: ParsedStage, pipe: string, ctx: SlashExecContext) {
 	return { named, rawNamed, positional };
 }
 
+/**
+ * The unnamed text of a stage exactly as written (line breaks, spacing, inner quotes, `a=b`),
+ * starting after the leading named arguments. Quotes around the whole text are dropped.
+ */
+function unnamedText(stage: ParsedStage, pipe: string, ctx: SlashExecContext): string | undefined {
+	const allowed = KNOWN_NAMED_KEYS[stage.command] ?? new Set<string>();
+	const first = stage.tokens.find((tok) => !(tok.key && allowed.has(tok.key)));
+	if (!first) return undefined;
+	let text = stage.body.slice(first.start).trim();
+	if (first.quoted && first.raw === text) return expandMacros(first.value, pipe, ctx);
+	text = text.replace(/\\([\s\S])/g, (_m, ch: string) => unescapeChar(ch));
+	return expandMacros(text, pipe, ctx);
+}
+
+const WI_LIST_FIELDS = new Set(['key', 'keysecondary', 'triggers']);
+
+function castEntryField(current: unknown, field: string, raw: string): unknown {
+	if (WI_LIST_FIELDS.has(field)) {
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			if (Array.isArray(parsed)) return parsed.map(String);
+		} catch {
+			// Not JSON: a comma-separated list.
+		}
+		return raw
+			.split(',')
+			.map((s) => s.trim())
+			.filter(Boolean);
+	}
+	if (typeof current === 'boolean' || /^(true|false)$/i.test(raw.trim())) {
+		if (field !== 'content' && field !== 'comment') return parseBoolFlag(raw);
+	}
+	if (field !== 'content' && field !== 'comment' && raw.trim() !== '' && !Number.isNaN(Number(raw))) {
+		return Number(raw);
+	}
+	return raw;
+}
+
 function parseBoolFlag(raw: string | undefined): boolean {
 	if (raw === undefined) return false;
 	const v = raw.trim().toLowerCase();
@@ -736,7 +827,8 @@ export async function executeSlashCommand(
 			return undefined;
 		};
 		const joinedOrPipe = (): string => {
-			if (positional.length > 0) return positional.join(' ');
+			const text = unnamedText(stage, pipe, ctx);
+			if (text !== undefined) return text;
 			return stage.hasPipeMacro ? '' : pipe;
 		};
 
@@ -810,6 +902,76 @@ export async function executeSlashCommand(
 				const text = joinedOrPipe();
 				await ctx.sendAs(named.name ?? '', text);
 				pipe = text;
+				break;
+			}
+			case 'setinput': {
+				const text = joinedOrPipe();
+				ctx.setInput?.(text);
+				pipe = text;
+				break;
+			}
+			case 'getcharbook': {
+				const books = ctx.worldbook?.charBooks() ?? { primary: null, additional: [] };
+				const type = (named.type ?? 'primary').trim().toLowerCase();
+				pipe =
+					type === 'primary'
+						? (books.primary ?? '')
+						: JSON.stringify([
+								...(type === 'all' && books.primary ? [books.primary] : []),
+								...books.additional
+							]);
+				break;
+			}
+			case 'getchatbook': {
+				const create = !/^(false|off|0)$/i.test((named.create ?? '').trim());
+				pipe = (await ctx.worldbook?.chatBook(create, named.name)) ?? '';
+				break;
+			}
+			case 'findentry': {
+				const needle = joinedOrPipe().trim().toLowerCase();
+				const field = named.field ?? 'key';
+				const entries = (await ctx.worldbook?.entries(named.file ?? '')) ?? [];
+				const values = (e: Record<string, unknown>): string[] =>
+					(Array.isArray(e[field]) ? (e[field] as unknown[]) : [e[field] ?? '']).map((v) =>
+						String(v).toLowerCase()
+					);
+				const hit = needle
+					? (entries.find((e) => values(e).includes(needle)) ??
+						entries.find((e) => values(e).some((v) => v.includes(needle))))
+					: undefined;
+				pipe = hit ? String(hit.uid) : '';
+				break;
+			}
+			case 'getentryfield': {
+				const uid = joinedOrPipe().trim();
+				const entries = (await ctx.worldbook?.entries(named.file ?? '')) ?? [];
+				const entry = entries.find((e) => String(e.uid) === uid);
+				pipe = stringifyVar(entry?.[named.field ?? 'content']);
+				break;
+			}
+			case 'createentry': {
+				const fields: Record<string, unknown> = { content: joinedOrPipe() };
+				if (named.key) {
+					fields.key = [named.key];
+					fields.comment = named.key;
+				}
+				const uid = await ctx.worldbook?.createEntry(named.file ?? '', fields);
+				pipe = uid === undefined ? '' : String(uid);
+				break;
+			}
+			case 'setentryfield': {
+				const field = named.field ?? 'content';
+				const uid = Number(named.uid);
+				const text = joinedOrPipe();
+				if (ctx.worldbook && named.uid && Number.isFinite(uid)) {
+					const entries = await ctx.worldbook.entries(named.file ?? '');
+					const entry = entries.find((e) => e.uid === uid);
+					if (entry) {
+						const value = castEntryField(entry[field], field, text);
+						await ctx.worldbook.patchEntry(named.file ?? '', uid, { [field]: value });
+					}
+				}
+				pipe = '';
 				break;
 			}
 			case 'trigger': {

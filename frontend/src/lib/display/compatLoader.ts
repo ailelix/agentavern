@@ -108,6 +108,18 @@ export function consumeInjectedPromptsIfLoaded(): CompatInjectPrompt[] {
 	return loadedCompat?.consumeInjectedPrompts?.() ?? [];
 }
 
+/** SillyTavern pages expose jQuery globally; card frames reach it as `window.parent.$`. */
+function loadHostJQuery(): Promise<void> {
+	if ('jQuery' in window) return Promise.resolve();
+	return new Promise((resolve) => {
+		const el = document.createElement('script');
+		el.src = '/compat/vendor/jquery.min.js';
+		el.onload = () => resolve();
+		el.onerror = () => resolve();
+		document.head.append(el);
+	});
+}
+
 /**
  * Dynamically imports the compat host runtime on demand so it never enters
  * the main app's initial JS bundle.
@@ -117,7 +129,7 @@ export async function ensureCompatLoaded(chatId?: number): Promise<CompatGlobal>
 		return {};
 	}
 	if (!loadPromise) {
-		loadPromise = import('../../compat/index.ts').then((mod) => {
+		loadPromise = Promise.all([import('../../compat/index.ts'), loadHostJQuery()]).then(([mod]) => {
 			const inst = mod.installCompatHost();
 			loadedCompat = inst;
 			if (pendingHooks) {

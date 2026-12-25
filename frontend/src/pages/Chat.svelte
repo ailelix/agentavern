@@ -506,6 +506,10 @@
 				abortCtrl?.abort();
 				return true;
 			},
+			onSetInput: (text: string) => {
+				inputText = text;
+				if (chat) setChatDraft(chat.id, text);
+			},
 			onNewChat: async () => {
 				if (!chat) return;
 				const created = await api.createCharacterChat(chat.character_id, {

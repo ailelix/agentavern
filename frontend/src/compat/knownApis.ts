@@ -88,6 +88,8 @@ export const KNOWN_TAVERN_HELPER_APIS: readonly string[] = [
 	'setLorebookEntries',
 	'createLorebookEntries',
 	'deleteLorebookEntries',
+	'createLorebookEntry',
+	'deleteLorebookEntry',
 	// macro-like
 	'registerMacroLike',
 	'unregisterMacroLike',

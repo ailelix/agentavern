@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import Icon from '../../components/Icon.svelte';
 	import { t } from '../../i18n/index.ts';
 
@@ -55,6 +55,26 @@
 	$effect(() => {
 		const _ = value;
 		if (!generating) void tick().then(autoResize);
+	});
+
+	// Card scripts assign `.value` directly, or through jQuery's `.val()`, and rarely fire a native
+	// input event, so follow the assignment itself.
+	$effect(() => {
+		const el = textareaEl;
+		const native = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+		if (!el || !native?.get || !native.set) return;
+		const { get, set } = native;
+		Object.defineProperty(el, 'value', {
+			configurable: true,
+			get: () => get.call(el),
+			set: (next: string) => {
+				set.call(el, next);
+				const text = get.call(el) as string;
+				if (text === untrack(() => value)) return;
+				value = text;
+				oninput?.(text);
+			}
+		});
 	});
 
 	// Card scripts fill the box and click send in one go (often via `.value = ` with no input

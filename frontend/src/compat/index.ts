@@ -41,6 +41,7 @@ import {
 	executeSlashCommand,
 	type EjsEvalSlashOptions,
 	type SlashExecContext,
+	type SlashWorldbookOps,
 	type XbGenSlashOptions
 } from './slash.ts';
 import {
@@ -60,10 +61,13 @@ import {
 import { createThSystemBindings } from './thSystem.ts';
 import {
 	DEFAULT_LOREBOOK_SETTINGS,
-	diffLoreEntryPatch,
 	fromLegacyLorebookEntry,
 	fromWorldbookEntry,
+	chatWorldbookId,
+	diffLoreEntryPatch,
+	nextChatLorebookIds,
 	resolveCharWorldbookNames,
+	toFlatWorldInfoEntry,
 	toLegacyLorebookEntry,
 	toWorldbookEntry,
 	type CharWorldbookNames,
@@ -759,6 +763,10 @@ class CompatHostRuntime implements CompatGlobal {
 			this.cache.chatDetail?.display?.user_name ?? this.cache.chatDetail?.persona_name ?? 'User';
 		out = applyDisplayMacros(out, { charName, userName });
 		out = out.replace(/\{\{lastMessageId\}\}/gi, String(this.getLastMessageId()));
+		out = out.replace(/\{\{(newline|space)(?:::(\d{1,3}))?\}\}/gi, (_m, kind: string, n?: string) =>
+			(kind.toLowerCase() === 'newline' ? '\n' : ' ').repeat(n === undefined ? 1 : Number(n))
+		);
+		out = out.replace(/\{\{noop\}\}/gi, '');
 		out = out.replace(/\{\{getvar::([^}]+)\}\}/gi, (_m, name: string) => {
 			const v = this.cache.variables.chat[name.trim()];
 			return v === undefined || v === null ? '' : typeof v === 'string' ? v : JSON.stringify(v);
@@ -898,26 +906,78 @@ class CompatHostRuntime implements CompatGlobal {
 		return this.cache.lorebooks.map((b) => b.name);
 	};
 
-	getChatWorldbookName = (): string | null => {
-		return resolveCharWorldbookNames(
-			this.cache.chatLorebooks,
-			this.cache.lorebooks,
-			this.cache.characterDetail?.lorebook_id ?? null
-		).primary;
+	private characterLorebookId(): number | null {
+		return this.cache.characterDetail?.lorebook_id ?? null;
+	}
+
+	getChatWorldbookName = (_chatName?: 'current'): string | null => {
+		const id = chatWorldbookId(this.cache.chatLorebooks, this.characterLorebookId());
+		if (id === null) return null;
+		return (
+			this.cache.lorebooks.find((b) => b.id === id)?.name ??
+			this.cache.chatLorebooks.find((b) => b.id === id)?.name ??
+			null
+		);
 	};
 
-	rebindChatWorldbook = async (name: string | null): Promise<void> => {
+	/** TavernHelper's `('current', name)`; a single argument is the name. */
+	rebindChatWorldbook = async (...args: [string | null] | [string, string | null]): Promise<void> => {
+		if (args.length > 1 && args[0] !== 'current') {
+			throw new Error('rebindChatWorldbook: only the current chat is supported');
+		}
+		const name = args.length > 1 ? args[1] : args[0];
 		const chatId = this.cache.chatId;
 		if (!chatId) throw new Error('no active chat');
-		let nextIds: number[] = [];
-		if (name !== null && name !== '') {
-			const book = await this.findLorebookByName(name);
-			nextIds = [book.id];
-		}
-		const bound = await api.setChatLorebooks(chatId, nextIds);
+		const nextId = name ? (await this.findLorebookByName(name)).id : null;
+		const current = await api.getChatLorebooks(chatId);
+		const bound = await api.setChatLorebooks(
+			chatId,
+			nextChatLorebookIds(current, this.characterLorebookId(), nextId)
+		);
 		this.cache.chatLorebooks = bound;
 		this.hooks.onLorebooksChange?.(bound);
 	};
+
+	/** Tells the page and other scripts that a book's entries changed. */
+	private async notifyWorldbookChanged(book: { id: number; name: string }): Promise<void> {
+		if (this.cache.chatLorebooks.some((b) => b.id === book.id)) {
+			this.hooks.onLorebooksChange?.(this.cache.chatLorebooks);
+		}
+		const rows = await api.listLoreEntries(book.id);
+		await this.bus.emit(tavern_events.WORLDINFO_UPDATED, book.name, {
+			entries: Object.fromEntries(rows.map((row) => [row.id, toFlatWorldInfoEntry(row)]))
+		});
+	}
+
+	private slashWorldbookOps(): SlashWorldbookOps {
+		return {
+			charBooks: () => this.getCharWorldbookNames(),
+			chatBook: async (create, name) =>
+				create
+					? this.getOrCreateChatWorldbook('current', name)
+					: (this.getChatWorldbookName() ?? ''),
+			entries: async (file) => {
+				const book = await this.findLorebookByName(file);
+				return (await api.listLoreEntries(book.id)).map(toFlatWorldInfoEntry);
+			},
+			createEntry: async (file, fields) => {
+				const res = await this.createWorldbookEntries(file, [fields as WorldbookEntryInput]);
+				return res.new_entries[0].uid;
+			},
+			patchEntry: async (file, uid, fields) => {
+				const book = await this.findLorebookByName(file);
+				const row = (await api.listLoreEntries(book.id)).find((e) => e.id === uid);
+				if (!row) return;
+				const patch = diffLoreEntryPatch(
+					row,
+					fromWorldbookEntry(fields as WorldbookEntryInput, row)
+				);
+				if (!patch) return;
+				await api.patchLoreEntry(uid, patch);
+				await this.notifyWorldbookChanged(book);
+			}
+		};
+	}
 
 	getWorldbook = async (name: string): Promise<WorldbookEntry[]> => {
 		const book = await this.findLorebookByName(name);
@@ -934,6 +994,7 @@ class CompatHostRuntime implements CompatGlobal {
 		const existingById = new Map(existing.map((e) => [e.id, e]));
 		const seenIds = new Set<number>();
 		const result: WorldbookEntry[] = [];
+		let changed = false;
 
 		for (const wbEntry of Array.isArray(entries) ? entries : []) {
 			if (!wbEntry || typeof wbEntry !== 'object') continue;
@@ -946,6 +1007,7 @@ class CompatHostRuntime implements CompatGlobal {
 				const patch = diffLoreEntryPatch(orig, mapped);
 				if (patch) {
 					const updated = await api.patchLoreEntry(orig.id, patch);
+					changed = true;
 					result.push(toWorldbookEntry(updated));
 				} else {
 					result.push(toWorldbookEntry(orig));
@@ -953,6 +1015,7 @@ class CompatHostRuntime implements CompatGlobal {
 			} else {
 				const mapped = fromWorldbookEntry(wbEntry);
 				const created = await api.createLoreEntry(book.id, mapped);
+				changed = true;
 				result.push(toWorldbookEntry(created));
 			}
 		}
@@ -960,9 +1023,11 @@ class CompatHostRuntime implements CompatGlobal {
 		for (const orig of existing) {
 			if (!seenIds.has(orig.id)) {
 				await api.deleteLoreEntry(orig.id);
+				changed = true;
 			}
 		}
 
+		if (changed) await this.notifyWorldbookChanged(book);
 		return result;
 	}
 
@@ -1042,6 +1107,7 @@ class CompatHostRuntime implements CompatGlobal {
 			const created = await api.createLoreEntry(book.id, mapped);
 			newEntries.push(toWorldbookEntry(created));
 		}
+		if (newEntries.length > 0) await this.notifyWorldbookChanged(book);
 		const all = await api.listLoreEntries(book.id);
 		return {
 			worldbook: all.map(toWorldbookEntry),
@@ -1066,6 +1132,7 @@ class CompatHostRuntime implements CompatGlobal {
 				remaining.push(wb);
 			}
 		}
+		if (deleted.length > 0) await this.notifyWorldbookChanged(book);
 		return {
 			worldbook: remaining,
 			deleted_entries: deleted
@@ -1198,6 +1265,14 @@ class CompatHostRuntime implements CompatGlobal {
 			delete_occurred: res.deleted_entries.length > 0
 		};
 	};
+
+	createLorebookEntry = async (
+		lorebook: string,
+		fields: Partial<LegacyLorebookEntry>
+	): Promise<number> => (await this.createLorebookEntries(lorebook, [fields])).new_uids[0];
+
+	deleteLorebookEntry = async (lorebook: string, uid: number): Promise<boolean> =>
+		(await this.deleteLorebookEntries(lorebook, [uid])).delete_occurred;
 
 	errorCatched = <T extends (...args: unknown[]) => unknown>(fn: T): T => {
 		return ((...args: unknown[]) => {
@@ -1730,6 +1805,8 @@ class CompatHostRuntime implements CompatGlobal {
 			setMessageHidden: async (floor, hidden) => {
 				await this.setChatMessages([{ message_id: floor, is_hidden: hidden }], { refresh: 'all' });
 			},
+			setInput: (text) => this.hooks.onSetInput?.(text),
+			worldbook: this.slashWorldbookOps(),
 			echo: (text) => {
 				this.hooks.onToast?.('info', text);
 			},
@@ -2105,6 +2182,8 @@ class CompatHostRuntime implements CompatGlobal {
 			setLorebookEntries: this.setLorebookEntries,
 			createLorebookEntries: this.createLorebookEntries,
 			deleteLorebookEntries: this.deleteLorebookEntries,
+			createLorebookEntry: this.createLorebookEntry,
+			deleteLorebookEntry: this.deleteLorebookEntry,
 			substitudeMacros: this.substitudeMacros,
 			errorCatched: this.errorCatched,
 			injectPrompts: this.injectPrompts,

@@ -1014,6 +1014,46 @@ describe('B3 Frontend: replaceWorldbook void return and Worldbook CRUD APIs', ()
 		await rebindChatWorldbook('BookA');
 		assert.equal(getChatWorldbookName(), 'BookA');
 
+		// The character's own book stays bound and is never handed out as the chat's book.
+		const charBookId = books[0].id;
+		host.cache.characterDetail = {
+			...(host.cache.characterDetail ?? {}),
+			lorebook_id: charBookId
+		} as typeof host.cache.characterDetail;
+		const rebindCurrent = bindings.rebindChatWorldbook as (
+			chat: string,
+			name: string | null
+		) => Promise<void>;
+		const getOrCreate = bindings.getOrCreateChatWorldbook as (
+			chat: 'current',
+			name?: string
+		) => Promise<string>;
+		assert.equal(getChatWorldbookName(), null);
+		assert.equal(await getOrCreate('current', 'Notes'), 'Notes');
+		assert.deepEqual(boundBookIds, [charBookId, books[1].id]);
+		assert.equal(getChatWorldbookName(), 'Notes');
+		await createWorldbook('Notes2');
+		await rebindCurrent('current', 'Notes2');
+		assert.deepEqual(boundBookIds, [charBookId, books[2].id]);
+		await assert.rejects(() => rebindCurrent('other chat', 'Notes'));
+		await rebindCurrent('current', null);
+		assert.deepEqual(boundBookIds, [charBookId]);
+		await deleteWorldbook('Notes');
+		await deleteWorldbook('Notes2');
+
+		// Entry edits announce themselves once, and only when something changed.
+		const updates: string[] = [];
+		(bindings.eventOn as (ev: string, fn: (name: string) => void) => unknown)(
+			'worldinfo_updated',
+			(name) => updates.push(name)
+		);
+		await updateWorldbookWith('BookA', (entries) => entries);
+		assert.deepEqual(updates, []);
+		await updateWorldbookWith('BookA', (entries) =>
+			entries.map((e) => ({ ...e, enabled: false }))
+		);
+		assert.deepEqual(updates, ['BookA']);
+
 		// createOrReplaceWorldbook: true when created, false when replaced
 		assert.equal(await createOrReplaceWorldbook('BookB', [{ name: 'B1', content: 'bc' }]), true);
 		assert.equal(await createOrReplaceWorldbook('BookB', [{ name: 'B2', content: 'bc2' }]), false);
@@ -1857,12 +1897,12 @@ describe('W4 11a: CompatSyncCache bootstrap, metadata, swipes_info, and currentL
 	});
 });
 
-describe('W4 11b: full Wave 3 wiring, 135/135 APIs, globals, macros, and CRUD contracts', () => {
-	it('implements all 135 KNOWN_TAVERN_HELPER_APIS in baseBindings with zero reporting stubs', () => {
+describe('W4 11b: full Wave 3 wiring, 137/137 APIs, globals, macros, and CRUD contracts', () => {
+	it('implements all 137 KNOWN_TAVERN_HELPER_APIS in baseBindings with zero reporting stubs', () => {
 		const host = installCompatHost();
 		setupMockChat(host, [{ id: 1, floor: 0, role: 'assistant', content: 'hello' }]);
 
-		assert.equal(KNOWN_TAVERN_HELPER_APIS.length, 135);
+		assert.equal(KNOWN_TAVERN_HELPER_APIS.length, 137);
 		const bindings = host.createIframeBindings({ iframeId: 'iframe-11b-all' });
 
 		assert.deepEqual(host.lastStubApis, []);
@@ -2075,6 +2115,7 @@ describe('W4 11b: full Wave 3 wiring, 135/135 APIs, globals, macros, and CRUD co
 		registerMacroLike(customRe, (_m, k) => `[${k.toUpperCase()}]`);
 
 		assert.equal(substitudeMacros('{{greet::Bob}} <TAG:ok>'), 'hi Bob from Alice [OK]');
+		assert.equal(substitudeMacros('a{{newline}}b{{newline::2}}c{{space}}d{{noop}}'), 'a\nb\n\nc d');
 
 		ctx.macros.unregister('greet');
 		unregisterMacroLike(customRe);

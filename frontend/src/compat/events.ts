@@ -15,7 +15,8 @@ export const tavern_events = {
 	USER_MESSAGE_RENDERED: 'user_message_rendered',
 	CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
 	CHAT_CREATED: 'chat_created',
-	STREAM_TOKEN_RECEIVED: 'stream_token_received'
+	STREAM_TOKEN_RECEIVED: 'stream_token_received',
+	WORLDINFO_UPDATED: 'worldinfo_updated'
 } as const;
 
 export const iframe_events = {

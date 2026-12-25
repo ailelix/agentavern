@@ -372,6 +372,63 @@ export function toWorldbookEntry(entry: LoreEntry): WorldbookEntry {
  * Converts a modern nested WorldbookEntry (or legacy flat STWorldbookEntry)
  * back into AgenTavern create/patch fields without fabricating unset st_config keys.
  */
+/**
+ * The chat's own book (ST's chat-bound lorebook). ADR-0004 keeps every book in one chat list,
+ * so it is the first bound book that is not standing in as the character's.
+ */
+export function chatWorldbookId(
+	bound: readonly ChatLorebook[],
+	characterLorebookId: number | null
+): number | null {
+	if (characterLorebookId === null) return bound[0]?.id ?? null;
+	const charIdx = bound.findIndex((b) => b.id === characterLorebookId);
+	// Without the character's own book, the first one is its chat-local copy.
+	const skip = charIdx === -1 ? 0 : charIdx;
+	return bound.find((_, i) => i !== skip)?.id ?? null;
+}
+
+/** Bound ids after replacing (or, with null, removing) only the chat's own book. */
+export function nextChatLorebookIds(
+	bound: readonly ChatLorebook[],
+	characterLorebookId: number | null,
+	nextId: number | null
+): number[] {
+	const current = chatWorldbookId(bound, characterLorebookId);
+	const ids: number[] = [];
+	for (const b of bound) {
+		if (b.id !== current) ids.push(b.id);
+		else if (nextId !== null) ids.push(nextId);
+	}
+	if (current === null && nextId !== null) ids.push(nextId);
+	return [...new Set(ids)];
+}
+
+/** ST's raw world-info entry shape, as scripts see it through slash commands and events. */
+export function toFlatWorldInfoEntry(entry: LoreEntry): Record<string, unknown> {
+	const cfg = entry.st_config ?? {};
+	return {
+		uid: entry.id,
+		key: [...(entry.keys ?? [])],
+		keysecondary: [...(entry.secondary_keys ?? [])],
+		comment: entry.title,
+		content: entry.content,
+		constant: entry.constant,
+		disable: !entry.enabled,
+		position: entry.position,
+		order: entry.order,
+		depth: cfg.depth ?? 4,
+		role: cfg.role ?? 0,
+		selective: cfg.selective ?? true,
+		selectiveLogic: cfg.selective_logic ?? 0,
+		probability: cfg.probability ?? 100,
+		useProbability: cfg.use_probability ?? true,
+		excludeRecursion: cfg.exclude_recursion ?? false,
+		preventRecursion: cfg.prevent_recursion ?? false,
+		delayUntilRecursion: cfg.delay_until_recursion ?? 0,
+		vectorized: cfg.vectorized ?? false
+	};
+}
+
 export function fromWorldbookEntry(
 	input: WorldbookEntryInput,
 	original?: LoreEntry

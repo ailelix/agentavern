@@ -141,6 +141,8 @@ export interface CompatHostHooks {
 	onRefreshChat?: () => Promise<void>;
 	onTriggerTurn?: () => Promise<void>;
 	onNewChat?: () => Promise<void>;
+	/** Replaces the text in the chat input box. */
+	onSetInput?: (text: string) => void;
 	/** Runs a turn and resolves once the reply is saved; rejects with the reason otherwise. */
 	onGenerate?: (type: GenerateTurnType) => Promise<void>;
 	/** Aborts the host's active chat generation stream; returns true if one was aborted. */
