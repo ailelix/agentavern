@@ -533,6 +533,7 @@ func buildCustomLanguageModel(cfg CustomAPIConfig, baseTransport http.RoundTripp
 			matchHost: safeGoogleBaseSentinelHost,
 			target:    targetURL,
 		}
+		transport = &geminiThoughtSignatureTransport{base: transport}
 		if len(includeBody) > 0 || len(cfg.CustomExcludeBody) > 0 {
 			transport = &bodyPatchRoundTripper{
 				base:    transport,

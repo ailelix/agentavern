@@ -51,9 +51,10 @@ const (
 
 // ToolCall describes a model-requested tool invocation.
 type ToolCall struct {
-	ID    string          `json:"id"`
-	Name  string          `json:"name"`
-	Input json.RawMessage `json:"input"`
+	ID               string          `json:"id"`
+	Name             string          `json:"name"`
+	Input            json.RawMessage `json:"input"`
+	ThoughtSignature string          `json:"thought_signature,omitempty"`
 }
 
 // ToolResult describes the outcome of executing a tool call.
@@ -347,9 +348,10 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 		case provider.ChunkToolCall:
 			stepToolCalls++
 			tc := &ToolCall{
-				ID:    chunk.ToolCallID,
-				Name:  chunk.ToolName,
-				Input: json.RawMessage(chunk.ToolInput),
+				ID:               chunk.ToolCallID,
+				Name:             chunk.ToolName,
+				Input:            json.RawMessage(chunk.ToolInput),
+				ThoughtSignature: googleThoughtSignatureFromMetadata(chunk.Metadata),
 			}
 			if !sendEvent(ctx, out, Event{Kind: EventToolCall, Step: currentStep, ToolCall: tc}) {
 				return
@@ -401,7 +403,25 @@ func reasoningSignatureFromMetadata(meta map[string]any) string {
 	if sig, ok := meta["signature"].(string); ok && sig != "" {
 		return sig
 	}
+	return googleThoughtSignatureFromMetadata(meta)
+}
+
+func googleThoughtSignatureFromMetadata(meta map[string]any) string {
+	if meta == nil {
+		return ""
+	}
+	if g, ok := meta["google"].(map[string]any); ok {
+		if sig, ok := g["thoughtSignature"].(string); ok && sig != "" {
+			return sig
+		}
+		if sig, ok := g["thought_signature"].(string); ok && sig != "" {
+			return sig
+		}
+	}
 	if sig, ok := meta["thoughtSignature"].(string); ok && sig != "" {
+		return sig
+	}
+	if sig, ok := meta["thought_signature"].(string); ok && sig != "" {
 		return sig
 	}
 	return ""
@@ -442,9 +462,10 @@ func forwardProviderStream(ctx context.Context, stream <-chan provider.StreamChu
 		case provider.ChunkToolCall:
 			stepToolCalls++
 			tc := &ToolCall{
-				ID:    chunk.ToolCallID,
-				Name:  chunk.ToolName,
-				Input: json.RawMessage(chunk.ToolInput),
+				ID:               chunk.ToolCallID,
+				Name:             chunk.ToolName,
+				Input:            json.RawMessage(chunk.ToolInput),
+				ThoughtSignature: googleThoughtSignatureFromMetadata(chunk.Metadata),
 			}
 			if !sendEvent(ctx, out, Event{Kind: EventToolCall, Step: currentStep, ToolCall: tc}) {
 				return
@@ -646,6 +667,13 @@ func splitRequestMessagesWithOptions(msgs []Message, preserveMidSystem bool) (sy
 						ToolName:   p.ToolCall.Name,
 						ToolInput:  p.ToolCall.Input,
 					}
+					if p.ToolCall.ThoughtSignature != "" {
+						pp.ProviderOptions = map[string]any{
+							"google": map[string]any{
+								"thoughtSignature": p.ToolCall.ThoughtSignature,
+							},
+						}
+					}
 					if p.CacheBreak {
 						pp.CacheControl = "ephemeral"
 					}
@@ -768,7 +796,10 @@ func buildModel(ctx context.Context, target *Target, systemParts []Part) (provid
 		return anthropic.Chat(target.Model, opts...), anthropicThinkingProviderOpts(target.ReasoningEffort), false, nil
 
 	case model.SourceCustomGemini:
-		opts := []google.Option{google.WithAPIKey(target.Secrets.APIKey)}
+		opts := []google.Option{
+			google.WithAPIKey(target.Secrets.APIKey),
+			google.WithHTTPClient(newGeminiHTTPClient()),
+		}
 		if target.BaseURL != "" {
 			opts = append(opts, google.WithBaseURL(target.BaseURL))
 		}
@@ -942,7 +973,7 @@ func buildVertexModel(ctx context.Context, target *Target) (provider.LanguageMod
 		return vertex.AnthropicChat(target.Model, baseOpts...), anthropicThinkingProviderOpts(target.ReasoningEffort), true, nil
 
 	case strings.HasPrefix(lowerModel, "gemini") || strings.HasPrefix(lowerModel, "google/gemini"):
-		baseOpts = append(baseOpts, vertex.WithNativeGemini())
+		baseOpts = append(baseOpts, vertex.WithNativeGemini(), vertex.WithHTTPClient(newGeminiHTTPClient()))
 		if target.BaseURL != "" {
 			baseOpts = append(baseOpts, vertex.WithNativeChatBaseURL(target.BaseURL))
 		}
