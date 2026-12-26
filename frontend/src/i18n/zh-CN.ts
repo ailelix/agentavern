@@ -373,6 +373,8 @@ export const zhCN: Record<string, string> = {
 	'settings.wallpaperUpload': '上传',
 	'settings.wallpaperChoose': '选择聊天背景',
 	'settings.wallpaperDeleteConfirm': '删除这张聊天背景？',
+	'settings.safeMode': '安全模式',
+	'settings.safeModeHint': '模糊所有图片，只对当前浏览器生效',
 	'settings.avatarShape': '头像形状',
 	'settings.avatarCircle': '圆形',
 	'settings.avatarSquare': '方形',

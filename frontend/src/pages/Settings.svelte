@@ -23,6 +23,7 @@
 		WallpaperItem
 	} from '../lib/types.ts';
 	import { navigate } from '../router.svelte.ts';
+	import { safeMode, setSafeMode } from '../stores/safeMode.svelte.ts';
 	import {
 		appearance,
 		loadSettings,
@@ -503,6 +504,16 @@
 						</label>
 					</div>
 				</Field>
+
+				<div class="sub-block">
+					<div class="stat-row">
+						<div class="stat-text">
+							<span>{t('settings.safeMode')}</span>
+							<span class="muted note-inline">{t('settings.safeModeHint')}</span>
+						</div>
+						<Toggle checked={safeMode.on} onchange={(v) => setSafeMode(v)} />
+					</div>
+				</div>
 
 				<div class="sub-block">
 					<div class="sub-label muted">{t('settings.statsSwitches')}</div>

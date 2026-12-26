@@ -192,12 +192,7 @@
 	let chatWidthStyle = $derived(
 		appearance.chatWidth > 0 ? `max-width:${appearance.chatWidth}px` : ''
 	);
-	let chatShellStyle = $derived(
-		`--msg-alpha:${appearance.messageOpacity / 100};` +
-			(appearance.wallpaper
-				? `background:var(--bg) url("${wallpaperUrl(appearance.wallpaper)}") center / cover no-repeat`
-				: '')
-	);
+	let chatShellStyle = $derived(`--msg-alpha:${appearance.messageOpacity / 100};`);
 
 	// Don't leave the state panel open on a chat that has no state (e.g. after switching chats).
 	$effect(() => {
@@ -1570,6 +1565,14 @@
 	<div class="pad muted">{t('common.loading')}</div>
 {:else if chat}
 	<div class="chat-shell" style={chatShellStyle}>
+		{#if appearance.wallpaper}
+			<div
+				class="chat-bg"
+				data-at-sm-skip="1"
+				style={`background-image:url("${wallpaperUrl(appearance.wallpaper)}")`}
+				aria-hidden="true"
+			></div>
+		{/if}
 		<div class="chat-workspace" bind:this={workspaceEl}>
 			<div class="chat-main">
 				<header class="chat-head">
@@ -1891,11 +1894,29 @@
 	}
 
 	.chat-shell {
+		position: relative;
+		overflow: hidden;
+		background: var(--bg);
 		display: flex;
 		flex-direction: column;
 		height: 100%;
 		min-height: 0;
 		width: 100%;
+	}
+
+	.chat-bg {
+		position: absolute;
+		inset: 0;
+		pointer-events: none;
+		background-position: center;
+		background-size: cover;
+		background-repeat: no-repeat;
+		z-index: 0;
+	}
+
+	:global(:root[data-safe-mode]) .chat-bg {
+		inset: -24px;
+		filter: blur(16px);
 	}
 
 	.chat-head {
@@ -1962,6 +1983,7 @@
 		min-height: 0;
 		display: flex;
 		position: relative;
+		z-index: 1;
 		overflow: hidden;
 	}
 

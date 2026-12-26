@@ -1,3 +1,5 @@
+import { observeSafeModeScope } from '../safeMode.ts';
+
 const SHADOW_BASE_STYLE = `
 :host {
 	display: block;
@@ -67,6 +69,7 @@ summary {
 
 export function shadowHtml(node: HTMLElement, html: string) {
 	const root = node.shadowRoot ?? node.attachShadow({ mode: 'open' });
+	const sm = observeSafeModeScope(root, { injectShadowStyle: true });
 	let lastHtml = '';
 
 	const render = (content: string) => {
@@ -76,6 +79,7 @@ export function shadowHtml(node: HTMLElement, html: string) {
 		const bodyEl = document.createElement('div');
 		bodyEl.innerHTML = content;
 		root.replaceChildren(styleEl, bodyEl);
+		sm.rescan();
 	};
 
 	render(html);
@@ -84,19 +88,28 @@ export function shadowHtml(node: HTMLElement, html: string) {
 		update(nextHtml: string) {
 			if (nextHtml === lastHtml) return;
 			render(nextHtml);
+		},
+		destroy() {
+			sm.destroy();
 		}
 	};
 }
 
 export function lightHtml(node: HTMLElement, html: string) {
+	const sm = observeSafeModeScope(node);
 	let lastHtml = html;
 	node.innerHTML = html;
+	sm.rescan();
 
 	return {
 		update(nextHtml: string) {
 			if (nextHtml === lastHtml) return;
 			lastHtml = nextHtml;
 			node.innerHTML = nextHtml;
+			sm.rescan();
+		},
+		destroy() {
+			sm.destroy();
 		}
 	};
 }

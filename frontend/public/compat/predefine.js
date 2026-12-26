@@ -2,6 +2,255 @@
 (function () {
 	'use strict';
 
+	var earlyScriptId = window.__AT_SCRIPT_ID__ || undefined;
+	var earlyFloor = typeof window.__AT_FLOOR__ === 'number' ? window.__AT_FLOOR__ : undefined;
+	var isHiddenScriptFrame = Boolean(earlyScriptId && typeof earlyFloor !== 'number');
+
+	var SM_EVENT = 'at-safe-mode';
+	var SM_URL_RE = /url\s*\(/i;
+	var SM_STYLE_ATTR = 'data-at-sm';
+	var SM_BG = 'data-at-sm-bg';
+	var SM_BEFORE = 'data-at-sm-before';
+	var SM_AFTER = 'data-at-sm-after';
+	var SM_XFRAME = 'data-at-sm-xframe';
+	var SM_CSS =
+		'img,video,canvas,svg image{filter:blur(16px)!important}' +
+		'iframe[' + SM_XFRAME + '="1"]{filter:blur(16px)!important}' +
+		'[' + SM_BG + '="1"]{background-image:none!important}' +
+		'[' + SM_BEFORE + '="1"]::before{background-image:none!important}' +
+		'[' + SM_AFTER + '="1"]::after{background-image:none!important}';
+	var SM_PENDING_CSS =
+		'*,*::before,*::after{background-image:none!important}';
+
+	function readTopSafeMode() {
+		try {
+			return Boolean(
+				window.top &&
+					window.top.document &&
+					window.top.document.documentElement.hasAttribute('data-safe-mode')
+			);
+		} catch (_) {
+			return false;
+		}
+	}
+
+	function setSmMark(el, attr, on) {
+		if (on) {
+			if (el.getAttribute(attr) !== '1') el.setAttribute(attr, '1');
+		} else if (el.hasAttribute(attr)) {
+			el.removeAttribute(attr);
+		}
+	}
+
+	function clearSmMarks(doc) {
+		if (!doc || !doc.querySelectorAll) return;
+		var list = doc.querySelectorAll(
+			'[' + SM_BG + '],[' + SM_BEFORE + '],[' + SM_AFTER + '],[' + SM_XFRAME + ']'
+		);
+		for (var i = 0; i < list.length; i++) {
+			list[i].removeAttribute(SM_BG);
+			list[i].removeAttribute(SM_BEFORE);
+			list[i].removeAttribute(SM_AFTER);
+			list[i].removeAttribute(SM_XFRAME);
+		}
+	}
+
+	var attachedSafeModeDocs = [];
+
+	function attachSafeModeToDoc(doc, win) {
+		if (!doc || !win || doc.__atSafeModeAttached) return;
+		doc.__atSafeModeAttached = true;
+
+		var styleEl = null;
+		var pendingEl = null;
+		var observer = null;
+		var rafId = 0;
+		var isTopListener = true;
+
+		function ensureStyle() {
+			var host = doc.head || doc.documentElement;
+			if (!host) return;
+			if (!styleEl || !styleEl.isConnected) {
+				styleEl = doc.createElement('style');
+				styleEl.setAttribute(SM_STYLE_ATTR, '1');
+				styleEl.textContent = SM_CSS;
+				host.appendChild(styleEl);
+			}
+		}
+
+		function ensurePending() {
+			var host = doc.head || doc.documentElement;
+			if (!host) return;
+			if (!pendingEl || !pendingEl.isConnected) {
+				pendingEl = doc.createElement('style');
+				pendingEl.setAttribute('data-at-sm-pending', '1');
+				pendingEl.textContent = SM_PENDING_CSS;
+				host.appendChild(pendingEl);
+			}
+		}
+
+		function removePending() {
+			if (pendingEl && pendingEl.isConnected) {
+				pendingEl.remove();
+			}
+			pendingEl = null;
+		}
+
+		function removeStyle() {
+			removePending();
+			if (styleEl && styleEl.isConnected) {
+				styleEl.remove();
+			}
+			styleEl = null;
+		}
+
+		function scan() {
+			rafId = 0;
+			if (!readTopSafeMode()) return;
+			ensureStyle();
+			var prevDisabled = styleEl ? styleEl.disabled : false;
+			var prevPendingDisabled = pendingEl ? pendingEl.disabled : false;
+			if (styleEl) styleEl.disabled = true;
+			if (pendingEl) pendingEl.disabled = true;
+			try {
+				var root = doc.documentElement;
+				var nodes = root ? root.getElementsByTagName('*') : [];
+				for (var i = 0; i < nodes.length; i++) {
+					var el = nodes[i];
+					if (el.tagName === 'IFRAME') {
+						handleChildFrame(el);
+						continue;
+					}
+					var cs = win.getComputedStyle(el);
+					setSmMark(el, SM_BG, SM_URL_RE.test(cs.backgroundImage));
+					var cb = win.getComputedStyle(el, '::before');
+					setSmMark(el, SM_BEFORE, cb.content !== 'none' && SM_URL_RE.test(cb.backgroundImage));
+					var ca = win.getComputedStyle(el, '::after');
+					setSmMark(el, SM_AFTER, ca.content !== 'none' && SM_URL_RE.test(ca.backgroundImage));
+				}
+			} catch (_) {
+			} finally {
+				if (styleEl) styleEl.disabled = prevDisabled;
+				if (pendingEl) pendingEl.disabled = prevPendingDisabled;
+				removePending();
+			}
+		}
+
+		function handleChildFrame(frame) {
+			try {
+				var childDoc = frame.contentDocument;
+				var childWin = frame.contentWindow;
+				if (!childDoc || !childWin) {
+					setSmMark(frame, SM_XFRAME, true);
+					return;
+				}
+				setSmMark(frame, SM_XFRAME, false);
+				if (!frame.__atSmLoadBound) {
+					frame.__atSmLoadBound = true;
+					frame.addEventListener('load', function () {
+						try {
+							if (frame.contentDocument && frame.contentWindow) {
+								setSmMark(frame, SM_XFRAME, false);
+								attachSafeModeToDoc(frame.contentDocument, frame.contentWindow);
+							} else {
+								setSmMark(frame, SM_XFRAME, true);
+							}
+						} catch (_) {
+							setSmMark(frame, SM_XFRAME, true);
+						}
+					});
+				}
+				if (childDoc.readyState !== 'loading') {
+					attachSafeModeToDoc(childDoc, childWin);
+				}
+			} catch (_) {
+				setSmMark(frame, SM_XFRAME, true);
+			}
+		}
+
+		function schedule() {
+			if (rafId || !readTopSafeMode()) return;
+			rafId = win.requestAnimationFrame(scan);
+		}
+
+		function startObserver() {
+			if (observer || typeof MutationObserver !== 'function' || !doc.documentElement) return;
+			observer = new MutationObserver(function () {
+				schedule();
+			});
+			observer.observe(doc.documentElement, {
+				subtree: true,
+				childList: true,
+				attributes: true,
+				attributeFilter: ['class', 'style']
+			});
+		}
+
+		function stopObserver() {
+			if (observer) {
+				observer.disconnect();
+				observer = null;
+			}
+			if (rafId) {
+				win.cancelAnimationFrame(rafId);
+				rafId = 0;
+			}
+		}
+
+		function sync() {
+			if (readTopSafeMode()) {
+				ensureStyle();
+				if (doc.readyState === 'loading') {
+					ensurePending();
+				} else {
+					scan();
+				}
+				startObserver();
+			} else {
+				stopObserver();
+				removeStyle();
+				clearSmMarks(doc);
+			}
+		}
+
+		function onReady() {
+			if (readTopSafeMode()) {
+				scan();
+				startObserver();
+			}
+		}
+
+		function cleanup() {
+			stopObserver();
+			try {
+				if (isTopListener && window.top) {
+					window.top.removeEventListener(SM_EVENT, sync);
+				}
+			} catch (_) {}
+			doc.removeEventListener('DOMContentLoaded', onReady);
+		}
+
+		attachedSafeModeDocs.push(sync);
+		if (doc.readyState === 'loading') {
+			doc.addEventListener('DOMContentLoaded', onReady, { once: true });
+		}
+		try {
+			if (window.top) {
+				window.top.addEventListener(SM_EVENT, sync);
+			} else {
+				isTopListener = false;
+			}
+		} catch (_) {
+			isTopListener = false;
+		}
+		win.addEventListener('pagehide', cleanup);
+		sync();
+	}
+
+	if (!isHiddenScriptFrame) {
+		attachSafeModeToDoc(document, window);
+	}
+
 	var parentCompat = null;
 	try {
 		parentCompat = window.parent && window.parent.AgenTavernCompat;
@@ -303,6 +552,9 @@
 				doc.open();
 				doc.write(decode(src));
 				doc.close();
+				if (!isHiddenScriptFrame) {
+					attachSafeModeToDoc(doc, frame.contentWindow);
+				}
 				// Same rule as the app's card frames: matching color-scheme keeps the frame transparent.
 				var scheme = frame.contentWindow.getComputedStyle(doc.documentElement).colorScheme;
 				frame.style.colorScheme = scheme || 'normal';

@@ -171,3 +171,38 @@ textarea {
 	border: none;
 	display: block;
 }
+
+/* Browser-local safe mode: blur media and hide url() CSS background images without touching inline styles. */
+:root[data-safe-mode] {
+	--at-media-filter: blur(16px);
+}
+
+:root[data-safe-mode] img,
+:root[data-safe-mode] video,
+:root[data-safe-mode] canvas,
+:root[data-safe-mode] svg image {
+	filter: var(--at-media-filter, blur(16px)) !important;
+}
+
+:root[data-safe-mode] .url-frame,
+:root[data-safe-mode] iframe[data-at-sm-xframe='1'] {
+	filter: blur(16px) !important;
+}
+
+:root[data-safe-mode]:not([data-at-sm-probe]) [data-at-sm-bg='1'] {
+	background-image: none !important;
+}
+
+:root[data-safe-mode]:not([data-at-sm-probe]) [data-at-sm-before='1']::before {
+	background-image: none !important;
+}
+
+:root[data-safe-mode]:not([data-at-sm-probe]) [data-at-sm-after='1']::after {
+	background-image: none !important;
+}
+
+:root[data-safe-mode][data-at-sm-pending='1'] .mes_text *,
+:root[data-safe-mode][data-at-sm-pending='1'] .mes_text *::before,
+:root[data-safe-mode][data-at-sm-pending='1'] .mes_text *::after {
+	background-image: none !important;
+}

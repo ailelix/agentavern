@@ -3,6 +3,7 @@
 	import { t } from '../../i18n/index.ts';
 	import { chatTools, type ChatToolPanel } from './ToolRail.svelte';
 	import { menuIn, menuOut } from '../../lib/motion.ts';
+	import { safeMode, setSafeMode } from '../../stores/safeMode.svelte.ts';
 
 	interface Props {
 		open: boolean;
@@ -70,6 +71,20 @@
 				<span>{t(item.labelKey)}</span>
 			</button>
 		{/each}
+		<div class="menu-sep" role="separator"></div>
+		<button
+			type="button"
+			role="menuitemcheckbox"
+			class:active={safeMode.on}
+			aria-checked={safeMode.on}
+			onclick={() => {
+				setSafeMode(!safeMode.on);
+				onclose();
+			}}
+		>
+			<Icon name="eye-off" size={17} />
+			<span>{t('settings.safeMode')}</span>
+		</button>
 	</div>
 {/if}
 
@@ -106,5 +121,11 @@
 	.tool-menu button.active {
 		background: var(--accent-soft);
 		color: var(--accent);
+	}
+
+	.menu-sep {
+		height: 1px;
+		margin: 4px 6px;
+		background: var(--line);
 	}
 </style>
