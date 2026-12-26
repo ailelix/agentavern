@@ -44,6 +44,15 @@ type toolStepDTO struct {
 	Summary string `json:"summary"`
 }
 
+type revisionDTO struct {
+	Kind        string        `json:"kind"`
+	Instruction string        `json:"instruction"`
+	EditCount   int           `json:"edit_count"`
+	Rewrite     bool          `json:"rewrite"`
+	ToolSteps   []toolStepDTO `json:"tool_steps"`
+	CreatedAt   time.Time     `json:"created_at"`
+}
+
 type runMetricsDTO struct {
 	ProfileID    *uint64          `json:"profile_id"`
 	ProfileName  string           `json:"profile_name"`
@@ -78,6 +87,7 @@ type messageDTO struct {
 	IsHidden  bool              `json:"is_hidden"`
 	Extra     json.RawMessage   `json:"extra"`
 	ToolSteps []toolStepDTO     `json:"tool_steps"`
+	Revisions []revisionDTO     `json:"revisions"`
 	Swipe     swipeInfo         `json:"swipe"`
 	Swipes    []swipeSiblingDTO `json:"swipes,omitempty"`
 	Metrics   *runMetricsDTO    `json:"metrics"`
@@ -1097,6 +1107,18 @@ func (s *Server) buildChatDetailWithOptions(ctx context.Context, ch *model.Chat,
 	loreTitles := s.loadChatLoreTitles(ctx, ch.ID)
 	msgs := make([]messageDTO, len(branch))
 
+	var revRunsByMsg map[uint64][]model.AgentRun
+	if len(branch) > 0 {
+		msgIDs := make([]uint64, len(branch))
+		for i, m := range branch {
+			msgIDs[i] = m.ID
+		}
+		revRunsByMsg, err = s.store.RevisionRunsByMessages(ctx, ch.ID, msgIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var sibsByParent map[uint64][]model.Message
 	var snapsByID map[uint64]model.StateSnapshot
 	var ancestorSnapIDs []*uint64
@@ -1152,7 +1174,7 @@ func (s *Server) buildChatDetailWithOptions(ctx context.Context, ch *model.Chat,
 			preSibs = sibsByParent[pKey]
 			hasPreSibs = true
 		}
-		dto, err := s.buildMessageDTOWithSiblings(ctx, m, i, loreTitles, preSibs, hasPreSibs)
+		dto, err := s.buildMessageDTOWithSiblings(ctx, m, i, loreTitles, preSibs, hasPreSibs, revRunsByMsg[m.ID])
 		if err != nil {
 			return nil, err
 		}
@@ -1352,10 +1374,14 @@ func (s *Server) buildSingleMessageDTO(ctx context.Context, chatID uint64, msg m
 }
 
 func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int, loreTitles toolview.LoreNames) (messageDTO, error) {
-	return s.buildMessageDTOWithSiblings(ctx, m, floor, loreTitles, nil, false)
+	revMap, err := s.store.RevisionRunsByMessages(ctx, m.ChatID, []uint64{m.ID})
+	if err != nil {
+		return messageDTO{}, err
+	}
+	return s.buildMessageDTOWithSiblings(ctx, m, floor, loreTitles, nil, false, revMap[m.ID])
 }
 
-func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Message, floor int, loreTitles toolview.LoreNames, preloadedSiblings []model.Message, hasPreloaded bool) (messageDTO, error) {
+func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Message, floor int, loreTitles toolview.LoreNames, preloadedSiblings []model.Message, hasPreloaded bool, revRuns []model.AgentRun) (messageDTO, error) {
 	siblings := preloadedSiblings
 	if !hasPreloaded {
 		var err error
@@ -1409,6 +1435,7 @@ func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Messag
 		IsHidden:  m.IsHidden,
 		Extra:     normalizeJSONObject(m.Extra),
 		ToolSteps: parseToolStepDTOs(string(m.ToolEvents), loreTitles),
+		Revisions: buildRevisionDTOs(revRuns, loreTitles),
 		Swipe: swipeInfo{
 			Index:    idx,
 			Total:    total,
@@ -1455,6 +1482,60 @@ func parseToolStepDTOs(raw string, loreTitles toolview.LoreNames) []toolStepDTO 
 				Summary: toolview.Summarize(c, resPtr, loreTitles),
 			})
 		}
+	}
+	return out
+}
+
+func buildRevisionDTOs(runs []model.AgentRun, loreTitles toolview.LoreNames) []revisionDTO {
+	out := make([]revisionDTO, 0, len(runs))
+	for _, r := range runs {
+		if r.Status != "done" || (r.Kind != "polish" && r.Kind != "fix") {
+			continue
+		}
+		var rs struct {
+			Instruction string `json:"instruction"`
+			Original    string `json:"original"`
+			Edits       []struct {
+				Old string `json:"old"`
+			} `json:"edits"`
+			Steps []struct {
+				Calls []struct {
+					Name    string `json:"name"`
+					Summary string `json:"summary"`
+					Input   string `json:"input"`
+				} `json:"calls"`
+			} `json:"steps"`
+		}
+		_ = json.Unmarshal([]byte(r.Steps), &rs)
+		toolSteps := make([]toolStepDTO, 0)
+		for _, step := range rs.Steps {
+			for _, c := range step.Calls {
+				if c.Name == "read_draft" || c.Name == "edit_draft" || c.Name == "commit_draft" {
+					continue
+				}
+				sum := strings.TrimSpace(c.Summary)
+				if sum == "" && strings.TrimSpace(c.Input) != "" {
+					sum = toolview.Summarize(llm.ToolCall{
+						Name:  c.Name,
+						Input: json.RawMessage(c.Input),
+					}, nil, loreTitles)
+				}
+				toolSteps = append(toolSteps, toolStepDTO{
+					Name:    c.Name,
+					Summary: sum,
+				})
+			}
+		}
+		editCount := len(rs.Edits)
+		rewrite := editCount == 1 && rs.Original != "" && rs.Edits[0].Old == rs.Original
+		out = append(out, revisionDTO{
+			Kind:        r.Kind,
+			Instruction: rs.Instruction,
+			EditCount:   editCount,
+			Rewrite:     rewrite,
+			ToolSteps:   toolSteps,
+			CreatedAt:   r.CreatedAt,
+		})
 	}
 	return out
 }

@@ -2476,3 +2476,135 @@ func TestChatDetailIncludesLiveInfo(t *testing.T) {
 		t.Fatalf("after.Live = %+v, want nil", after.Live)
 	}
 }
+
+func TestMessageRevisions(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	ch := &model.Character{Name: "RevChar", FirstMes: "Hi"}
+	if err := env.store.CreateCharacterGraph(ctx, &store.CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chatObj, err := env.chat.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	u := &model.Message{ChatID: chatObj.ID, ParentID: chatObj.CurrentLeafID, Role: "user", Content: "说点什么", Status: "committed"}
+	if err := env.store.AppendMessage(ctx, u); err != nil {
+		t.Fatalf("AppendMessage u: %v", err)
+	}
+	// Swipe 1
+	s1 := &model.Message{ChatID: chatObj.ID, ParentID: &u.ID, Role: "assistant", Content: "第一版", Status: "committed"}
+	if err := env.store.AppendMessage(ctx, s1); err != nil {
+		t.Fatalf("AppendMessage s1: %v", err)
+	}
+	// Swipe 2 (same parent, becomes current leaf)
+	s2 := &model.Message{ChatID: chatObj.ID, ParentID: &u.ID, Role: "assistant", Content: "第二版", Status: "committed"}
+	if err := env.store.AppendMessage(ctx, s2); err != nil {
+		t.Fatalf("AppendMessage s2: %v", err)
+	}
+
+	// Add done fix + done polish (legacy format) + error fix + cancelled polish to s1.
+	fixSteps := `{"instruction":"她不该叫我老师","original":"第一版正文","edits":[{"old":"老师","new":"前辈"},{"old":"旧","new":"新"}],"steps":[{"step":1,"had_tool_calls":true,"calls":[{"name":"read_draft","summary":""},{"name":"state_patch","summary":"理.好感度 -2"},{"name":"edit_draft","summary":""},{"name":"commit_draft","summary":""}]}]}`
+	legacyPolishSteps := `{"original":"第一版旧","edits":null}`
+	rewriteSteps := `{"instruction":"重写","original":"旧全文","edits":[{"old":"旧全文","new":"新全文"}]}`
+
+	runs := []model.AgentRun{
+		{ChatID: chatObj.ID, MessageID: &s1.ID, Kind: "fix", Status: "done", Steps: model.LongText(fixSteps)},
+		{ChatID: chatObj.ID, MessageID: &s1.ID, Kind: "polish", Status: "done", Steps: model.LongText(legacyPolishSteps)},
+		{ChatID: chatObj.ID, MessageID: &s1.ID, Kind: "polish", Status: "done", Steps: model.LongText(rewriteSteps)},
+		{ChatID: chatObj.ID, MessageID: &s1.ID, Kind: "fix", Status: "error", Steps: model.LongText(fixSteps)},
+		{ChatID: chatObj.ID, MessageID: &s1.ID, Kind: "polish", Status: "cancelled", Steps: model.LongText(rewriteSteps)},
+	}
+	for i := range runs {
+		if err := env.store.CreateAgentRun(ctx, &runs[i]); err != nil {
+			t.Fatalf("CreateAgentRun %d: %v", i, err)
+		}
+	}
+
+	type revStep struct {
+		Name    string `json:"name"`
+		Summary string `json:"summary"`
+	}
+	type revItem struct {
+		Kind        string    `json:"kind"`
+		Instruction string    `json:"instruction"`
+		EditCount   int       `json:"edit_count"`
+		Rewrite     bool      `json:"rewrite"`
+		ToolSteps   []revStep `json:"tool_steps"`
+		CreatedAt   time.Time `json:"created_at"`
+	}
+
+	// While s2 is active, revisions on last message must be [].
+	status, raw := doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d", env.ts.URL, chatObj.ID), nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET chat s2 status=%d body=%s", status, raw)
+	}
+	var detailS2 struct {
+		Messages []struct {
+			ID        uint64    `json:"id"`
+			Revisions []revItem `json:"revisions"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &detailS2); err != nil {
+		t.Fatalf("unmarshal s2: %v", err)
+	}
+	lastS2 := detailS2.Messages[len(detailS2.Messages)-1]
+	if lastS2.ID != s2.ID {
+		t.Fatalf("expected s2 active, got %d", lastS2.ID)
+	}
+	if lastS2.Revisions == nil || len(lastS2.Revisions) != 0 {
+		t.Fatalf("expected empty non-nil revisions on s2, got %#v", lastS2.Revisions)
+	}
+
+	// Switch leaf to s1 and verify revisions.
+	status, raw = doJSON(t, env.client, http.MethodPost, fmt.Sprintf("%s/api/messages/%d/select", env.ts.URL, s1.ID), nil)
+	if status != http.StatusOK {
+		t.Fatalf("swipe to s1 status=%d body=%s", status, raw)
+	}
+	status, raw = doJSON(t, env.client, http.MethodGet, fmt.Sprintf("%s/api/chats/%d", env.ts.URL, chatObj.ID), nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET chat s1 status=%d body=%s", status, raw)
+	}
+	var detailS1 struct {
+		Messages []struct {
+			ID        uint64            `json:"id"`
+			Revisions []json.RawMessage `json:"revisions"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &detailS1); err != nil {
+		t.Fatalf("unmarshal s1: %v", err)
+	}
+	lastS1 := detailS1.Messages[len(detailS1.Messages)-1]
+	if lastS1.ID != s1.ID {
+		t.Fatalf("expected s1 active, got %d", lastS1.ID)
+	}
+	if len(lastS1.Revisions) != 3 {
+		t.Fatalf("expected 3 done revisions on s1, got %d: %s", len(lastS1.Revisions), raw)
+	}
+	// Ensure original text is not leaked into DTO.
+	if strings.Contains(string(lastS1.Revisions[0]), "第一版正文") {
+		t.Fatalf("revision DTO must not leak original text: %s", lastS1.Revisions[0])
+	}
+
+	var detailTyped struct {
+		Messages []struct {
+			Revisions []revItem `json:"revisions"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(raw, &detailTyped)
+	revs := detailTyped.Messages[len(detailTyped.Messages)-1].Revisions
+
+	if revs[0].Kind != "fix" || revs[0].Instruction != "她不该叫我老师" || revs[0].EditCount != 2 || revs[0].Rewrite {
+		t.Fatalf("unexpected rev[0]: %+v", revs[0])
+	}
+	if len(revs[0].ToolSteps) != 1 || revs[0].ToolSteps[0].Name != "state_patch" || revs[0].ToolSteps[0].Summary != "理.好感度 -2" {
+		t.Fatalf("unexpected rev[0].ToolSteps: %+v", revs[0].ToolSteps)
+	}
+	if revs[1].Kind != "polish" || revs[1].Instruction != "" || revs[1].EditCount != 0 || revs[1].Rewrite || revs[1].ToolSteps == nil || len(revs[1].ToolSteps) != 0 {
+		t.Fatalf("unexpected legacy rev[1]: %+v", revs[1])
+	}
+	if revs[2].Kind != "polish" || revs[2].EditCount != 1 || !revs[2].Rewrite {
+		t.Fatalf("unexpected rewrite rev[2]: %+v", revs[2])
+	}
+}

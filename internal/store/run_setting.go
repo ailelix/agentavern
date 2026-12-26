@@ -76,6 +76,31 @@ func (s *Store) ListRunsForChat(ctx context.Context, chatID uint64) ([]model.Age
 	return runs, err
 }
 
+// RevisionRunsByMessages batch-loads completed polish and fix AgentRun records for msgIDs,
+// ordered by id ascending and keyed by message_id.
+func (s *Store) RevisionRunsByMessages(ctx context.Context, chatID uint64, msgIDs []uint64) (map[uint64][]model.AgentRun, error) {
+	out := make(map[uint64][]model.AgentRun)
+	if len(msgIDs) == 0 {
+		return out, nil
+	}
+	var runs []model.AgentRun
+	err := s.db.WithContext(ctx).
+		Where("chat_id = ? AND message_id IN ? AND kind IN ? AND status = ?",
+			chatID, msgIDs, []string{"polish", "fix"}, "done").
+		Order("id asc").
+		Find(&runs).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range runs {
+		if r.MessageID == nil {
+			continue
+		}
+		out[*r.MessageID] = append(out[*r.MessageID], r)
+	}
+	return out, nil
+}
+
 // LatestAgentRunByKind returns the most recent AgentRun with the given kind, or nil if none exists.
 func (s *Store) LatestAgentRunByKind(ctx context.Context, kind string) (*model.AgentRun, error) {
 	var run model.AgentRun
