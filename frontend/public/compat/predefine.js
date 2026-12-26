@@ -137,6 +137,9 @@
 		}
 
 		function handleChildFrame(frame) {
+			if (frame.hasAttribute('data-at-nested') && !frame.__atNested) {
+				return;
+			}
 			try {
 				var childDoc = frame.contentDocument;
 				var childWin = frame.contentWindow;
@@ -581,6 +584,7 @@
 		}
 
 		new MutationObserver(function (records) {
+			if (document.readyState === 'loading') return;
 			for (var r = 0; r < records.length; r++) {
 				var added = records[r].addedNodes;
 				for (var n = 0; n < added.length; n++) scan(added[n]);
