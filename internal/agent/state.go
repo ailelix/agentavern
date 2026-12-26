@@ -6,7 +6,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ailelix/AgenTavern/internal/macro"
 	"github.com/ailelix/AgenTavern/internal/model"
+	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
 )
 
@@ -110,14 +112,52 @@ func FormatStatePrompt(ws *WorkingState) string {
 
 // CombineStateRules combines any static schema root rule with currently enabled MVU rule lore entries.
 func CombineStateRules(ws *WorkingState, lore []model.LoreEntry) string {
-	var parts []string
+	return combineStateRules(ws, lore, nil)
+}
+
+// CombineStateRulesWithMacros combines any static schema root rule with currently enabled MVU
+// rule lore entries, expanding macros via eng without mutating the stored lore entries.
+// When eng is nil, rule text is returned without macro expansion.
+func CombineStateRulesWithMacros(ws *WorkingState, lore []model.LoreEntry, eng *macro.Engine) string {
+	return combineStateRules(ws, lore, eng)
+}
+
+func combineStateRules(ws *WorkingState, lore []model.LoreEntry, eng *macro.Engine) string {
+	var rawParts []string
+	var expandedParts []string
+	for _, e := range lore {
+		if e.MVURole != "rule" || !e.Enabled {
+			continue
+		}
+		text := model.RewriteMVURuleForPrompt(e.Content)
+		if text == "" {
+			continue
+		}
+		rawParts = append(rawParts, text)
+		if eng != nil {
+			text = strings.TrimSpace(eng.Eval(text, macro.EvalOptions{Source: prompt.LoreSource(e)}).Text)
+			if text == "" {
+				continue
+			}
+		}
+		expandedParts = append(expandedParts, text)
+	}
+	rawLive := strings.TrimSpace(strings.Join(rawParts, "\n\n"))
+	liveRules := strings.TrimSpace(strings.Join(expandedParts, "\n\n"))
+
 	var schemaRule string
 	if ws != nil && ws.Schema.Root != nil {
 		schemaRule = strings.TrimSpace(ws.Schema.Root.Rule)
 	}
-	liveRules := strings.TrimSpace(model.CollectActiveMVURules(lore))
-	if schemaRule != "" && (liveRules == "" || !strings.Contains(liveRules, schemaRule)) {
-		parts = append(parts, schemaRule)
+	var parts []string
+	if schemaRule != "" && (rawLive == "" || (!strings.Contains(rawLive, schemaRule) && !strings.Contains(liveRules, schemaRule))) {
+		rule := schemaRule
+		if eng != nil {
+			rule = strings.TrimSpace(eng.Eval(schemaRule, macro.EvalOptions{Source: "state_schema"}).Text)
+		}
+		if rule != "" {
+			parts = append(parts, rule)
+		}
 	}
 	if liveRules != "" {
 		parts = append(parts, liveRules)
@@ -125,9 +165,9 @@ func CombineStateRules(ws *WorkingState, lore []model.LoreEntry) string {
 	return strings.Join(parts, "\n\n")
 }
 
-// FormatStatePromptWithLore builds the initial-state tail section injected at the start of ④,
-// dynamically projecting currently enabled MVU rule lore entries into 【状态更新规则】.
-func FormatStatePromptWithLore(ws *WorkingState, lore []model.LoreEntry) string {
+// FormatStatePromptWithRules builds the initial-state tail section injected at the start of ④
+// using pre-collected (and macro-expanded) rules so callers evaluate rule macros at most once.
+func FormatStatePromptWithRules(ws *WorkingState, rules string) string {
 	if !ws.HasState() {
 		return ""
 	}
@@ -137,9 +177,15 @@ func FormatStatePromptWithLore(ws *WorkingState, lore []model.LoreEntry) string 
 	}
 	var parts []string
 	parts = append(parts, "【当前状态】\n"+view)
-	if rule := CombineStateRules(ws, lore); rule != "" {
-		parts = append(parts, "【状态更新规则】\n"+rule)
+	if r := strings.TrimSpace(rules); r != "" {
+		parts = append(parts, "【状态更新规则】\n"+r)
 	}
 	parts = append(parts, "本轮如有状态变化，先调用 state_patch 再写正文")
 	return strings.Join(parts, "\n\n")
+}
+
+// FormatStatePromptWithLore builds the initial-state tail section injected at the start of ④,
+// dynamically projecting currently enabled MVU rule lore entries into 【状态更新规则】.
+func FormatStatePromptWithLore(ws *WorkingState, lore []model.LoreEntry) string {
+	return FormatStatePromptWithRules(ws, CombineStateRules(ws, lore))
 }

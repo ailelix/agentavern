@@ -992,3 +992,165 @@ func TestERAReplySkippedWhenStatePatched(t *testing.T) {
 		t.Fatalf("expected state_patch hp=77 (ERA skipped), got %+v err=%v (data=%s)", hp, err, snap.Data)
 	}
 }
+
+func TestMVURuleMacroExpansionAcrossCallers(t *testing.T) {
+	ctx := context.Background()
+
+	dsn := filepath.Join(t.TempDir(), "mvu_macros.db")
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := model.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	st := store.New(db)
+
+	prov := &model.Provider{
+		Name:    "MainProv",
+		Source:  model.SourceCustomOpenAIChat,
+		Secrets: model.ProviderSecrets{APIKey: "sk-main"},
+	}
+	if err := st.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
+	}
+	prof := &model.ModelProfile{Name: "Main", ProviderID: prov.ID, ModelID: "gpt-main", StateExtractorEnabled: true}
+	if err := st.CreateProfile(ctx, prof); err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingDefaultProfile, strconv.FormatUint(prof.ID, 10)); err != nil {
+		t.Fatalf("PutSetting: %v", err)
+	}
+
+	persona := &model.Persona{Name: "旅者", IsDefault: true}
+	if err := st.CreatePersona(ctx, persona); err != nil {
+		t.Fatalf("CreatePersona: %v", err)
+	}
+
+	rawRule := "规则：更新 {{user}}.金钱，参考 {{char}} 的商店。{{incvar::mvu_eval_count}}"
+	book := &model.Lorebook{Name: "MVU Book"}
+	ruleEntry := model.LoreEntry{
+		Title:    "[mvu_update]变量更新规则",
+		Content:  rawRule,
+		Enabled:  true,
+		Constant: true,
+		MVURole:  "rule",
+	}
+	if err := st.CreateLorebook(ctx, book, []model.LoreEntry{ruleEntry}); err != nil {
+		t.Fatalf("CreateLorebook: %v", err)
+	}
+	ch := &model.Character{
+		Name:       "赛琉弥斯",
+		LorebookID: &book.ID,
+		Report:     model.ImportReport{MVU: &model.MVUReport{Signals: []string{"lore_initvar_title"}}},
+	}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{
+		Character: ch,
+		StateTemplate: &model.StateTemplate{
+			Schema:  state.Schema{Root: &state.Node{Type: "object"}},
+			Initial: `{"旅者":{"金钱":100}}`,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	svc := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	chatObj, err := svc.CreateChat(ctx, ch.ID, &persona.ID, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	var turnTail, extractText, polishTail, compatTail string
+	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		ch := make(chan llm.Event, 4)
+		tail := lastUserTailText(req)
+		isExtract := false
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if strings.Contains(p.Text, "【本回合开始时状态】") {
+					isExtract = true
+					extractText = p.Text
+				}
+			}
+		}
+		if !isExtract {
+			switch {
+			case turnTail == "":
+				turnTail = tail
+			case polishTail == "":
+				polishTail = tail
+			default:
+				compatTail = tail
+			}
+		}
+		go func() {
+			defer close(ch)
+			ch <- llm.Event{Kind: llm.EventText, Step: 1, Text: "ok"}
+			ch <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: false}
+			ch <- llm.Event{Kind: llm.EventDone, Finish: "stop"}
+		}()
+		return ch, nil
+	}
+
+	// 1. Normal turn + 2. background state_extract.
+	evCh, err := svc.Send(ctx, chatObj.ID, "买苹果")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assistantMsg := drainDoneMessage(t, evCh)
+	_ = svc.WaitJobs(ctx, chatObj.ID)
+
+	checkExpanded := func(name, got string) {
+		t.Helper()
+		if !strings.Contains(got, "更新 旅者.金钱，参考 赛琉弥斯 的商店。") {
+			t.Errorf("%s: expected expanded {{user}}/{{char}}, got:\n%s", name, got)
+		}
+		if strings.Contains(got, "{{user}}") || strings.Contains(got, "{{char}}") {
+			t.Errorf("%s: unexpanded macro leaked:\n%s", name, got)
+		}
+		if strings.Contains(got, "{{setvar::") || strings.Contains(got, "{{addvar::") {
+			t.Errorf("%s: unexpanded var macro leaked:\n%s", name, got)
+		}
+	}
+	checkExpanded("normal turn", turnTail)
+	if extractText == "" {
+		t.Fatalf("expected state_extract job to run")
+	}
+	checkExpanded("state_extract", extractText)
+
+	// Side-effecting macro must have evaluated only once across normal turn + state_extract.
+	if !strings.Contains(turnTail, "商店。1") {
+		t.Errorf("normal turn: expected mvu_eval_count=1, got:\n%s", turnTail)
+	}
+	if !strings.Contains(extractText, "商店。1") {
+		t.Errorf("state_extract: expected reused mvu_eval_count=1 (not re-evaluated), got:\n%s", extractText)
+	}
+
+	// 3. Polish.
+	polCh, err := svc.Polish(ctx, assistantMsg.ID, "polish", "更流畅")
+	if err != nil {
+		t.Fatalf("Polish: %v", err)
+	}
+	_ = drainDoneMessage(t, polCh)
+	checkExpanded("polish", polishTail)
+
+	// 4. generate_compat.
+	if _, err := svc.Generate(ctx, chatObj.ID, GenerateRequest{Mode: "generate", UserInput: "继续"}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	checkExpanded("generate_compat", compatTail)
+
+	// Stored lore entry must never be mutated.
+	entries, err := st.ListLoreEntries(ctx, book.ID)
+	if err != nil {
+		t.Fatalf("ListLoreEntries: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Content != rawRule {
+		t.Fatalf("stored lore entry was mutated: %+v", entries)
+	}
+}

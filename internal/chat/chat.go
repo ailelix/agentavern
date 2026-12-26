@@ -905,6 +905,8 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 		}
 	}
 
+	stateRules := expandStateRules(ws, turnCtx.lore, turnCtx.char, turnCtx.persona, turnCtx.target.Model, branch, renderer)
+
 	sub = live.run(s, mu, cancel, func(out chan<- Event) {
 		agent.RunPolish(runCtx, agent.PolishInput{
 			Store:        s.store,
@@ -928,7 +930,7 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Instruction:  instruction,
 			Macros:       turnCtx.macros,
 			Model:        turnCtx.target.Model,
-			StateView:    agent.FormatStatePromptWithLore(ws, turnCtx.lore),
+			StateView:    agent.FormatStatePromptWithRules(ws, stateRules),
 			Render:       renderer.Render,
 			Renderer:     renderer,
 			Skills:       turnCtx.skills,
@@ -1232,6 +1234,33 @@ func (s *Service) resolveProfiles(ctx context.Context, ch *model.Chat) (main *re
 	return main, bg, nil
 }
 
+func expandStateRules(
+	ws *agent.WorkingState,
+	lore []model.LoreEntry,
+	ch *model.Character,
+	persona *model.Persona,
+	modelName string,
+	branch []model.Message,
+	renderer *ejs.Renderer,
+) string {
+	if !ws.HasState() {
+		return ""
+	}
+	st := prompt.StaticMacrosFrom(ch, persona, modelName)
+	eng := macro.New(prompt.MacroEnvFrom(st, branch, renderer))
+	rules := agent.CombineStateRulesWithMacros(ws, lore, eng)
+	if renderer != nil {
+		for _, w := range eng.VarWrites() {
+			if w.Deleted {
+				renderer.RecordMacroDelete(w.Scope, w.Key)
+			} else {
+				renderer.RecordMacroWrite(w.Scope, w.Key, w.Value)
+			}
+		}
+	}
+	return rules
+}
+
 func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live *liveRun, mu *sync.Mutex, tc *turnContext, parentMsgID uint64) (*Subscription, error) {
 	if err := s.resolvePendingMVU(ctx, tc, parentMsgID); err != nil {
 		s.log.Warn("resolve pending MVU failed", "chat_id", tc.chat.ID, "leaf_id", parentMsgID, "err", err)
@@ -1251,7 +1280,6 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 	if err != nil {
 		return nil, err
 	}
-	stateView := agent.FormatStatePromptWithLore(ws, tc.lore)
 
 	var initData *state.OrderedValue
 	if ws != nil && ws.HasState() {
@@ -1264,6 +1292,9 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Evaluate rule macros once per turn and reuse across StateView and background state_extract.
+	stateRules := expandStateRules(ws, tc.lore, tc.char, tc.persona, tc.target.Model, branch, renderer)
+	stateView := agent.FormatStatePromptWithRules(ws, stateRules)
 
 	var webTools agent.WebTools
 	if s.web != nil && s.webSearchEnabled(ctx) {
@@ -1370,7 +1401,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 					if bgTarget == nil {
 						bgTarget = tc.target
 					}
-					stateRules := agent.CombineStateRules(ws, tc.lore)
+					rulesCopy := stateRules
 					s.jobs.Submit(tc.chat.ID, "state_extract", func(jobCtx context.Context) error {
 						return agent.RunStateExtract(jobCtx, agent.ExtractInput{
 							Store:            s.store,
@@ -1382,7 +1413,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 							Target:           bgTarget,
 							SystemPrompt:     extPrompt,
 							InitialStateView: c.InitialStateView,
-							StateRules:       stateRules,
+							StateRules:       rulesCopy,
 							MainPatches:      c.MainPatches,
 							UserText:         c.UserText,
 							AssistantText:    string(c.AssistantMsg.Content),

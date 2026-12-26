@@ -670,7 +670,7 @@ func (s *Service) prepareGenerateModeRequest(
 		Branch:      buildBranch,
 		Memory:      buildMem,
 		UserProfile: tc.userProfile,
-		StateView:   agent.FormatStatePromptWithLore(ws, buildLore),
+		StateView:   agent.FormatStatePromptWithRules(ws, agent.CombineStateRulesWithMacros(ws, buildLore, macroEng)),
 		Model:       modelName,
 		Render:      renderer.Render,
 		Renderer:    renderer,
