@@ -205,6 +205,16 @@ describe('splitPipeline and parseStage', () => {
 		assert.equal(parsed.tokens[2].value, '100');
 		assert.equal(parsed.tokens[2].quoted, true);
 	});
+
+	it('keeps compact JSON values with spaces or pipes inside a single stage and token', () => {
+		assert.deepEqual(splitPipeline('/setvar key=x ["a|b"]'), ['/setvar key=x ["a|b"]']);
+		assert.deepEqual(splitPipeline('/ejs ctx={"name":"John Doe"} <%= name %>'), [
+			'/ejs ctx={"name":"John Doe"} <%= name %>'
+		]);
+		assert.deepEqual(splitPipeline('/xbgenraw stop=["a b","c"] go'), [
+			'/xbgenraw stop=["a b","c"] go'
+		]);
+	});
 });
 
 describe('executeSlashCommand', () => {
@@ -452,6 +462,38 @@ describe('executeSlashCommand', () => {
 		streams[3].finish('ok');
 		assert.equal(await stopJsonPromise, 'ok');
 		assert.deepEqual(calls[3].stop, ['\n', '###']);
+
+		// stop JSON array with space inside value and unquoted prompt
+		const stopSpacePromise = executeSlashCommand('/xbgenraw nonstream=true stop=["a b","c"] go', h.ctx);
+		streams[4].finish('ok2');
+		assert.equal(await stopSpacePromise, 'ok2');
+		assert.deepEqual(calls[4].stop, ['a b', 'c']);
+		assert.equal(calls[4].prompt, 'go');
+
+		// named-looking token after unnamed prompt text stays in prompt and does not set id
+		const trailingNamedPromise = executeSlashCommand('/xbgenraw nonstream=true 写一段 id=1', h.ctx);
+		streams[5].finish('ok3');
+		assert.equal(await trailingNamedPromise, 'ok3');
+		assert.equal(calls[5].id, undefined);
+		assert.equal(calls[5].prompt, '写一段 id=1');
+	});
+
+	it('preserves compact JSON with pipes in /setvar value', async () => {
+		const h = makeHarness();
+		await executeSlashCommand('/setvar key=x ["a|b"]', h.ctx);
+		assert.equal(h.chatVars.x, '["a|b"]');
+	});
+
+	it('stops collecting named args at the first unnamed token for var commands', async () => {
+		const h = makeHarness();
+		await executeSlashCommand('/setvar x key=foo', h.ctx);
+		assert.equal(h.chatVars.x, 'key=foo');
+		assert.equal('foo' in h.chatVars, false);
+
+		await executeSlashCommand('/setvar score 10', h.ctx);
+		await executeSlashCommand('/addvar score 5 scope=global', h.ctx);
+		assert.equal(h.chatVars.score, '105 scope=global');
+		assert.equal('score' in h.globalVars, false);
 	});
 
 	it('executes /ejs and /ejs-refresh and rethrows errors verbatim', async () => {
@@ -485,6 +527,14 @@ describe('executeSlashCommand', () => {
 		// Unquoted JSON ctx + block=false
 		const out2 = await executeSlashCommand('/ejs ctx={"flag":true} block=false <%= 1 + 2 %>', h.ctx);
 		assert.equal(out2, 'ejs:<%= 1 + 2 %>:{"ctx":{"flag":true},"block":false}');
+
+		// Unquoted JSON ctx with spaces inside string value
+		const out3 = await executeSlashCommand('/ejs ctx={"name":"John Doe"} <%= name %>', h.ctx);
+		assert.equal(out3, 'ejs:<%= name %>:{"ctx":{"name":"John Doe"}}');
+		assert.deepEqual(calls[2], {
+			code: '<%= name %>',
+			opts: { ctx: { name: 'John Doe' } }
+		});
 
 		// Invalid JSON ctx throws
 		await assert.rejects(

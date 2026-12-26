@@ -121,6 +121,9 @@ describe('world-book slash commands', () => {
 			disable: true,
 			order: 50
 		});
+
+		await run('/setentryfield file="My Town" uid=7 field=content 说明 uid=2');
+		assert.equal(entries[0].content, '说明 uid=2');
 	});
 });
 

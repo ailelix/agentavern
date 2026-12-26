@@ -218,6 +218,8 @@ interface ParsedToken {
 	raw: string;
 	value: string;
 	quoted: boolean;
+	/** True only when a single quote pair wraps the entire token. */
+	wholeQuoted: boolean;
 	key?: string;
 	val?: string;
 	/** Offset of the token in the stage body. */
@@ -296,13 +298,13 @@ const COMMAND_ALIASES: Record<string, string> = {
 };
 
 /**
- * A quote only delimits an argument at its start (`"…"` or `key="…"`) and when it is closed;
- * anything else is text, such as the apostrophe in `I'm`.
+ * A quote only delimits an argument at its start (`"…"`, `key="…"`, or after JSON punctuation
+ * `{ [ ( : ,`) and when it is closed; anything else is text, such as the apostrophe in `I'm`.
  */
 function opensQuote(s: string, i: number): boolean {
 	const ch = s[i];
 	if (ch !== '"' && ch !== "'") return false;
-	if (i > 0 && !/[\s=|]/.test(s[i - 1])) return false;
+	if (i > 0 && !/[\s=|{[(:,]/.test(s[i - 1])) return false;
 	for (let j = i + 1; j < s.length; j++) {
 		if (s[j] === '\\') j++;
 		else if (s[j] === ch) return true;
@@ -382,6 +384,8 @@ export function parseStage(stage: string): ParsedStage | null {
 		let value = '';
 		let raw = '';
 		let quoted = false;
+		let quoteStartsToken = false;
+		let wholeQuoted = false;
 		let key: string | undefined;
 		let val: string | undefined;
 		let eqSeenAt = -1;
@@ -404,6 +408,13 @@ export function parseStage(stage: string): ParsedStage | null {
 				raw += ch;
 				if (ch === quote) {
 					quote = null;
+					if (quoteStartsToken) {
+						quoteStartsToken = false;
+						const nextCh = body[i + 1];
+						if (nextCh === undefined || /\s/.test(nextCh)) {
+							wholeQuoted = true;
+						}
+					}
 				} else {
 					value += ch;
 				}
@@ -412,6 +423,7 @@ export function parseStage(stage: string): ParsedStage | null {
 			}
 
 			if (opensQuote(body, i)) {
+				if (raw === '') quoteStartsToken = true;
 				raw += ch;
 				quoted = true;
 				quote = ch as '"' | "'";
@@ -434,7 +446,7 @@ export function parseStage(stage: string): ParsedStage | null {
 			val = value.slice(eqSeenAt + 1);
 		}
 
-		tokens.push({ raw, value, quoted, key, val, start });
+		tokens.push({ raw, value, quoted, wholeQuoted, key, val, start });
 	}
 
 	return { command: COMMAND_ALIASES[command] ?? command, body, tokens, hasPipeMacro };
@@ -673,12 +685,14 @@ function extractArgs(stage: ParsedStage, pipe: string, ctx: SlashExecContext) {
 	const named: Record<string, string> = {};
 	const rawNamed: Record<string, string> = {};
 	const positional: string[] = [];
+	let seenUnnamed = false;
 
 	for (const tok of stage.tokens) {
-		if (tok.key && allowedNamed.has(tok.key) && tok.val !== undefined) {
+		if (!seenUnnamed && tok.key && allowedNamed.has(tok.key) && tok.val !== undefined) {
 			named[tok.key] = expandMacros(tok.val, pipe, ctx);
 			rawNamed[tok.key] = expandMacros(tok.raw.slice(tok.key.length + 1), pipe, ctx);
 		} else {
+			seenUnnamed = true;
 			positional.push(expandMacros(tok.value, pipe, ctx));
 		}
 	}
@@ -686,18 +700,33 @@ function extractArgs(stage: ParsedStage, pipe: string, ctx: SlashExecContext) {
 	return { named, rawNamed, positional };
 }
 
+function firstUnnamedIndex(stage: ParsedStage): number {
+	const allowed = KNOWN_NAMED_KEYS[stage.command] ?? new Set<string>();
+	return stage.tokens.findIndex((tok) => !(tok.key && allowed.has(tok.key) && tok.val !== undefined));
+}
+
+function textFromToken(
+	stage: ParsedStage,
+	idx: number,
+	pipe: string,
+	ctx: SlashExecContext
+): string | undefined {
+	const first = stage.tokens[idx];
+	if (!first) return undefined;
+	let text = stage.body.slice(first.start).trim();
+	if (first.wholeQuoted && first.raw === text) return expandMacros(first.value, pipe, ctx);
+	text = text.replace(/\\([\s\S])/g, (_m, ch: string) => unescapeChar(ch));
+	return expandMacros(text, pipe, ctx);
+}
+
 /**
  * The unnamed text of a stage exactly as written (line breaks, spacing, inner quotes, `a=b`),
  * starting after the leading named arguments. Quotes around the whole text are dropped.
  */
 function unnamedText(stage: ParsedStage, pipe: string, ctx: SlashExecContext): string | undefined {
-	const allowed = KNOWN_NAMED_KEYS[stage.command] ?? new Set<string>();
-	const first = stage.tokens.find((tok) => !(tok.key && allowed.has(tok.key)));
-	if (!first) return undefined;
-	let text = stage.body.slice(first.start).trim();
-	if (first.quoted && first.raw === text) return expandMacros(first.value, pipe, ctx);
-	text = text.replace(/\\([\s\S])/g, (_m, ch: string) => unescapeChar(ch));
-	return expandMacros(text, pipe, ctx);
+	const idx = firstUnnamedIndex(stage);
+	if (idx === -1) return undefined;
+	return textFromToken(stage, idx, pipe, ctx);
 }
 
 const WI_LIST_FIELDS = new Set(['key', 'keysecondary', 'triggers']);
@@ -832,6 +861,14 @@ export async function executeSlashCommand(
 			return stage.hasPipeMacro ? '' : pipe;
 		};
 
+		const varArgValue = (hasNamedKey: boolean, pipeFallbackOnMacro: boolean): string => {
+			const idx = firstUnnamedIndex(stage);
+			const text =
+				idx === -1 ? undefined : textFromToken(stage, hasNamedKey ? idx : idx + 1, pipe, ctx);
+			if (text !== undefined) return text;
+			return pipeFallbackOnMacro || !stage.hasPipeMacro ? pipe : '';
+		};
+
 		switch (stage.command) {
 			case 'setvar':
 			case 'setglobalvar': {
@@ -839,17 +876,7 @@ export async function executeSlashCommand(
 					stage.command === 'setglobalvar' || named.scope === 'global' ? 'global' : 'chat';
 				const name = named.key ?? positional[0] ?? '';
 				if (!name) break;
-				const rawVal = named.key
-					? positional.length > 0
-						? positional.join(' ')
-						: !stage.hasPipeMacro
-							? pipe
-							: ''
-					: positional.length > 1
-						? positional.slice(1).join(' ')
-						: !stage.hasPipeMacro
-							? pipe
-							: '';
+				const rawVal = varArgValue(Boolean(named.key), false);
 				const val = castSetVarValue(rawVal, named.as);
 				ctx.setVar(scope, name, val);
 				pipe = stringifyVar(val);
@@ -874,13 +901,7 @@ export async function executeSlashCommand(
 				const scope: 'chat' | 'global' = named.scope === 'global' ? 'global' : 'chat';
 				const name = named.key ?? positional[0] ?? '';
 				if (!name) break;
-				const delta = named.key
-					? positional.length > 0
-						? positional.join(' ')
-						: pipe
-					: positional.length > 1
-						? positional.slice(1).join(' ')
-						: pipe;
+				const delta = varArgValue(Boolean(named.key), true);
 				const next = addValues(ctx.getVar(scope, name), delta);
 				ctx.setVar(scope, name, next);
 				pipe = stringifyVar(next);
@@ -1078,17 +1099,7 @@ export async function executeSlashCommand(
 			case 'xbsetvar': {
 				const path = named.key ?? positional[0] ?? '';
 				if (!path) break;
-				const rawVal = named.key
-					? positional.length > 0
-						? positional.join(' ')
-						: !stage.hasPipeMacro
-							? pipe
-							: ''
-					: positional.length > 1
-						? positional.slice(1).join(' ')
-						: !stage.hasPipeMacro
-							? pipe
-							: '';
+				const rawVal = varArgValue(Boolean(named.key), false);
 				const parsed = parseXbValue(rawVal);
 				writeChatVarPath(ctx, path, parsed);
 				pipe = stringifyVar(parsed);
@@ -1102,13 +1113,7 @@ export async function executeSlashCommand(
 			case 'xbaddvar': {
 				const path = named.key ?? positional[0] ?? '';
 				if (!path) break;
-				const delta = named.key
-					? positional.length > 0
-						? positional.join(' ')
-						: pipe
-					: positional.length > 1
-						? positional.slice(1).join(' ')
-						: pipe;
+				const delta = varArgValue(Boolean(named.key), true);
 				const next = addValues(readChatVarPath(ctx, path), delta);
 				writeChatVarPath(ctx, path, next);
 				pipe = stringifyVar(next);
@@ -1124,17 +1129,7 @@ export async function executeSlashCommand(
 			case 'xbpushvar': {
 				const path = named.key ?? positional[0] ?? '';
 				if (!path) break;
-				const rawVal = named.key
-					? positional.length > 0
-						? positional.join(' ')
-						: !stage.hasPipeMacro
-							? pipe
-							: ''
-					: positional.length > 1
-						? positional.slice(1).join(' ')
-						: !stage.hasPipeMacro
-							? pipe
-							: '';
+				const rawVal = varArgValue(Boolean(named.key), false);
 				const current = readChatVarPath(ctx, path);
 				const next = Array.isArray(current) ? [...current] : current == null ? [] : [current];
 				next.push(parseXbValue(rawVal));
