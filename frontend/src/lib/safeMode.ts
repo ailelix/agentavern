@@ -8,7 +8,6 @@ const MARK_BEFORE = 'data-at-sm-before';
 const MARK_AFTER = 'data-at-sm-after';
 const MARK_XFRAME = 'data-at-sm-xframe';
 const SKIP_ATTR = 'data-at-sm-skip';
-const PROBE_ATTR = 'data-at-sm-probe';
 const PENDING_ATTR = 'data-at-sm-pending';
 
 export const SHADOW_SAFE_MODE_CSS = `
@@ -128,71 +127,108 @@ export function observeSafeModeScope(
 		styleEl = null;
 	};
 
-	const scanElement = (el: Element) => {
+	const crossOrigin = (frame: HTMLIFrameElement): boolean => {
+		try {
+			return !frame.contentDocument;
+		} catch {
+			return true;
+		}
+	};
+
+	/** Re-marks `els`. Old marks come off first, so computed styles show the element's own background. */
+	const markElements = (els: Iterable<Element>) => {
 		if (!win) return;
-		if (el.hasAttribute(SKIP_ATTR)) {
+		const list: Element[] = [];
+		for (const el of els) {
+			if (el.tagName === 'IFRAME') {
+				setMark(el, MARK_XFRAME, crossOrigin(el as HTMLIFrameElement));
+				continue;
+			}
 			setMark(el, MARK_BG, false);
 			setMark(el, MARK_BEFORE, false);
 			setMark(el, MARK_AFTER, false);
-			return;
+			if (!el.hasAttribute(SKIP_ATTR)) list.push(el);
 		}
-		if (el.tagName === 'IFRAME') {
-			const frame = el as HTMLIFrameElement;
-			try {
-				const d = frame.contentDocument;
-				if (!d) {
-					setMark(frame, MARK_XFRAME, true);
-				} else {
-					setMark(frame, MARK_XFRAME, false);
-				}
-			} catch {
-				setMark(frame, MARK_XFRAME, true);
-			}
-			return;
-		}
-		const cs = win.getComputedStyle(el);
-		setMark(el, MARK_BG, URL_BG_RE.test(cs.backgroundImage));
-		const cb = win.getComputedStyle(el, '::before');
-		setMark(el, MARK_BEFORE, cb.content !== 'none' && URL_BG_RE.test(cb.backgroundImage));
-		const ca = win.getComputedStyle(el, '::after');
-		setMark(el, MARK_AFTER, ca.content !== 'none' && URL_BG_RE.test(ca.backgroundImage));
+		const found = list.map((el) => {
+			const before = win.getComputedStyle(el, '::before');
+			const after = win.getComputedStyle(el, '::after');
+			return [
+				URL_BG_RE.test(win.getComputedStyle(el).backgroundImage),
+				before.content !== 'none' && URL_BG_RE.test(before.backgroundImage),
+				after.content !== 'none' && URL_BG_RE.test(after.backgroundImage)
+			];
+		});
+		found.forEach(([bg, before, after], i) => {
+			if (bg) setMark(list[i], MARK_BG, true);
+			if (before) setMark(list[i], MARK_BEFORE, true);
+			if (after) setMark(list[i], MARK_AFTER, true);
+		});
 	};
+
+	// Subtrees changed since the last scan; null means everything. Keeps typing and streaming cheap.
+	let dirty: Set<Element> | null = new Set();
 
 	const runScan = () => {
 		rafId = 0;
+		const roots = dirty;
+		dirty = new Set();
 		if (!win || !isSafeModeOn()) return;
-		const docEl = isDoc ? target.documentElement : null;
-		const prevDisabled = styleEl ? styleEl.disabled : false;
-		if (docEl) docEl.setAttribute(PROBE_ATTR, '1');
-		if (styleEl) styleEl.disabled = true;
-		try {
-			if (!isDoc && rootEl instanceof Element) scanElement(rootEl);
-			const container: ParentNode | null = isDoc ? target.body ?? target.documentElement : target;
-			if (container) {
-				const nodes = container.querySelectorAll('*');
-				for (let i = 0; i < nodes.length; i++) {
-					scanElement(nodes[i]);
-				}
+		if (isDoc) target.documentElement.removeAttribute(PENDING_ATTR);
+		const els = new Set<Element>();
+		const add = (root: ParentNode) => {
+			if (root instanceof Element) els.add(root);
+			for (const el of root.querySelectorAll('*')) els.add(el);
+		};
+		if (roots === null) {
+			add(isDoc ? (target.body ?? target.documentElement) : target);
+		} else {
+			for (const root of roots) if (root.isConnected) add(root);
+		}
+		markElements(els);
+	};
+
+	const scanAll = () => {
+		dirty = null;
+		runScan();
+	};
+
+	const collectDirty = (records: MutationRecord[]) => {
+		for (const r of records) {
+			if (dirty === null) return;
+			if (r.type === 'attributes') {
+				// A class can also restyle siblings, so rescan from the parent.
+				const el = r.target as Element;
+				dirty.add(r.attributeName === 'class' ? (el.parentElement ?? el) : el);
+				continue;
 			}
-		} finally {
-			if (styleEl) styleEl.disabled = prevDisabled;
-			if (docEl) {
-				docEl.removeAttribute(PROBE_ATTR);
-				docEl.removeAttribute(PENDING_ATTR);
+			for (const node of r.addedNodes) {
+				if (!(node instanceof Element) || node === styleEl) continue;
+				if (node.matches('style, link') || node.querySelector('style, link')) dirty = null;
+				else dirty.add(node);
+				if (dirty === null) return;
 			}
 		}
 	};
 
 	const scheduleScan = () => {
 		if (!win || rafId || !isSafeModeOn()) return;
+		if (dirty !== null && dirty.size === 0) return;
 		rafId = win.requestAnimationFrame(runScan);
+	};
+
+	// A stylesheet finishing its download restyles the page without any DOM mutation.
+	const onLoad = (e: Event) => {
+		if (!(e.target instanceof HTMLLinkElement)) return;
+		dirty = null;
+		scheduleScan();
 	};
 
 	const startObserver = () => {
 		if (observer || typeof MutationObserver === 'undefined') return;
 		const observeTarget = isDoc ? target.documentElement : target;
 		if (!observeTarget) return;
-		observer = new MutationObserver(() => {
+		observer = new MutationObserver((records) => {
+			collectDirty(records);
 			scheduleScan();
 		});
 		observer.observe(observeTarget, {
@@ -201,12 +237,14 @@ export function observeSafeModeScope(
 			attributes: true,
 			attributeFilter: ['class', 'style']
 		});
+		target.addEventListener('load', onLoad, true);
 	};
 
 	const stopObserver = () => {
 		if (observer) {
 			observer.disconnect();
 			observer = null;
+			target.removeEventListener('load', onLoad, true);
 		}
 		if (rafId && win) {
 			win.cancelAnimationFrame(rafId);
@@ -220,7 +258,7 @@ export function observeSafeModeScope(
 			if (isDoc && target.readyState === 'loading') {
 				target.documentElement.setAttribute(PENDING_ATTR, '1');
 			} else {
-				runScan();
+				scanAll();
 			}
 			startObserver();
 		} else {
@@ -229,14 +267,13 @@ export function observeSafeModeScope(
 			clearMarks(target);
 			if (isDoc) {
 				target.documentElement.removeAttribute(PENDING_ATTR);
-				target.documentElement.removeAttribute(PROBE_ATTR);
 			}
 		}
 	};
 
 	const onEvent = () => sync();
 	const onReady = () => {
-		if (isSafeModeOn()) runScan();
+		if (isSafeModeOn()) scanAll();
 	};
 	if (typeof window !== 'undefined') {
 		window.addEventListener(SAFE_MODE_EVENT, onEvent);
@@ -251,7 +288,7 @@ export function observeSafeModeScope(
 		rescan: () => {
 			if (isSafeModeOn()) {
 				ensureStyle();
-				runScan();
+				scanAll();
 			}
 		},
 		destroy: () => {

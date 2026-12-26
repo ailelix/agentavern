@@ -23,7 +23,7 @@ const (
 	polishMaxSteps       = 12
 	defaultPolishInst    = "请润色上面这条回复的文笔、节奏和细节描写，保持原本人设、事实与剧情走向不变"
 	fixInstPrefix        = "请按下面的修改意见修改上面这条回复，只改需要改的部分，其余内容保持不变"
-	draftToolsHint       = "局部修改请用 edit_draft 逐处替换，改完调用 commit_draft；如果需要大段重写，不要调用工具，直接输出完整的新正文，它会整体替换原文；需要核对设定或历史时可以用查资料工具，不需要时不必调用"
+	draftToolsHint       = "局部修改请用 edit_draft 逐处替换，改完调用 commit_draft；如果需要大段重写，不要用 edit_draft 和 commit_draft，直接输出完整的新正文，它会整体替换原文；需要核对设定或历史时可以用查资料工具，不需要时不必调用"
 	fixStateWriteHint    = "当前状态已经包含这条回复造成的变化，只有修改意见涉及状态时才用 state_patch 补差额，不要重复应用"
 	fixStateReadOnlyHint = "这是旧楼层，当前只能用 state_get 查看状态，不能修改状态"
 )

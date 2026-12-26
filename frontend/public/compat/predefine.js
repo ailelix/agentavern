@@ -55,8 +55,6 @@
 		}
 	}
 
-	var attachedSafeModeDocs = [];
-
 	function attachSafeModeToDoc(doc, win) {
 		if (!doc || !win || doc.__atSafeModeAttached) return;
 		doc.__atSafeModeAttached = true;
@@ -65,6 +63,9 @@
 		var pendingEl = null;
 		var observer = null;
 		var rafId = 0;
+		var timerId = 0;
+		var lastScanEnd = 0;
+		var lastScanCost = 0;
 		var isTopListener = true;
 
 		function ensureStyle() {
@@ -108,32 +109,36 @@
 			rafId = 0;
 			if (!readTopSafeMode()) return;
 			ensureStyle();
-			var prevDisabled = styleEl ? styleEl.disabled : false;
-			var prevPendingDisabled = pendingEl ? pendingEl.disabled : false;
-			if (styleEl) styleEl.disabled = true;
-			if (pendingEl) pendingEl.disabled = true;
+			var started = Date.now();
 			try {
+				// Old marks come off first, so computed styles show each element's own background.
+				clearSmMarks(doc);
 				var root = doc.documentElement;
 				var nodes = root ? root.getElementsByTagName('*') : [];
+				var found = [];
 				for (var i = 0; i < nodes.length; i++) {
 					var el = nodes[i];
 					if (el.tagName === 'IFRAME') {
 						handleChildFrame(el);
 						continue;
 					}
-					var cs = win.getComputedStyle(el);
-					setSmMark(el, SM_BG, SM_URL_RE.test(cs.backgroundImage));
-					var cb = win.getComputedStyle(el, '::before');
-					setSmMark(el, SM_BEFORE, cb.content !== 'none' && SM_URL_RE.test(cb.backgroundImage));
-					var ca = win.getComputedStyle(el, '::after');
-					setSmMark(el, SM_AFTER, ca.content !== 'none' && SM_URL_RE.test(ca.backgroundImage));
+					if (hasUrlBackground(el)) found.push([el, SM_BG]);
+					if (hasUrlBackground(el, '::before')) found.push([el, SM_BEFORE]);
+					if (hasUrlBackground(el, '::after')) found.push([el, SM_AFTER]);
 				}
+				for (var j = 0; j < found.length; j++) setSmMark(found[j][0], found[j][1], true);
 			} catch (_) {
 			} finally {
-				if (styleEl) styleEl.disabled = prevDisabled;
-				if (pendingEl) pendingEl.disabled = prevPendingDisabled;
 				removePending();
+				lastScanEnd = Date.now();
+				lastScanCost = lastScanEnd - started;
 			}
+		}
+
+		function hasUrlBackground(el, pseudo) {
+			var cs = win.getComputedStyle(el, pseudo || null);
+			if (pseudo && cs.content === 'none') return false;
+			return SM_URL_RE.test(cs.backgroundImage);
 		}
 
 		function handleChildFrame(frame) {
@@ -172,8 +177,22 @@
 		}
 
 		function schedule() {
-			if (rafId || !readTopSafeMode()) return;
-			rafId = win.requestAnimationFrame(scan);
+			if (rafId || timerId || !readTopSafeMode()) return;
+			// Cards that animate inline styles mutate every frame: keep big rescans to ~10% of the time.
+			var wait = lastScanCost > 4 ? lastScanEnd + lastScanCost * 10 - Date.now() : 0;
+			if (wait <= 0) {
+				rafId = win.requestAnimationFrame(scan);
+				return;
+			}
+			timerId = win.setTimeout(function () {
+				timerId = 0;
+				if (!rafId) rafId = win.requestAnimationFrame(scan);
+			}, wait);
+		}
+
+		// A stylesheet finishing its download restyles the card without any DOM mutation.
+		function onAssetLoad(e) {
+			if (e.target && e.target.tagName === 'LINK') schedule();
 		}
 
 		function startObserver() {
@@ -187,12 +206,18 @@
 				attributes: true,
 				attributeFilter: ['class', 'style']
 			});
+			doc.addEventListener('load', onAssetLoad, true);
 		}
 
 		function stopObserver() {
 			if (observer) {
 				observer.disconnect();
 				observer = null;
+				doc.removeEventListener('load', onAssetLoad, true);
+			}
+			if (timerId) {
+				win.clearTimeout(timerId);
+				timerId = 0;
 			}
 			if (rafId) {
 				win.cancelAnimationFrame(rafId);
@@ -233,7 +258,6 @@
 			doc.removeEventListener('DOMContentLoaded', onReady);
 		}
 
-		attachedSafeModeDocs.push(sync);
 		if (doc.readyState === 'loading') {
 			doc.addEventListener('DOMContentLoaded', onReady, { once: true });
 		}

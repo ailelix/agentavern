@@ -586,6 +586,11 @@
 		object-fit: cover;
 	}
 
+	/* The full-size blur would fade a 22px avatar out completely. */
+	:global(:root[data-safe-mode]) .avatar img {
+		filter: blur(5px) !important;
+	}
+
 	.speaker {
 		font-size: 13.5px;
 		font-weight: 600;

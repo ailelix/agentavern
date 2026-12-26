@@ -189,15 +189,15 @@ textarea {
 	filter: blur(16px) !important;
 }
 
-:root[data-safe-mode]:not([data-at-sm-probe]) [data-at-sm-bg='1'] {
+:root[data-safe-mode] [data-at-sm-bg='1'] {
 	background-image: none !important;
 }
 
-:root[data-safe-mode]:not([data-at-sm-probe]) [data-at-sm-before='1']::before {
+:root[data-safe-mode] [data-at-sm-before='1']::before {
 	background-image: none !important;
 }
 
-:root[data-safe-mode]:not([data-at-sm-probe]) [data-at-sm-after='1']::after {
+:root[data-safe-mode] [data-at-sm-after='1']::after {
 	background-image: none !important;
 }
 

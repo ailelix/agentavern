@@ -96,20 +96,14 @@ export function shadowHtml(node: HTMLElement, html: string) {
 }
 
 export function lightHtml(node: HTMLElement, html: string) {
-	const sm = observeSafeModeScope(node);
 	let lastHtml = html;
 	node.innerHTML = html;
-	sm.rescan();
 
 	return {
 		update(nextHtml: string) {
 			if (nextHtml === lastHtml) return;
 			lastHtml = nextHtml;
 			node.innerHTML = nextHtml;
-			sm.rescan();
-		},
-		destroy() {
-			sm.destroy();
 		}
 	};
 }
