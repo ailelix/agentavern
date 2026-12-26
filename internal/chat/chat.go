@@ -122,6 +122,13 @@ func (s *Service) webSearchEnabled(ctx context.Context) bool {
 	return strings.TrimSpace(val) == "1"
 }
 
+func (s *Service) activeWebTools(ctx context.Context) agent.WebTools {
+	if s.web != nil && s.webSearchEnabled(ctx) {
+		return s.web
+	}
+	return nil
+}
+
 // Jobs returns the background job queue used by the service.
 func (s *Service) Jobs() *jobs.Queue {
 	return s.jobs
@@ -906,34 +913,39 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 	}
 
 	stateRules := expandStateRules(ws, turnCtx.lore, turnCtx.char, turnCtx.persona, turnCtx.target.Model, branch, renderer)
+	canPatchState := turnCtx.chat.CurrentLeafID != nil && *turnCtx.chat.CurrentLeafID == targetMsg.ID
+	webTools := s.activeWebTools(runCtx)
 
 	sub = live.run(s, mu, cancel, func(out chan<- Event) {
 		agent.RunPolish(runCtx, agent.PolishInput{
-			Store:        s.store,
-			Log:          s.log,
-			RunFn:        s.resolveRunFunc(),
-			BuildFn:      s.resolveBuildFunc(),
-			Chat:         turnCtx.chat,
-			Character:    turnCtx.char,
-			Persona:      turnCtx.persona,
-			Preset:       turnCtx.preset,
-			Lore:         turnCtx.lore,
-			Lorebooks:    turnCtx.lorebooks,
-			Regex:        turnCtx.regexes,
-			Branch:       branch,
-			PromptBranch: rawWindow,
-			Memory:       activeMem,
-			UserProfile:  turnCtx.userProfile,
-			Target:       turnCtx.target,
-			TargetMsg:    targetMsg,
-			Mode:         mode,
-			Instruction:  instruction,
-			Macros:       turnCtx.macros,
-			Model:        turnCtx.target.Model,
-			StateView:    agent.FormatStatePromptWithRules(ws, stateRules),
-			Render:       renderer.Render,
-			Renderer:     renderer,
-			Skills:       turnCtx.skills,
+			Store:         s.store,
+			Log:           s.log,
+			RunFn:         s.resolveRunFunc(),
+			BuildFn:       s.resolveBuildFunc(),
+			Chat:          turnCtx.chat,
+			Character:     turnCtx.char,
+			Persona:       turnCtx.persona,
+			Preset:        turnCtx.preset,
+			Lore:          turnCtx.lore,
+			Lorebooks:     turnCtx.lorebooks,
+			Regex:         turnCtx.regexes,
+			Branch:        branch,
+			PromptBranch:  rawWindow,
+			Memory:        activeMem,
+			UserProfile:   turnCtx.userProfile,
+			Target:        turnCtx.target,
+			TargetMsg:     targetMsg,
+			Mode:          mode,
+			Instruction:   instruction,
+			Macros:        turnCtx.macros,
+			Model:         turnCtx.target.Model,
+			State:         ws,
+			CanPatchState: canPatchState,
+			StateView:     agent.FormatStatePromptWithRules(ws, stateRules),
+			Web:           webTools,
+			Render:        renderer.Render,
+			Renderer:      renderer,
+			Skills:        turnCtx.skills,
 		}, func(ev agent.Event) {
 			forwardAgentEvent(runCtx, out, ev)
 		})
@@ -1296,10 +1308,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 	stateRules := expandStateRules(ws, tc.lore, tc.char, tc.persona, tc.target.Model, branch, renderer)
 	stateView := agent.FormatStatePromptWithRules(ws, stateRules)
 
-	var webTools agent.WebTools
-	if s.web != nil && s.webSearchEnabled(ctx) {
-		webTools = s.web
-	}
+	webTools := s.activeWebTools(ctx)
 
 	sub := live.run(s, mu, cancel, func(out chan<- Event) {
 		agent.RunTurn(ctx, agent.TurnInput{

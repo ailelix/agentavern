@@ -59,6 +59,47 @@ func (s *Store) GetSnapshot(ctx context.Context, messageID uint64) (*model.State
 	return &snap, nil
 }
 
+// CommitRevision updates msg content, optionally creates a new StateSnapshot and points msg to it,
+// and optionally upserts the chat's StateSchema, all in one transaction.
+// Returns the new snapshot ID when snapData is non-nil, otherwise nil.
+func (s *Store) CommitRevision(ctx context.Context, msg *model.Message, content model.LongText, snapData []byte, schema *model.StateSchema) (*uint64, error) {
+	var newSnapID *uint64
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		updates := map[string]any{
+			"content": content,
+		}
+		if snapData != nil {
+			snap := model.StateSnapshot{
+				ChatID:    msg.ChatID,
+				MessageID: msg.ID,
+				Data:      model.LongText(snapData),
+			}
+			if err := tx.Create(&snap).Error; err != nil {
+				return err
+			}
+			id := snap.ID
+			newSnapID = &id
+			updates["state_snapshot_id"] = id
+		}
+		if err := tx.Model(&model.Message{}).Where("id = ?", msg.ID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if schema != nil {
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "chat_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"schema", "updated_at"}),
+			}).Create(schema).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return newSnapID, nil
+}
+
 // GetSnapshotByID loads a StateSnapshot by its primary key ID.
 func (s *Store) GetSnapshotByID(ctx context.Context, id uint64) (*model.StateSnapshot, error) {
 	var snap model.StateSnapshot

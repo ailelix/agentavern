@@ -1154,3 +1154,75 @@ func TestMVURuleMacroExpansionAcrossCallers(t *testing.T) {
 		t.Fatalf("stored lore entry was mutated: %+v", entries)
 	}
 }
+
+func TestFixOlderFloorCannotPatchState(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := setupChatTest(t)
+
+	ch := &model.Character{Name: "StateFixChar", FirstMes: "Hello"}
+	if err := st.CreateCharacterGraph(ctx, &store.CharacterGraph{
+		Character: ch,
+		StateTemplate: &model.StateTemplate{
+			Schema: state.Schema{
+				Root: &state.Node{
+					Type: "object",
+					Properties: map[string]*state.Node{
+						"好感度": {Type: "number", Described: true, Description: "favor"},
+					},
+				},
+			},
+			Initial: `{"好感度":[10,"favor"]}`,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+
+	chatObj, err := svc.CreateChat(ctx, ch.ID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	u1 := &model.Message{ChatID: chatObj.ID, ParentID: chatObj.CurrentLeafID, Role: "user", Content: "hi", Status: "committed"}
+	_ = st.AppendMessage(ctx, u1)
+	a1 := &model.Message{ChatID: chatObj.ID, ParentID: &u1.ID, Role: "assistant", Content: "older reply", Status: "committed"}
+	_ = st.AppendMessage(ctx, a1)
+	u2 := &model.Message{ChatID: chatObj.ID, ParentID: &a1.ID, Role: "user", Content: "next", Status: "committed"}
+	_ = st.AppendMessage(ctx, u2)
+	a2 := &model.Message{ChatID: chatObj.ID, ParentID: &u2.ID, Role: "assistant", Content: "latest reply", Status: "committed"}
+	_ = st.AppendMessage(ctx, a2)
+
+	var seenTools []string
+	svc.run = func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		seenTools = nil
+		for _, tl := range tools {
+			seenTools = append(seenTools, tl.Name)
+		}
+		out := make(chan llm.Event, 2)
+		go func() {
+			defer close(out)
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	sub, err := svc.Polish(ctx, a1.ID, "fix", "修改旧楼层")
+	if err != nil {
+		t.Fatalf("Polish older floor: %v", err)
+	}
+	_ = drainDoneMessage(t, sub)
+
+	var hasGet, hasPatch bool
+	for _, name := range seenTools {
+		if name == "state_get" {
+			hasGet = true
+		}
+		if name == "state_patch" {
+			hasPatch = true
+		}
+	}
+	if !hasGet {
+		t.Fatalf("expected state_get for older floor fix, got tools %v", seenTools)
+	}
+	if hasPatch {
+		t.Fatalf("expected no state_patch for older floor fix, got tools %v", seenTools)
+	}
+}

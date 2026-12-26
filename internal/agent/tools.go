@@ -113,13 +113,26 @@ func (tb *Toolbox) ReviewTools() []llm.Tool {
 	}
 }
 
-// DraftTools returns the three draft-manipulation tools used by /polish and /fix.
-func (tb *Toolbox) DraftTools() []llm.Tool {
-	return []llm.Tool{
-		tb.readDraftTool(),
-		tb.editDraftTool(),
-		tb.commitDraftTool(),
+// PolishTools returns the draft, lookup, and optional web tools used by /polish.
+func (tb *Toolbox) PolishTools() []llm.Tool {
+	tools := tb.ReviewTools()
+	if tb.Web != nil {
+		tools = append(tools, tb.wikiSearchTool(), tb.webSearchTool(), tb.webFetchTool())
 	}
+	return tools
+}
+
+// FixTools returns the tools used by /fix: PolishTools plus state_get (when state is enabled)
+// and state_patch (when state is enabled and canPatchState is true).
+func (tb *Toolbox) FixTools(canPatchState bool) []llm.Tool {
+	tools := tb.PolishTools()
+	if tb.State != nil && tb.State.HasState() {
+		tools = append(tools, tb.stateGetTool())
+		if canPatchState {
+			tools = append(tools, tb.statePatchTool())
+		}
+	}
+	return tools
 }
 
 func (tb *Toolbox) loreSearchTool() llm.Tool {

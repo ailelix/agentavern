@@ -17,6 +17,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
+	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
@@ -985,5 +986,351 @@ func TestLiveToolCallEventUsesReadableLoreSummary(t *testing.T) {
 	want := "测试世界书 · " + targetLore.Title
 	if gotSummary != want {
 		t.Fatalf("live tool_call summary = %q, want %q", gotSummary, want)
+	}
+}
+
+func toolNames(tools []llm.Tool) map[string]bool {
+	out := make(map[string]bool, len(tools))
+	for _, tl := range tools {
+		out[tl.Name] = true
+	}
+	return out
+}
+
+func TestPolishToolSets(t *testing.T) {
+	schema := state.Schema{
+		Root: &state.Node{
+			Type: "object",
+			Properties: map[string]*state.Node{
+				"hp": {Type: "number"},
+			},
+		},
+	}
+	data, _ := state.ParseJSON([]byte(`{"hp":10}`))
+	ws := NewWorkingState(data, schema, nil)
+
+	assertExact := func(label string, tools []llm.Tool, want []string) {
+		t.Helper()
+		got := toolNames(tools)
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %d tools %v, want %d %v", label, len(got), got, len(want), want)
+		}
+		for _, w := range want {
+			if !got[w] {
+				t.Fatalf("%s: missing tool %q (got %v)", label, w, got)
+			}
+		}
+	}
+
+	base := []string{"read_draft", "edit_draft", "commit_draft", "history_search", "history_read", "lore_search", "lore_read"}
+	withWeb := append(append([]string{}, base...), "wiki_search", "web_search", "web_fetch")
+
+	tbNoWeb := &Toolbox{State: ws}
+	assertExact("polish no web", tbNoWeb.PolishTools(), base)
+	assertExact("fix no state", (&Toolbox{}).FixTools(true), base)
+	assertExact("fix state read-only", tbNoWeb.FixTools(false), append(append([]string{}, base...), "state_get"))
+	assertExact("fix state writable", tbNoWeb.FixTools(true), append(append([]string{}, base...), "state_get", "state_patch"))
+
+	tbWeb := &Toolbox{State: ws, Web: &fakeWebTools{}}
+	assertExact("polish with web", tbWeb.PolishTools(), withWeb)
+	assertExact("fix with web and writable state", tbWeb.FixTools(true), append(append([]string{}, withWeb...), "state_get", "state_patch"))
+}
+
+func TestFixPatchesStateAtomically(t *testing.T) {
+	ctx := context.Background()
+	st, db, ch, lore, chat, conn := setupTurnTest(t)
+
+	schema := state.Schema{
+		Root: &state.Node{
+			Type: "object",
+			Properties: map[string]*state.Node{
+				"hp": {Type: "number"},
+			},
+		},
+	}
+	initData, _ := state.ParseJSON([]byte(`{"hp":10}`))
+	initBytes, _ := json.Marshal(initData)
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "行动", Status: "committed"}
+	if err := st.AppendMessage(ctx, u); err != nil {
+		t.Fatalf("AppendMessage u: %v", err)
+	}
+	oldSnap := &model.StateSnapshot{ChatID: chat.ID, MessageID: u.ID, Data: model.LongText(initBytes)}
+	if err := st.SaveSnapshot(ctx, oldSnap); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	if err := st.UpdateMessageSnapshot(ctx, u.ID, &oldSnap.ID); err != nil {
+		t.Fatalf("UpdateMessageSnapshot u: %v", err)
+	}
+	a := &model.Message{
+		ChatID:          chat.ID,
+		ParentID:        &u.ID,
+		Role:            "assistant",
+		Content:         "你受到了伤害，但其实应该恢复。",
+		Status:          "committed",
+		StateSnapshotID: &oldSnap.ID,
+	}
+	if err := st.AppendMessage(ctx, a); err != nil {
+		t.Fatalf("AppendMessage a: %v", err)
+	}
+	branch, _ := st.Branch(ctx, a.ID)
+	ws := NewWorkingState(initData, schema, &oldSnap.ID)
+
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 12)
+		go func() {
+			defer close(out)
+			byName := make(map[string]llm.Tool)
+			for _, tl := range tools {
+				byName[tl.Name] = tl
+			}
+			editIn := json.RawMessage(`{"old":"但其实应该恢复。","new":"随即得到了治疗。"}`)
+			patchIn := json.RawMessage(`{"ops":[{"op":"add","path":"hp","value":5}]}`)
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "e1", Name: "edit_draft", Input: editIn}}
+			eOut, eErr := byName["edit_draft"].Execute(context.Background(), editIn)
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "e1", Name: "edit_draft", Output: eOut, IsError: eErr != nil}}
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "p1", Name: "state_patch", Input: patchIn}}
+			pOut, pErr := byName["state_patch"].Execute(context.Background(), patchIn)
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "p1", Name: "state_patch", Output: pOut, IsError: pErr != nil}}
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "c1", Name: "commit_draft", Input: json.RawMessage(`{}`)}}
+			cOut, cErr := byName["commit_draft"].Execute(context.Background(), json.RawMessage(`{}`))
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "c1", Name: "commit_draft", Output: cOut, IsError: cErr != nil}}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+			out <- llm.Event{Kind: llm.EventText, Step: 2, Text: "已修改"}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false, Text: "已修改"}
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	var doneMsg *model.Message
+	RunPolish(ctx, PolishInput{
+		Store:         st,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:         fakeRun,
+		Chat:          chat,
+		Character:     ch,
+		Lore:          lore,
+		Branch:        branch,
+		Target:        conn,
+		TargetMsg:     a,
+		Mode:          "fix",
+		Instruction:   "改为得到治疗并加血",
+		State:         ws,
+		CanPatchState: true,
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	})
+
+	if doneMsg == nil {
+		t.Fatal("expected done event")
+	}
+	if string(doneMsg.Content) != "你受到了伤害，随即得到了治疗。" {
+		t.Fatalf("unexpected content: %q", doneMsg.Content)
+	}
+	if doneMsg.StateSnapshotID == nil || *doneMsg.StateSnapshotID == oldSnap.ID {
+		t.Fatalf("expected new snapshot ID, got %v (old=%d)", doneMsg.StateSnapshotID, oldSnap.ID)
+	}
+
+	// Old snapshot data and parent message reference must remain untouched.
+	reloadedOldSnap, err := st.GetSnapshotByID(ctx, oldSnap.ID)
+	if err != nil {
+		t.Fatalf("GetSnapshotByID old: %v", err)
+	}
+	if strings.TrimSpace(string(reloadedOldSnap.Data)) != string(initBytes) {
+		t.Fatalf("old snapshot mutated: %s", reloadedOldSnap.Data)
+	}
+	reloadedU, _ := st.GetMessage(ctx, u.ID)
+	if reloadedU.StateSnapshotID == nil || *reloadedU.StateSnapshotID != oldSnap.ID {
+		t.Fatalf("parent message snapshot changed: %v", reloadedU.StateSnapshotID)
+	}
+	newSnap, err := st.GetSnapshotByID(ctx, *doneMsg.StateSnapshotID)
+	if err != nil {
+		t.Fatalf("GetSnapshotByID new: %v", err)
+	}
+	if !strings.Contains(string(newSnap.Data), `"hp":15`) {
+		t.Fatalf("expected hp=15 in new snapshot, got %s", newSnap.Data)
+	}
+
+	var run model.AgentRun
+	if err := db.Where("chat_id = ? AND kind = ?", chat.ID, "fix").First(&run).Error; err != nil {
+		t.Fatalf("load fix run: %v", err)
+	}
+	var rs polishRunSteps
+	if err := json.Unmarshal([]byte(run.Steps), &rs); err != nil {
+		t.Fatalf("unmarshal run steps: %v", err)
+	}
+	if rs.Instruction != "改为得到治疗并加血" {
+		t.Fatalf("run instruction = %q", rs.Instruction)
+	}
+	var sawPatchSummary bool
+	for _, s := range rs.Steps {
+		for _, c := range s.Calls {
+			if c.Name == "state_patch" && c.Summary == "hp +5" {
+				sawPatchSummary = true
+			}
+		}
+	}
+	if !sawPatchSummary {
+		t.Fatalf("expected state_patch summary 'hp +5' in run steps, got %+v", rs.Steps)
+	}
+}
+
+func TestFixFailureKeepsContentAndState(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cancelCtx  bool
+		wantStatus string
+	}{
+		{name: "stream error", wantStatus: "error"},
+		{name: "context canceled", cancelCtx: true, wantStatus: "cancelled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			st, db, ch, lore, chat, conn := setupTurnTest(t)
+			schema := state.Schema{
+				Root: &state.Node{Type: "object", Properties: map[string]*state.Node{"hp": {Type: "number"}}},
+			}
+			initData, _ := state.ParseJSON([]byte(`{"hp":10}`))
+			initBytes, _ := json.Marshal(initData)
+
+			a := &model.Message{ChatID: chat.ID, Role: "assistant", Content: "原始正文", Status: "committed"}
+			_ = st.AppendMessage(ctx, a)
+			oldSnap := &model.StateSnapshot{ChatID: chat.ID, MessageID: a.ID, Data: model.LongText(initBytes)}
+			_ = st.SaveSnapshot(ctx, oldSnap)
+			_ = st.UpdateMessageSnapshot(ctx, a.ID, &oldSnap.ID)
+			a.StateSnapshotID = &oldSnap.ID
+			branch, _ := st.Branch(ctx, a.ID)
+			ws := NewWorkingState(initData, schema, &oldSnap.ID)
+
+			fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+				out := make(chan llm.Event, 8)
+				go func() {
+					defer close(out)
+					byName := make(map[string]llm.Tool)
+					for _, tl := range tools {
+						byName[tl.Name] = tl
+					}
+					_, _ = byName["edit_draft"].Execute(context.Background(), json.RawMessage(`{"old":"原始正文","new":"已改正文"}`))
+					_, _ = byName["state_patch"].Execute(context.Background(), json.RawMessage(`{"ops":[{"op":"add","path":"hp","value":5}]}`))
+					if tc.cancelCtx {
+						cancel()
+						out <- llm.Event{Kind: llm.EventError, Err: context.Canceled}
+						return
+					}
+					out <- llm.Event{Kind: llm.EventError, Err: errors.New("boom")}
+				}()
+				return out, nil
+			}
+
+			RunPolish(ctx, PolishInput{
+				Store:         st,
+				Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+				RunFn:         fakeRun,
+				Chat:          chat,
+				Character:     ch,
+				Lore:          lore,
+				Branch:        branch,
+				Target:        conn,
+				TargetMsg:     a,
+				Mode:          "fix",
+				Instruction:   "加血",
+				State:         ws,
+				CanPatchState: true,
+			}, func(Event) {})
+
+			reloaded, _ := st.GetMessage(context.Background(), a.ID)
+			if string(reloaded.Content) != "原始正文" {
+				t.Fatalf("content changed on failure: %q", reloaded.Content)
+			}
+			if reloaded.StateSnapshotID == nil || *reloaded.StateSnapshotID != oldSnap.ID {
+				t.Fatalf("snapshot ID changed on failure: %v", reloaded.StateSnapshotID)
+			}
+			var run model.AgentRun
+			if err := db.Where("chat_id = ? AND kind = ?", chat.ID, "fix").First(&run).Error; err != nil {
+				t.Fatalf("load fix run: %v", err)
+			}
+			if run.Status != tc.wantStatus {
+				t.Fatalf("run status = %q, want %q", run.Status, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestFixStateOnlyKeepsBody(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+	schema := state.Schema{
+		Root: &state.Node{Type: "object", Properties: map[string]*state.Node{"hp": {Type: "number"}}},
+	}
+	initData, _ := state.ParseJSON([]byte(`{"hp":10}`))
+	initBytes, _ := json.Marshal(initData)
+
+	original := "短短正文"
+	a := &model.Message{ChatID: chat.ID, Role: "assistant", Content: model.LongText(original), Status: "committed"}
+	_ = st.AppendMessage(ctx, a)
+	oldSnap := &model.StateSnapshot{ChatID: chat.ID, MessageID: a.ID, Data: model.LongText(initBytes)}
+	_ = st.SaveSnapshot(ctx, oldSnap)
+	_ = st.UpdateMessageSnapshot(ctx, a.ID, &oldSnap.ID)
+	a.StateSnapshotID = &oldSnap.ID
+	branch, _ := st.Branch(ctx, a.ID)
+	ws := NewWorkingState(initData, schema, &oldSnap.ID)
+
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 8)
+		go func() {
+			defer close(out)
+			var patchTool llm.Tool
+			for _, tl := range tools {
+				if tl.Name == "state_patch" {
+					patchTool = tl
+				}
+			}
+			patchIn := json.RawMessage(`{"ops":[{"op":"add","path":"hp","value":5}]}`)
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "p1", Name: "state_patch", Input: patchIn}}
+			pOut, pErr := patchTool.Execute(context.Background(), patchIn)
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "p1", Name: "state_patch", Output: pOut, IsError: pErr != nil}}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+			closing := "好的，我已经帮你把生命值加了 5 点，正文保持不变。"
+			out <- llm.Event{Kind: llm.EventText, Step: 2, Text: closing}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false, Text: closing}
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	var doneMsg *model.Message
+	RunPolish(ctx, PolishInput{
+		Store:         st,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:         fakeRun,
+		Chat:          chat,
+		Character:     ch,
+		Lore:          lore,
+		Branch:        branch,
+		Target:        conn,
+		TargetMsg:     a,
+		Mode:          "fix",
+		Instruction:   "只加血",
+		State:         ws,
+		CanPatchState: true,
+	}, func(ev Event) {
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	})
+
+	if doneMsg == nil {
+		t.Fatal("expected done event")
+	}
+	if string(doneMsg.Content) != original {
+		t.Fatalf("body overwritten by closing remark: %q", doneMsg.Content)
+	}
+	if doneMsg.StateSnapshotID == nil || *doneMsg.StateSnapshotID == oldSnap.ID {
+		t.Fatalf("expected new snapshot ID, got %v", doneMsg.StateSnapshotID)
 	}
 }

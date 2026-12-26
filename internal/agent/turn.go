@@ -100,10 +100,11 @@ type TurnInput struct {
 }
 
 type callSummary struct {
-	Name   string `json:"name"`
-	Input  string `json:"input,omitempty"`
-	Output string `json:"output,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Name    string `json:"name"`
+	Summary string `json:"summary,omitempty"`
+	Input   string `json:"input,omitempty"`
+	Output  string `json:"output,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 type stepSummary struct {
@@ -160,6 +161,8 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		ptRT.SetMacroEngine(macro.New(prompt.MacroEnvFrom(staticMacros, in.Branch, in.Renderer)))
 	}
 
+	loreNames := toolview.NewLoreNames(in.Lore, in.Lorebooks)
+
 	// Step 1: Keyword scan (with PT preload/preprocessing/activewi) and synthetic step 0 pseudo-call placeholder.
 	var retainedSteps []llm.ToolStep
 	rawWindow := in.Branch
@@ -192,7 +195,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	})
 	if kwStep = kwRes.Step; kwStep != nil {
 		retainedSteps = append(retainedSteps, *kwStep)
-		kwTools, kwCalls := buildCallSummaries(kwStep.Calls, kwStep.Results)
+		kwTools, kwCalls := buildCallSummaries(kwStep.Calls, kwStep.Results, loreNames)
 		kwSummary = &stepSummary{
 			Step:         0,
 			Pseudo:       true,
@@ -330,8 +333,6 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	if kwSummary != nil {
 		stepSummaries = append(stepSummaries, *kwSummary)
 	}
-
-	loreNames := toolview.NewLoreNames(in.Lore, in.Lorebooks)
 
 	// Step 2: Main Agent loop.
 	rec := newMetricsRecorder(time.Now)
@@ -631,7 +632,7 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 			reasoningBuf.WriteString(extraReason)
 			emit(Event{Kind: "reasoning", Step: opts.stepOffset + step, Text: extraReason})
 		}
-		toolNames, calls := buildCallSummaries(cur.calls, cur.results)
+		toolNames, calls := buildCallSummaries(cur.calls, cur.results, opts.lore)
 		out.summaries = append(out.summaries, stepSummary{
 			Step:         opts.stepOffset + step,
 			HadToolCalls: hadTools,
@@ -787,7 +788,7 @@ func nextStepOffset(summaries []stepSummary) int {
 	return summaries[len(summaries)-1].Step
 }
 
-func buildCallSummaries(calls []llm.ToolCall, results []llm.ToolResult) ([]string, []callSummary) {
+func buildCallSummaries(calls []llm.ToolCall, results []llm.ToolResult, lore toolview.LoreNames) ([]string, []callSummary) {
 	if len(calls) == 0 {
 		return nil, nil
 	}
@@ -806,6 +807,7 @@ func buildCallSummaries(calls []llm.ToolCall, results []llm.ToolResult) ([]strin
 			Input: truncateWithEllipsis(strings.TrimSpace(string(c.Input)), callInputMaxRunes),
 		}
 		var tr llm.ToolResult
+		var resPtr *llm.ToolResult
 		var ok bool
 		if c.ID != "" {
 			tr, ok = resByID[c.ID]
@@ -814,6 +816,8 @@ func buildCallSummaries(calls []llm.ToolCall, results []llm.ToolResult) ([]strin
 			tr, ok = results[idx], true
 		}
 		if ok {
+			resCopy := tr
+			resPtr = &resCopy
 			if tr.IsError {
 				errText := strings.TrimSpace(tr.Output)
 				if errText == "" {
@@ -824,6 +828,7 @@ func buildCallSummaries(calls []llm.ToolCall, results []llm.ToolResult) ([]strin
 				cs.Output = truncateWithEllipsis(tr.Output, callOutputMaxRunes)
 			}
 		}
+		cs.Summary = toolview.Summarize(c, resPtr, lore)
 		out = append(out, cs)
 	}
 	return names, out
