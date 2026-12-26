@@ -206,6 +206,7 @@ export interface LorebookItem {
 	updated_at: string;
 	name: string;
 	character_id: number | null;
+	source_lorebook_id?: number | null;
 	entry_count: number;
 	chat_count: number;
 	report: ImportReport;
@@ -215,6 +216,7 @@ export interface ChatLorebook {
 	id: number;
 	name: string;
 	position: number;
+	source_lorebook_id?: number | null;
 	created_at: string;
 	updated_at: string;
 }

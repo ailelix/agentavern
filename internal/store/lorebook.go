@@ -12,14 +12,15 @@ import (
 
 // LorebookWithStats summarizes a Lorebook along with entry and bound-chat counts.
 type LorebookWithStats struct {
-	ID          uint64             `json:"id"`
-	CreatedAt   time.Time          `json:"created_at"`
-	UpdatedAt   time.Time          `json:"updated_at"`
-	Name        string             `json:"name"`
-	CharacterID *uint64            `json:"character_id"`
-	EntryCount  int64              `json:"entry_count"`
-	ChatCount   int64              `json:"chat_count"`
-	Report      model.ImportReport `json:"report"`
+	ID               uint64             `json:"id"`
+	CreatedAt        time.Time          `json:"created_at"`
+	UpdatedAt        time.Time          `json:"updated_at"`
+	Name             string             `json:"name"`
+	CharacterID      *uint64            `json:"character_id"`
+	SourceLorebookID *uint64            `json:"source_lorebook_id,omitempty"`
+	EntryCount       int64              `json:"entry_count"`
+	ChatCount        int64              `json:"chat_count"`
+	Report           model.ImportReport `json:"report"`
 }
 
 // CreateLorebook inserts a lorebook and its entries in one transaction.
@@ -97,14 +98,15 @@ func (s *Store) ListLorebooksWithStats(ctx context.Context) ([]LorebookWithStats
 	out := make([]LorebookWithStats, len(books))
 	for i, lb := range books {
 		out[i] = LorebookWithStats{
-			ID:          lb.ID,
-			CreatedAt:   lb.CreatedAt,
-			UpdatedAt:   lb.UpdatedAt,
-			Name:        lb.Name,
-			CharacterID: lb.CharacterID,
-			EntryCount:  eMap[lb.ID],
-			ChatCount:   cMap[lb.ID],
-			Report:      lb.Report,
+			ID:               lb.ID,
+			CreatedAt:        lb.CreatedAt,
+			UpdatedAt:        lb.UpdatedAt,
+			Name:             lb.Name,
+			CharacterID:      lb.CharacterID,
+			SourceLorebookID: lb.SourceLorebookID,
+			EntryCount:       eMap[lb.ID],
+			ChatCount:        cMap[lb.ID],
+			Report:           lb.Report,
 		}
 	}
 	return out, nil
@@ -146,6 +148,9 @@ func (s *Store) DeleteLorebook(ctx context.Context, id uint64) error {
 			return err
 		}
 		if err := tx.Model(&model.Character{}).Where("lorebook_id = ?", id).Update("lorebook_id", nil).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Lorebook{}).Where("source_lorebook_id = ?", id).Update("source_lorebook_id", nil).Error; err != nil {
 			return err
 		}
 		return tx.Delete(&model.Lorebook{}, id).Error
@@ -318,10 +323,15 @@ func copyLorebookTx(tx *gorm.DB, id uint64) (*model.Lorebook, error) {
 	if err := tx.First(&orig, id).Error; err != nil {
 		return nil, err
 	}
+	sourceID := orig.ID
+	if orig.SourceLorebookID != nil && *orig.SourceLorebookID != 0 {
+		sourceID = *orig.SourceLorebookID
+	}
 	cp := model.Lorebook{
-		Name:    orig.Name + " 副本",
-		RawJSON: orig.RawJSON,
-		Report:  orig.Report,
+		Name:             orig.Name + " 副本",
+		SourceLorebookID: &sourceID,
+		RawJSON:          orig.RawJSON,
+		Report:           orig.Report,
 	}
 	if err := tx.Create(&cp).Error; err != nil {
 		return nil, err

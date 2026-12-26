@@ -410,3 +410,78 @@ func TestDeleteCharacterCascade(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyAndReplaceChatLorebookSourceMarker(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+
+	orig := &model.Lorebook{Name: "CharBook", RawJSON: `{"ok":true}`}
+	if err := s.CreateLorebook(ctx, orig, []model.LoreEntry{{Title: "e1", Content: "c1"}}); err != nil {
+		t.Fatalf("CreateLorebook: %v", err)
+	}
+	ch := &model.Character{Name: "Hero", LorebookID: &orig.ID}
+	if err := s.CreateCharacterGraph(ctx, &CharacterGraph{Character: ch}); err != nil {
+		t.Fatalf("CreateCharacterGraph: %v", err)
+	}
+	chat := &model.Chat{CharacterID: ch.ID, Title: "Chat"}
+	if err := s.CreateChat(ctx, chat); err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	if err := s.SetChatLorebooks(ctx, chat.ID, []uint64{orig.ID}); err != nil {
+		t.Fatalf("SetChatLorebooks: %v", err)
+	}
+
+	cp1, err := s.CopyAndReplaceChatLorebook(ctx, chat.ID, orig.ID)
+	if err != nil {
+		t.Fatalf("CopyAndReplaceChatLorebook cp1: %v", err)
+	}
+	if cp1.SourceLorebookID == nil || *cp1.SourceLorebookID != orig.ID {
+		t.Fatalf("cp1.SourceLorebookID = %v, want %d", cp1.SourceLorebookID, orig.ID)
+	}
+
+	// Copying a copy preserves the root source lorebook ID.
+	cp2, err := s.CopyAndReplaceChatLorebook(ctx, chat.ID, cp1.ID)
+	if err != nil {
+		t.Fatalf("CopyAndReplaceChatLorebook cp2: %v", err)
+	}
+	if cp2.SourceLorebookID == nil || *cp2.SourceLorebookID != orig.ID {
+		t.Fatalf("cp2.SourceLorebookID = %v, want %d", cp2.SourceLorebookID, orig.ID)
+	}
+
+	// Exposed through ChatLorebooks and ListLorebooksWithStats.
+	bound, err := s.ChatLorebooks(ctx, chat.ID)
+	if err != nil {
+		t.Fatalf("ChatLorebooks: %v", err)
+	}
+	if len(bound) != 1 || bound[0].SourceLorebookID == nil || *bound[0].SourceLorebookID != orig.ID {
+		t.Fatalf("bound[0].SourceLorebookID = %+v, want %d", bound, orig.ID)
+	}
+	list, err := s.ListLorebooksWithStats(ctx)
+	if err != nil {
+		t.Fatalf("ListLorebooksWithStats: %v", err)
+	}
+	var foundCopy bool
+	for _, item := range list {
+		if item.ID == cp2.ID {
+			foundCopy = true
+			if item.SourceLorebookID == nil || *item.SourceLorebookID != orig.ID {
+				t.Fatalf("list cp2.SourceLorebookID = %v, want %d", item.SourceLorebookID, orig.ID)
+			}
+		}
+	}
+	if !foundCopy {
+		t.Fatalf("cp2 missing from ListLorebooksWithStats")
+	}
+
+	// Deleting the source clears SourceLorebookID on copies.
+	if err := s.DeleteLorebook(ctx, orig.ID); err != nil {
+		t.Fatalf("DeleteLorebook: %v", err)
+	}
+	reloaded, err := s.GetLorebook(ctx, cp2.ID)
+	if err != nil {
+		t.Fatalf("GetLorebook cp2: %v", err)
+	}
+	if reloaded.SourceLorebookID != nil {
+		t.Fatalf("expected SourceLorebookID cleared after deleting orig, got %v", *reloaded.SourceLorebookID)
+	}
+}

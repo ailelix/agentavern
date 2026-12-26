@@ -368,22 +368,25 @@ export function toWorldbookEntry(entry: LoreEntry): WorldbookEntry {
 	return wb;
 }
 
-/**
- * Converts a modern nested WorldbookEntry (or legacy flat STWorldbookEntry)
- * back into AgenTavern create/patch fields without fabricating unset st_config keys.
- */
+function findCharacterBookIndex(
+	bound: readonly ChatLorebook[],
+	characterLorebookId: number | null
+): number {
+	if (characterLorebookId === null) return -1;
+	const exact = bound.findIndex((b) => b.id === characterLorebookId);
+	if (exact !== -1) return exact;
+	return bound.findIndex((b) => b.source_lorebook_id === characterLorebookId);
+}
+
 /**
  * The chat's own book (ST's chat-bound lorebook). ADR-0004 keeps every book in one chat list,
- * so it is the first bound book that is not standing in as the character's.
+ * so it is the first bound book that is neither the character's book nor a chat-local copy of it.
  */
 export function chatWorldbookId(
 	bound: readonly ChatLorebook[],
 	characterLorebookId: number | null
 ): number | null {
-	if (characterLorebookId === null) return bound[0]?.id ?? null;
-	const charIdx = bound.findIndex((b) => b.id === characterLorebookId);
-	// Without the character's own book, the first one is its chat-local copy.
-	const skip = charIdx === -1 ? 0 : charIdx;
+	const skip = findCharacterBookIndex(bound, characterLorebookId);
 	return bound.find((_, i) => i !== skip)?.id ?? null;
 }
 
@@ -429,6 +432,10 @@ export function toFlatWorldInfoEntry(entry: LoreEntry): Record<string, unknown> 
 	};
 }
 
+/**
+ * Converts a modern nested WorldbookEntry (or legacy flat STWorldbookEntry)
+ * back into AgenTavern create/patch fields without fabricating unset st_config keys.
+ */
 export function fromWorldbookEntry(
 	input: WorldbookEntryInput,
 	original?: LoreEntry
@@ -808,10 +815,8 @@ export function resolveCharWorldbookNames(
 	}
 	const bookName = (b: ChatLorebook) => nameById.get(b.id) ?? b.name;
 
-	const charIdx =
-		characterLorebookId !== null ? bound.findIndex((b) => b.id === characterLorebookId) : -1;
-	const primaryIdx = charIdx !== -1 ? charIdx : 0;
-	const primary = bookName(bound[primaryIdx]);
+	const primaryIdx = findCharacterBookIndex(bound, characterLorebookId);
+	const primary = primaryIdx !== -1 ? bookName(bound[primaryIdx]) : null;
 	const additional: string[] = [];
 	for (let i = 0; i < bound.length; i++) {
 		if (i !== primaryIdx) {

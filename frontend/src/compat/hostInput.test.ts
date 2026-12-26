@@ -2,8 +2,8 @@ import { before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import type { SlashExecContext, SlashWorldbookOps } from './slash.ts';
-import type { ChatLorebook } from '../lib/types.ts';
-import { chatWorldbookId, nextChatLorebookIds } from './worldbook.ts';
+import type { ChatLorebook, LorebookItem } from '../lib/types.ts';
+import { chatWorldbookId, nextChatLorebookIds, resolveCharWorldbookNames } from './worldbook.ts';
 
 registerHooks({
 	resolve(specifier, context, nextResolve) {
@@ -129,12 +129,36 @@ describe('world-book slash commands', () => {
 
 describe('chat world book', () => {
 	const bound = (...ids: number[]) => ids.map((id) => ({ id, name: `B${id}` }) as ChatLorebook);
+	const copyOf = (id: number, sourceId: number) =>
+		({ id, name: `B${sourceId} 副本`, source_lorebook_id: sourceId }) as ChatLorebook;
+
 	it("never treats the character's own book as the chat book", () => {
 		assert.equal(chatWorldbookId(bound(1), 1), null);
 		assert.equal(chatWorldbookId(bound(1, 2), 1), 2);
 		assert.equal(chatWorldbookId(bound(2, 1), 1), 2);
-		assert.equal(chatWorldbookId(bound(5), 1), null); // chat-local copy of the character book
+		assert.equal(chatWorldbookId([copyOf(5, 1)], 1), null); // explicit chat-local copy of the character book
+		assert.equal(chatWorldbookId([copyOf(5, 1), ...bound(6)], 1), 6);
 		assert.equal(chatWorldbookId(bound(3), null), 3);
+	});
+	it('treats an unbound-character chat book X as the chat book, replaces it on rebind, and not as primary', () => {
+		const x = { id: 6, name: 'X', position: 0, created_at: '', updated_at: '' } as ChatLorebook;
+		const allBooks = [
+			{ id: 1, name: 'CharBook' },
+			{ id: 6, name: 'X' },
+			{ id: 7, name: 'Y' }
+		] as LorebookItem[];
+
+		assert.equal(chatWorldbookId([x], 1), 6);
+		assert.deepEqual(nextChatLorebookIds([x], 1, 7), [7]);
+		assert.deepEqual(nextChatLorebookIds([], 1, 6), [6]);
+		assert.deepEqual(resolveCharWorldbookNames([x], allBooks, 1), {
+			primary: null,
+			additional: ['X']
+		});
+		assert.deepEqual(resolveCharWorldbookNames([copyOf(5, 1), x], allBooks, 1), {
+			primary: 'B1 副本',
+			additional: ['X']
+		});
 	});
 	it('rebinding only swaps the chat book', () => {
 		assert.deepEqual(nextChatLorebookIds(bound(1), 1, 9), [1, 9]);

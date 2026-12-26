@@ -120,13 +120,14 @@ type Character struct {
 }
 
 type Lorebook struct {
-	ID          uint64 `gorm:"primaryKey"`
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-	Name        string       `gorm:"size:255"`
-	CharacterID *uint64      `gorm:"index"`
-	RawJSON     LongText     `gorm:"type:text"`
-	Report      ImportReport `gorm:"serializer:json;type:text"`
+	ID               uint64 `gorm:"primaryKey"`
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	Name             string       `gorm:"size:255"`
+	CharacterID      *uint64      `gorm:"index"`
+	SourceLorebookID *uint64      `gorm:"index"`
+	RawJSON          LongText     `gorm:"type:text"`
+	Report           ImportReport `gorm:"serializer:json;type:text"`
 }
 
 // LoreSTConfig preserves SillyTavern World Info / V2 / V3 entry metadata.

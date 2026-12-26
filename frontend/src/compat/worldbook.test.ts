@@ -282,10 +282,10 @@ describe('resolveCharWorldbookNames', () => {
 		});
 	});
 
-	it('falls back to first bound book when character has no bound lorebook', () => {
+	it('returns null primary when character lorebook is not bound', () => {
 		assert.deepEqual(resolveCharWorldbookNames(bound, books, 99), {
-			primary: '附加书A',
-			additional: ['母系世界', '附加书B']
+			primary: null,
+			additional: ['附加书A', '母系世界', '附加书B']
 		});
 	});
 

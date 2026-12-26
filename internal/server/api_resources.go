@@ -364,11 +364,12 @@ func (s *Server) deleteLoreEntry(c *gin.Context) {
 }
 
 type chatLorebookDTO struct {
-	ID        uint64    `json:"id"`
-	Name      string    `json:"name"`
-	Position  int       `json:"position"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID               uint64    `json:"id"`
+	Name             string    `json:"name"`
+	Position         int       `json:"position"`
+	SourceLorebookID *uint64   `json:"source_lorebook_id,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 func (s *Server) getChatLorebooks(c *gin.Context) {
@@ -389,11 +390,12 @@ func (s *Server) getChatLorebooks(c *gin.Context) {
 	out := make([]chatLorebookDTO, len(books))
 	for i, lb := range books {
 		out[i] = chatLorebookDTO{
-			ID:        lb.ID,
-			Name:      lb.Name,
-			Position:  i,
-			CreatedAt: lb.CreatedAt,
-			UpdatedAt: lb.UpdatedAt,
+			ID:               lb.ID,
+			Name:             lb.Name,
+			Position:         i,
+			SourceLorebookID: lb.SourceLorebookID,
+			CreatedAt:        lb.CreatedAt,
+			UpdatedAt:        lb.UpdatedAt,
 		}
 	}
 	c.JSON(http.StatusOK, out)
@@ -424,11 +426,12 @@ func (s *Server) putChatLorebooks(c *gin.Context) {
 	out := make([]chatLorebookDTO, len(books))
 	for i, lb := range books {
 		out[i] = chatLorebookDTO{
-			ID:        lb.ID,
-			Name:      lb.Name,
-			Position:  i,
-			CreatedAt: lb.CreatedAt,
-			UpdatedAt: lb.UpdatedAt,
+			ID:               lb.ID,
+			Name:             lb.Name,
+			Position:         i,
+			SourceLorebookID: lb.SourceLorebookID,
+			CreatedAt:        lb.CreatedAt,
+			UpdatedAt:        lb.UpdatedAt,
 		}
 	}
 	c.JSON(http.StatusOK, out)
@@ -449,10 +452,11 @@ func (s *Server) copyChatLorebook(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{
-		"id":         cp.ID,
-		"name":       cp.Name,
-		"created_at": cp.CreatedAt,
-		"updated_at": cp.UpdatedAt,
+		"id":                 cp.ID,
+		"name":               cp.Name,
+		"source_lorebook_id": cp.SourceLorebookID,
+		"created_at":         cp.CreatedAt,
+		"updated_at":         cp.UpdatedAt,
 	})
 }
 
