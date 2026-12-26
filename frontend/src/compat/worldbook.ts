@@ -815,7 +815,8 @@ export function resolveCharWorldbookNames(
 	}
 	const bookName = (b: ChatLorebook) => nameById.get(b.id) ?? b.name;
 
-	const primaryIdx = findCharacterBookIndex(bound, characterLorebookId);
+	const primaryIdx =
+		characterLorebookId !== null ? findCharacterBookIndex(bound, characterLorebookId) : 0;
 	const primary = primaryIdx !== -1 ? bookName(bound[primaryIdx]) : null;
 	const additional: string[] = [];
 	for (let i = 0; i < bound.length; i++) {
