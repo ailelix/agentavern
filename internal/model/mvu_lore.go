@@ -35,10 +35,21 @@ func ClassifyMVULoreEntry(title, content string) string {
 		return "initvar"
 	}
 
+	lowerContent := strings.ToLower(content)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(content), "---"))
+
 	if strings.Contains(title, "输出格式") ||
 		strings.Contains(lowerTitle, "output format") ||
 		strings.Contains(lowerTitle, "output_format") {
-		return "output_format"
+		if strings.Contains(title, "变量") ||
+			strings.Contains(lowerTitle, "mvu") ||
+			reMVUTagMention.MatchString(content) ||
+			strings.Contains(lowerContent, "<update_variable_rules>") ||
+			strings.Contains(lowerContent, "you must output the update analysis") ||
+			strings.HasPrefix(trimmed, "变量输出格式:") ||
+			strings.HasPrefix(trimmed, "变量输出格式强调:") {
+			return "output_format"
+		}
 	}
 
 	// EJS templates dynamically read state to adapt prose; never suppress them as static MVU rules.
@@ -58,13 +69,11 @@ func ClassifyMVULoreEntry(title, content string) string {
 		return "rule"
 	}
 
-	lowerContent := strings.ToLower(content)
 	if strings.Contains(lowerContent, "<update_variable_rules>") ||
 		strings.Contains(lowerContent, "you must output the update analysis") {
 		return "output_format"
 	}
 
-	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(content), "---"))
 	if strings.HasPrefix(trimmed, "变量输出格式:") || strings.HasPrefix(trimmed, "变量输出格式强调:") {
 		return "output_format"
 	}

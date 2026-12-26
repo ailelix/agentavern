@@ -40,6 +40,7 @@ func TestClassifyMVULoreEntry(t *testing.T) {
 		{"mvu_update output format emphasis", "[mvu_update]变量输出格式强调", "---\n变量输出格式强调:\n  rule: The following must be inserted", "output_format"},
 		{"english output format title", "Variable Output Format", "emit <UpdateVariable>", "output_format"},
 		{"output_format underscore title", "mvu_output_format", "format", "output_format"},
+		{"output format title with lodash", "输出格式", "使用 _.set('hp', 10) 更新", "output_format"},
 		{"update_variable_rules tag", "变量格式说明", "---\n<update_variable_rules>\nrule:\n  - test\n</update_variable_rules>", "output_format"},
 		{"english update analysis marker", "Format", "you must output the update analysis and the actual update commands", "output_format"},
 		{"content prefix output format", "格式说明", "---\n变量输出格式:\n  rule: []", "output_format"},
@@ -110,6 +111,30 @@ func TestClassifyMVULoreEntry(t *testing.T) {
 			"变量更新规则",
 			"<%- getvar('stat_data') %> 每次更新",
 			"",
+		},
+		{
+			"prose output format entry",
+			"正文输出格式",
+			"每段不超过三行，对白单独成行。",
+			"",
+		},
+		{
+			"english prose output format entry",
+			"Response Output Format",
+			"Keep paragraphs short and avoid bullet lists.",
+			"",
+		},
+		{
+			"mvu_output_format with variable title marker",
+			"mvu_output_format",
+			"Always emit the block at the end.",
+			"output_format",
+		},
+		{
+			"chinese variable output format title without markers",
+			"变量输出格式",
+			"每次回复末尾附带变量更新。",
+			"output_format",
 		},
 	}
 
