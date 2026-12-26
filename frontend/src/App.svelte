@@ -96,8 +96,8 @@
 <style>
 	.shell {
 		display: flex;
-		height: 100vh;
-		min-height: 100vh;
+		/* 100vh ignores the mobile address bar and pushes the bottom nav off screen. */
+		height: 100dvh;
 		width: 100%;
 		overflow: hidden;
 	}
