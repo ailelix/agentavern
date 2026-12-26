@@ -37,7 +37,8 @@ export interface DisplayPipelineOptions {
 const RE_OTHER_FENCE =
 	/(^|\r?\n)[ \t]*```[^\n]*\r?\n([\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))/g;
 const RE_STYLE_BLOCK = /<style\b[^>]*>[\s\S]*?<\/style>/gi;
-const RE_RAW_HTML_BLOCK = /(<textarea\b[^>]*>[\s\S]*?<\/textarea>|<pre\b[^>]*>[\s\S]*?<\/pre>)/gi;
+const RE_INLINE_CODE_OR_RAW_BLOCK =
+	/`[^`\n]+`|(<textarea\b[^>]*>[\s\S]*?<\/textarea>|<pre\b[^>]*>[\s\S]*?<\/pre>)/gi;
 const RE_FRAME_MARKER = /<div data-at-frame="(\d+)"><\/div>/g;
 
 export function hasInlineStyleTag(html: string): boolean {
@@ -86,7 +87,10 @@ export function renderHtmlMarkdown(input: string): string {
 		return `${lead}${protect(`<pre><code>${escapeHtml(code)}</code></pre>`)}`;
 	});
 	text = text.replace(RE_STYLE_BLOCK, (styleTag: string) => protect(styleTag));
-	text = text.replace(RE_RAW_HTML_BLOCK, (rawTag: string) => protectInline(rawTag));
+	// Match inline code first so backtick-quoted tags like `<pre>` stay escaped as code.
+	text = text.replace(RE_INLINE_CODE_OR_RAW_BLOCK, (match: string, rawTag?: string) => {
+		return rawTag ? protectInline(rawTag) : match;
+	});
 
 	const blocks = text.split(/\n\s*\n/);
 	const out: string[] = [];

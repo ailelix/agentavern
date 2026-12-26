@@ -850,6 +850,21 @@ test('renderHtmlMarkdown preserves textarea and pre interiors verbatim for card 
 	// Standalone <pre> is preserved verbatim without <p> wrapping
 	const standalonePre = renderHtmlMarkdown('<pre>line1\n\n*line2*</pre>');
 	assert.equal(standalonePre, '<pre>line1\n\n*line2*</pre>');
+
+	// Real <pre>/<textarea> containing backticks stay verbatim
+	const preWithTicks = renderHtmlMarkdown('<pre>run `foo` and `bar`</pre>');
+	assert.equal(preWithTicks, '<pre>run `foo` and `bar`</pre>');
+	const textareaWithTicks = renderHtmlMarkdown('<textarea>a `b` c</textarea>');
+	assert.equal(textareaWithTicks, '<textarea>a `b` c</textarea>');
+
+	// Inline code mentioning <pre> or <textarea> tags must be escaped, not treated as raw blocks
+	const inlinePre = renderHtmlMarkdown('write `<pre>` and close with `</pre>` ok');
+	assert.equal(inlinePre, '<p>write <code>&lt;pre&gt;</code> and close with <code>&lt;/pre&gt;</code> ok</p>');
+	const inlineTextarea = renderHtmlMarkdown('use `<textarea>` and `</textarea>` here');
+	assert.equal(
+		inlineTextarea,
+		'<p>use <code>&lt;textarea&gt;</code> and <code>&lt;/textarea&gt;</code> here</p>'
+	);
 });
 
 test('hasInlineStyleTag detects style tags only when present', () => {
