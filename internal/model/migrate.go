@@ -1327,6 +1327,13 @@ type lorebookCopyMatch struct {
 	alreadyMarked bool
 }
 
+type v6CharBook struct {
+	charID  uint64
+	rawJSON LongText
+	report  string
+	book    Lorebook
+}
+
 // migrateV5ToV6 backfills Lorebook.SourceLorebookID for chat-local copies created before v6,
 // repairs MVU rule/gameplay entries left disabled in those copies by v5, and reclassifies
 // entries that v5 persisted with the wrong output_format role in both character books and copies.
@@ -1349,39 +1356,150 @@ func migrateV5ToV6(tx *gorm.DB) error {
 		Find(&chars).Error; err != nil {
 		return fmt.Errorf("query characters for v6 mvu migration: %w", err)
 	}
+	if len(chars) == 0 {
+		return nil
+	}
 
-	hasChatLorebooks := tx.Migrator().HasTable(&Chat{}) && tx.Migrator().HasTable(&ChatLorebook{})
-
+	bookIDs := make([]uint64, 0, len(chars))
+	seenBookID := make(map[uint64]bool, len(chars))
 	for _, ch := range chars {
-		if ch.LorebookID == nil || *ch.LorebookID == 0 {
+		if ch.LorebookID == nil || *ch.LorebookID == 0 || seenBookID[*ch.LorebookID] {
 			continue
 		}
-		var origBook Lorebook
-		if err := tx.First(&origBook, *ch.LorebookID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				continue
+		seenBookID[*ch.LorebookID] = true
+		bookIDs = append(bookIDs, *ch.LorebookID)
+	}
+	if len(bookIDs) == 0 {
+		return nil
+	}
+
+	var origBooks []Lorebook
+	if err := tx.Where("id IN ?", bookIDs).Find(&origBooks).Error; err != nil {
+		return fmt.Errorf("query character lorebooks for v6 migration: %w", err)
+	}
+	origByID := make(map[uint64]Lorebook, len(origBooks))
+	for _, lb := range origBooks {
+		origByID[lb.ID] = lb
+	}
+
+	// Build candidate list sorted deterministically by lorebook ID ascending.
+	charBooks := make([]v6CharBook, 0, len(origBooks))
+	charBookIdxByBookID := make(map[uint64]int, len(origBooks))
+	claimedBook := make(map[uint64]bool, len(origBooks))
+	for _, ch := range chars {
+		if ch.LorebookID == nil || *ch.LorebookID == 0 || claimedBook[*ch.LorebookID] {
+			continue
+		}
+		lb, ok := origByID[*ch.LorebookID]
+		if !ok {
+			continue
+		}
+		claimedBook[lb.ID] = true
+		charBooks = append(charBooks, v6CharBook{
+			charID:  ch.ID,
+			rawJSON: ch.RawJSON,
+			report:  ch.Report,
+			book:    lb,
+		})
+	}
+	slices.SortFunc(charBooks, func(a, b v6CharBook) int {
+		if a.book.ID < b.book.ID {
+			return -1
+		}
+		if a.book.ID > b.book.ID {
+			return 1
+		}
+		return 0
+	})
+	byRaw := map[LongText][]int{}
+	byCopyName := map[string][]int{}
+	for i, cb := range charBooks {
+		charBookIdxByBookID[cb.book.ID] = i
+		if cb.book.RawJSON != "" {
+			byRaw[cb.book.RawJSON] = append(byRaw[cb.book.RawJSON], i)
+		} else if cb.book.Name != "" {
+			byCopyName[cb.book.Name+" 副本"] = append(byCopyName[cb.book.Name+" 副本"], i)
+		}
+	}
+
+	// Phase 1: resolve every copy against the pre-migration snapshot before writing any markers.
+	boundCharsByBook := map[uint64]map[uint64]bool{}
+	if tx.Migrator().HasTable(&Chat{}) && tx.Migrator().HasTable(&ChatLorebook{}) {
+		type bindingRow struct {
+			LorebookID  uint64 `gorm:"column:lorebook_id"`
+			CharacterID uint64 `gorm:"column:character_id"`
+		}
+		var rows []bindingRow
+		if err := tx.Table("chat_lorebooks cl").
+			Select("cl.lorebook_id, c.character_id").
+			Joins("JOIN chats c ON c.id = cl.chat_id").
+			Find(&rows).Error; err != nil {
+			return fmt.Errorf("query chat_lorebooks for v6 migration: %w", err)
+		}
+		for _, r := range rows {
+			m := boundCharsByBook[r.LorebookID]
+			if m == nil {
+				m = map[uint64]bool{}
+				boundCharsByBook[r.LorebookID] = m
 			}
-			return fmt.Errorf("query lorebook %d for character %d in v6 migration: %w", *ch.LorebookID, ch.ID, err)
+			m[r.CharacterID] = true
+		}
+	}
+
+	var candidateCopies []Lorebook
+	if err := tx.Select("id", "name", "source_lorebook_id", "raw_json").
+		Where("character_id IS NULL").
+		Order("id asc").
+		Find(&candidateCopies).Error; err != nil {
+		return fmt.Errorf("query candidate lorebook copies for v6 migration: %w", err)
+	}
+
+	copiesByCharBookIdx := make([][]lorebookCopyMatch, len(charBooks))
+	for _, lb := range candidateCopies {
+		if lb.SourceLorebookID != nil {
+			if idx, ok := charBookIdxByBookID[*lb.SourceLorebookID]; ok && charBooks[idx].book.ID != lb.ID {
+				copiesByCharBookIdx[idx] = append(copiesByCharBookIdx[idx], lorebookCopyMatch{
+					id:            lb.ID,
+					alreadyMarked: true,
+				})
+			}
+			continue
 		}
 
-		copies, err := findLorebookCopiesForV6(tx, ch.ID, &origBook, hasChatLorebooks)
-		if err != nil {
-			return fmt.Errorf("find copies of lorebook %d for character %d in v6 migration: %w", origBook.ID, ch.ID, err)
+		var candidates []int
+		allowUnboundFallback := false
+		if lb.RawJSON != "" {
+			candidates = byRaw[lb.RawJSON]
+			allowUnboundFallback = true
+		} else {
+			candidates = byCopyName[lb.Name]
 		}
+		if len(candidates) == 0 {
+			continue
+		}
+		if idx, ok := pickCopySourceForV6(charBooks, candidates, lb.ID, boundCharsByBook[lb.ID], allowUnboundFallback); ok {
+			copiesByCharBookIdx[idx] = append(copiesByCharBookIdx[idx], lorebookCopyMatch{
+				id:            lb.ID,
+				alreadyMarked: false,
+			})
+		}
+	}
 
-		// Persist the explicit copy marker for every matched legacy copy (including non-MVU books).
+	// Phase 2: persist markers and repair each resolved copy exactly once.
+	for i, cb := range charBooks {
+		copies := copiesByCharBookIdx[i]
 		for _, cp := range copies {
 			if cp.alreadyMarked {
 				continue
 			}
-			if err := tx.Model(&Lorebook{}).Where("id = ?", cp.id).Update("source_lorebook_id", origBook.ID).Error; err != nil {
+			if err := tx.Model(&Lorebook{}).Where("id = ?", cp.id).Update("source_lorebook_id", cb.book.ID).Error; err != nil {
 				return fmt.Errorf("mark source_lorebook_id on copy %d in v6 migration: %w", cp.id, err)
 			}
 		}
 
 		var origEntries []LoreEntry
-		if err := tx.Where("lorebook_id = ?", origBook.ID).Order("id asc").Find(&origEntries).Error; err != nil {
-			return fmt.Errorf("query orig lore entries for character %d in v6 migration: %w", ch.ID, err)
+		if err := tx.Where("lorebook_id = ?", cb.book.ID).Order("id asc").Find(&origEntries).Error; err != nil {
+			return fmt.Errorf("query orig lore entries for character %d in v6 migration: %w", cb.charID, err)
 		}
 		copyEntriesByID := make(map[uint64][]LoreEntry, len(copies))
 		for _, cp := range copies {
@@ -1392,7 +1510,7 @@ func migrateV5ToV6(tx *gorm.DB) error {
 			copyEntriesByID[cp.id] = rows
 		}
 
-		isMVU := reportHasMVU(ch.Report)
+		isMVU := reportHasMVU(cb.report)
 		if !isMVU {
 			for _, e := range origEntries {
 				if e.MVURole != "" {
@@ -1428,7 +1546,7 @@ func migrateV5ToV6(tx *gorm.DB) error {
 			}
 		}
 
-		rawEnabled := parseRawCardBookEnabled([]byte(ch.RawJSON))
+		rawEnabled := parseRawCardBookEnabled([]byte(cb.rawJSON))
 		for _, cp := range copies {
 			for _, e := range copyEntriesByID[cp.id] {
 				newRole := ClassifyMVULoreEntry(e.Title, e.Content)
@@ -1455,69 +1573,30 @@ func migrateV5ToV6(tx *gorm.DB) error {
 	return nil
 }
 
+// pickCopySourceForV6 picks the owning character book index (lowest book ID) from candidates,
+// preferring characters whose chats actually bind copyID. candidates must be sorted by book.ID asc.
+func pickCopySourceForV6(charBooks []v6CharBook, candidates []int, copyID uint64, boundChars map[uint64]bool, allowUnboundFallback bool) (int, bool) {
+	firstFallback := -1
+	for _, idx := range candidates {
+		cb := charBooks[idx]
+		if cb.book.ID == copyID {
+			continue
+		}
+		if boundChars[cb.charID] {
+			return idx, true
+		}
+		if firstFallback == -1 {
+			firstFallback = idx
+		}
+	}
+	if allowUnboundFallback && firstFallback != -1 {
+		return firstFallback, true
+	}
+	return -1, false
+}
+
 func oldImporterForcedDisabled(e LoreEntry, newRole string) bool {
 	return e.MVURole == "rule" ||
 		e.MVURole == "initvar" ||
 		(e.MVURole == "output_format" && (newRole == "output_format" || reMVUTagMention.MatchString(e.Content)))
-}
-
-func findLorebookCopiesForV6(tx *gorm.DB, charID uint64, orig *Lorebook, hasChatLorebooks bool) ([]lorebookCopyMatch, error) {
-	seen := map[uint64]bool{}
-	var out []lorebookCopyMatch
-
-	var marked []Lorebook
-	if err := tx.Select("id").Where("source_lorebook_id = ? AND id <> ?", orig.ID, orig.ID).Order("id asc").Find(&marked).Error; err != nil {
-		return nil, err
-	}
-	for _, lb := range marked {
-		if !seen[lb.ID] {
-			seen[lb.ID] = true
-			out = append(out, lorebookCopyMatch{id: lb.ID, alreadyMarked: true})
-		}
-	}
-
-	if orig.RawJSON != "" {
-		var byRaw []Lorebook
-		if err := tx.Select("id").
-			Where("id <> ? AND character_id IS NULL AND source_lorebook_id IS NULL AND raw_json = ?", orig.ID, orig.RawJSON).
-			Order("id asc").
-			Find(&byRaw).Error; err != nil {
-			return nil, err
-		}
-		for _, lb := range byRaw {
-			if !seen[lb.ID] {
-				seen[lb.ID] = true
-				out = append(out, lorebookCopyMatch{id: lb.ID, alreadyMarked: false})
-			}
-		}
-		return out, nil
-	}
-
-	// Fallback for synthetic/stripped books where raw_json is empty on both original and copy.
-	if hasChatLorebooks && orig.Name != "" {
-		var boundIDs []uint64
-		if err := tx.Table("chat_lorebooks cl").
-			Joins("JOIN chats c ON c.id = cl.chat_id").
-			Where("c.character_id = ? AND cl.lorebook_id <> ?", charID, orig.ID).
-			Distinct("cl.lorebook_id").
-			Pluck("cl.lorebook_id", &boundIDs).Error; err != nil {
-			return nil, err
-		}
-		if len(boundIDs) > 0 {
-			var byName []Lorebook
-			if err := tx.Select("id").
-				Where("id IN ? AND character_id IS NULL AND source_lorebook_id IS NULL AND raw_json = '' AND name = ?", boundIDs, orig.Name+" 副本").
-				Order("id asc").
-				Find(&byName).Error; err != nil {
-				return nil, err
-			}
-			for _, lb := range byName {
-				if !seen[lb.ID] {
-					seen[lb.ID] = true
-					out = append(out, lorebookCopyMatch{id: lb.ID, alreadyMarked: false})
-				}
-			}
-		}
-	}
-	return out, nil
 }

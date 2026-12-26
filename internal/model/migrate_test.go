@@ -1204,3 +1204,220 @@ func TestMigrateV5ToV6(t *testing.T) {
 		t.Fatal("idempotent rerun of migrateV5ToV6 must not re-enable a user-disabled entry after v6 already marked the copy")
 	}
 }
+
+func TestMigrateV5ToV6DuplicateRawJSONCopyAssignment(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.AutoMigrate(allModels...); err != nil {
+		t.Fatalf("AutoMigrate allModels: %v", err)
+	}
+	if err := db.Create(&SchemaVersion{Version: 5}).Error; err != nil {
+		t.Fatalf("seed schema_version=5: %v", err)
+	}
+
+	rawCard := `{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "DupCard",
+			"character_book": {
+				"entries": [
+					{"id": 1, "comment": "[mvu_update]变量更新规则", "enabled": true},
+					{"id": 2, "comment": "正文输出格式", "enabled": true},
+					{"id": 3, "comment": "作者禁用规则", "enabled": false}
+				]
+			}
+		}
+	}`
+	ruleContent := "---\n变量更新规则:\n  金钱: 用 <JSONPatch> 变更"
+	proseContent := "每段不超过三行，对白单独成行。"
+
+	// Two separate imports of the exact same card (identical raw_json).
+	bookA := Lorebook{Name: "DupCard Book", RawJSON: LongText(rawCard)}
+	bookB := Lorebook{Name: "DupCard Book", RawJSON: LongText(rawCard)}
+	if err := db.Create(&bookA).Error; err != nil {
+		t.Fatalf("create bookA: %v", err)
+	}
+	if err := db.Create(&bookB).Error; err != nil {
+		t.Fatalf("create bookB: %v", err)
+	}
+	charA := Character{
+		Name:       "DupCard A",
+		LorebookID: &bookA.ID,
+		RawJSON:    LongText(rawCard),
+		Report:     ImportReport{MVU: &MVUReport{Signals: []string{"lore_initvar_title"}}},
+	}
+	charB := Character{
+		Name:       "DupCard B",
+		LorebookID: &bookB.ID,
+		RawJSON:    LongText(rawCard),
+		Report:     ImportReport{MVU: &MVUReport{Signals: []string{"lore_initvar_title"}}},
+	}
+	if err := db.Create(&charA).Error; err != nil {
+		t.Fatalf("create charA: %v", err)
+	}
+	if err := db.Create(&charB).Error; err != nil {
+		t.Fatalf("create charB: %v", err)
+	}
+	if err := db.Model(&bookA).Update("character_id", charA.ID).Error; err != nil {
+		t.Fatalf("link bookA: %v", err)
+	}
+	if err := db.Model(&bookB).Update("character_id", charB.ID).Error; err != nil {
+		t.Fatalf("link bookB: %v", err)
+	}
+
+	// Copy for A, copy only for B (renamed), unbound copy, and copy bound to both A and B.
+	copyA := Lorebook{Name: "A 的副本", RawJSON: LongText(rawCard)}
+	copyB := Lorebook{Name: "B 的副本", RawJSON: LongText(rawCard)}
+	copyUnbound := Lorebook{Name: "未绑定副本", RawJSON: LongText(rawCard)}
+	copySharedAB := Lorebook{Name: "AB 共用副本", RawJSON: LongText(rawCard)}
+	for _, cp := range []*Lorebook{&copyA, &copyB, &copyUnbound, &copySharedAB} {
+		if err := db.Create(cp).Error; err != nil {
+			t.Fatalf("create copy %s: %v", cp.Name, err)
+		}
+	}
+
+	// Same ambiguity for empty raw_json name fallback.
+	emptyA := Lorebook{Name: "DupEmpty"}
+	emptyB := Lorebook{Name: "DupEmpty"}
+	if err := db.Create(&emptyA).Error; err != nil {
+		t.Fatalf("create emptyA: %v", err)
+	}
+	if err := db.Create(&emptyB).Error; err != nil {
+		t.Fatalf("create emptyB: %v", err)
+	}
+	emptyCharA := Character{
+		Name:       "DupEmpty A",
+		LorebookID: &emptyA.ID,
+		RawJSON:    LongText(rawCard),
+		Report:     ImportReport{MVU: &MVUReport{Signals: []string{"lore_initvar_title"}}},
+	}
+	emptyCharB := Character{
+		Name:       "DupEmpty B",
+		LorebookID: &emptyB.ID,
+		RawJSON:    LongText(rawCard),
+		Report:     ImportReport{MVU: &MVUReport{Signals: []string{"lore_initvar_title"}}},
+	}
+	if err := db.Create(&emptyCharA).Error; err != nil {
+		t.Fatalf("create emptyCharA: %v", err)
+	}
+	if err := db.Create(&emptyCharB).Error; err != nil {
+		t.Fatalf("create emptyCharB: %v", err)
+	}
+	if err := db.Model(&emptyA).Update("character_id", emptyCharA.ID).Error; err != nil {
+		t.Fatalf("link emptyA: %v", err)
+	}
+	if err := db.Model(&emptyB).Update("character_id", emptyCharB.ID).Error; err != nil {
+		t.Fatalf("link emptyB: %v", err)
+	}
+	emptyCopyB := Lorebook{Name: "DupEmpty 副本"}
+	emptyCopyUnbound := Lorebook{Name: "DupEmpty 副本"}
+	if err := db.Create(&emptyCopyB).Error; err != nil {
+		t.Fatalf("create emptyCopyB: %v", err)
+	}
+	if err := db.Create(&emptyCopyUnbound).Error; err != nil {
+		t.Fatalf("create emptyCopyUnbound: %v", err)
+	}
+
+	chats := []Chat{
+		{CharacterID: charA.ID, Title: "Chat A"},
+		{CharacterID: charB.ID, Title: "Chat B"},
+		{CharacterID: emptyCharB.ID, Title: "Empty Chat B"},
+	}
+	if err := db.Create(&chats).Error; err != nil {
+		t.Fatalf("create chats: %v", err)
+	}
+	if err := db.Create(&[]ChatLorebook{
+		{ChatID: chats[0].ID, LorebookID: copyA.ID, Position: 0},
+		{ChatID: chats[0].ID, LorebookID: copySharedAB.ID, Position: 1},
+		{ChatID: chats[1].ID, LorebookID: copyB.ID, Position: 0},
+		{ChatID: chats[1].ID, LorebookID: copySharedAB.ID, Position: 1},
+		{ChatID: chats[2].ID, LorebookID: emptyCopyB.ID, Position: 0},
+	}).Error; err != nil {
+		t.Fatalf("create chat_lorebooks: %v", err)
+	}
+
+	// Seed disabled rules and misclassified prose entries across all copies.
+	for _, bookID := range []uint64{copyA.ID, copyB.ID, copyUnbound.ID, copySharedAB.ID, emptyCopyB.ID} {
+		if err := db.Create(&[]LoreEntry{
+			{LorebookID: bookID, SourceUID: 1, Title: "[mvu_update]变量更新规则", Content: ruleContent, Enabled: false, MVURole: "rule"},
+			{LorebookID: bookID, SourceUID: 2, Title: "正文输出格式", Content: proseContent, Enabled: false, MVURole: "output_format"},
+			{LorebookID: bookID, SourceUID: 3, Title: "作者禁用规则", Content: "变量更新规则: 关", Enabled: false, MVURole: "rule"},
+		}).Error; err != nil {
+			t.Fatalf("seed entries for book %d: %v", bookID, err)
+		}
+	}
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate v5->v6 failed: %v", err)
+	}
+
+	wantSources := []struct {
+		name string
+		id   uint64
+		want *uint64
+	}{
+		{"copyA", copyA.ID, &bookA.ID},
+		{"copyB", copyB.ID, &bookB.ID},
+		{"copyUnbound", copyUnbound.ID, &bookA.ID},
+		{"copySharedAB", copySharedAB.ID, &bookA.ID},
+		{"emptyCopyB", emptyCopyB.ID, &emptyB.ID},
+		{"emptyCopyUnbound", emptyCopyUnbound.ID, nil},
+	}
+	checkSources := func(phase string) {
+		t.Helper()
+		for _, tc := range wantSources {
+			var lb Lorebook
+			if err := db.First(&lb, tc.id).Error; err != nil {
+				t.Fatalf("%s: load %s: %v", phase, tc.name, err)
+			}
+			if (lb.SourceLorebookID == nil) != (tc.want == nil) || (tc.want != nil && *lb.SourceLorebookID != *tc.want) {
+				var got any
+				if lb.SourceLorebookID != nil {
+					got = *lb.SourceLorebookID
+				}
+				var want any
+				if tc.want != nil {
+					want = *tc.want
+				}
+				t.Errorf("%s: %s source_lorebook_id = %v, want %v", phase, tc.name, got, want)
+			}
+		}
+	}
+	checkSources("first run")
+
+	// All matched copies must have been repaired once (uid=1 enabled, uid=2 role cleared and still disabled, uid=3 still disabled).
+	for _, bookID := range []uint64{copyA.ID, copyB.ID, copyUnbound.ID, copySharedAB.ID, emptyCopyB.ID} {
+		var rows []LoreEntry
+		if err := db.Where("lorebook_id = ?", bookID).Order("source_uid asc").Find(&rows).Error; err != nil {
+			t.Fatalf("query entries for book %d: %v", bookID, err)
+		}
+		if rows[0].MVURole != "rule" || !rows[0].Enabled {
+			t.Errorf("book %d uid=1: got (%q, %v), want (\"rule\", true)", bookID, rows[0].MVURole, rows[0].Enabled)
+		}
+		if rows[1].MVURole != "" || rows[1].Enabled {
+			t.Errorf("book %d uid=2: got (%q, %v), want (\"\", false)", bookID, rows[1].MVURole, rows[1].Enabled)
+		}
+		if rows[2].MVURole != "rule" || rows[2].Enabled {
+			t.Errorf("book %d uid=3: got (%q, %v), want (\"rule\", false)", bookID, rows[2].MVURole, rows[2].Enabled)
+		}
+	}
+
+	// Rerun idempotency: user disables uid=1 on every copy, then rerun migrateV5ToV6 directly.
+	allCopies := []uint64{copyA.ID, copyB.ID, copyUnbound.ID, copySharedAB.ID, emptyCopyB.ID}
+	if err := db.Model(&LoreEntry{}).Where("lorebook_id IN ? AND source_uid = ?", allCopies, 1).Update("enabled", false).Error; err != nil {
+		t.Fatalf("disable uid=1 on copies: %v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error { return migrateV5ToV6(tx) }); err != nil {
+		t.Fatalf("rerun migrateV5ToV6: %v", err)
+	}
+	checkSources("rerun")
+	for _, bookID := range allCopies {
+		var e LoreEntry
+		if err := db.Where("lorebook_id = ? AND source_uid = ?", bookID, 1).First(&e).Error; err != nil {
+			t.Fatalf("query book %d uid=1 after rerun: %v", bookID, err)
+		}
+		if e.Enabled {
+			t.Errorf("book %d uid=1 was re-enabled on rerun", bookID)
+		}
+	}
+}
