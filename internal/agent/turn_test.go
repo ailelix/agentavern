@@ -933,3 +933,57 @@ func TestRetainedWebToolSteps(t *testing.T) {
 		t.Fatalf("expected wiki_search retained in ToolEvents, got %+v", te)
 	}
 }
+
+func TestLiveToolCallEventUsesReadableLoreSummary(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+	if len(lore) == 0 {
+		t.Fatal("expected lore entries in fixture")
+	}
+	targetLore := lore[0]
+	books := map[uint64]string{targetLore.LorebookID: "测试世界书"}
+
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "查一下设定", Status: "committed"}
+	if err := st.AppendMessage(ctx, u); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	branch, _ := st.Branch(ctx, u.ID)
+
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 8)
+		go func() {
+			defer close(out)
+			callIn, _ := json.Marshal(map[string]any{"ids": []uint64{targetLore.ID}})
+			out <- llm.Event{Kind: llm.EventToolCall, Step: 1, ToolCall: &llm.ToolCall{ID: "lr1", Name: "lore_read", Input: callIn}}
+			out <- llm.Event{Kind: llm.EventToolResult, Step: 1, ToolResult: &llm.ToolResult{CallID: "lr1", Name: "lore_read", Output: "ok"}}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 1, HadToolCalls: true}
+			out <- llm.Event{Kind: llm.EventText, Step: 2, Text: "已完成"}
+			out <- llm.Event{Kind: llm.EventStepEnd, Step: 2, HadToolCalls: false, Text: "已完成"}
+			out <- llm.Event{Kind: llm.EventDone}
+		}()
+		return out, nil
+	}
+
+	var gotSummary string
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       fakeRun,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Lorebooks:   books,
+		Branch:      branch,
+		Target:      conn,
+		ParentMsgID: u.ID,
+	}, func(ev Event) {
+		if ev.Kind == "tool_call" && ev.Name == "lore_read" {
+			gotSummary = ev.Summary
+		}
+	})
+
+	want := "测试世界书 · " + targetLore.Title
+	if gotSummary != want {
+		t.Fatalf("live tool_call summary = %q, want %q", gotSummary, want)
+	}
+}

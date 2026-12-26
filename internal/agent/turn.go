@@ -19,6 +19,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
+	"github.com/ailelix/AgenTavern/internal/toolview"
 )
 
 const (
@@ -330,6 +331,8 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		stepSummaries = append(stepSummaries, *kwSummary)
 	}
 
+	loreNames := toolview.NewLoreNames(in.Lore, in.Lorebooks)
+
 	// Step 2: Main Agent loop.
 	rec := newMetricsRecorder(time.Now)
 	evCh, err := runFn(streamCtx, in.Target, built.Request, mainTools, maxSteps, "auto")
@@ -353,6 +356,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	res, err := consumeLoopEvents(evCh, emit, consumeOpts{
 		forwardText: true,
 		forwardTool: true,
+		lore:        loreNames,
 		onEvent:     rec.onEvent,
 	})
 	if err != nil {
@@ -388,6 +392,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		fbRes, err := consumeLoopEvents(fallbackCh, emit, consumeOpts{
 			forwardText: true,
 			stepOffset:  nextStepOffset(stepSummaries),
+			lore:        loreNames,
 			onEvent:     rec.onEvent,
 		})
 		if err != nil {
@@ -432,6 +437,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			forwardText: false,
 			forwardTool: true,
 			stepOffset:  nextStepOffset(stepSummaries),
+			lore:        loreNames,
 			onEvent:     rec.onEvent,
 		})
 		if err != nil {
@@ -576,6 +582,7 @@ type consumeOpts struct {
 	forwardText bool
 	forwardTool bool
 	stepOffset  int
+	lore        toolview.LoreNames
 	onEvent     func(llm.Event)
 }
 
@@ -706,7 +713,7 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 						Kind:    "tool_call",
 						Step:    opts.stepOffset + step,
 						Name:    ev.ToolCall.Name,
-						Summary: summarizeToolCall(*ev.ToolCall),
+						Summary: toolview.Summarize(*ev.ToolCall, nil, opts.lore),
 					})
 				}
 			}
@@ -828,14 +835,6 @@ func truncateWithEllipsis(s string, max int) string {
 		return s
 	}
 	return string(runes[:max]) + "…"
-}
-
-func summarizeToolCall(tc llm.ToolCall) string {
-	s := strings.TrimSpace(string(tc.Input))
-	if s == "" || s == "{}" {
-		return tc.Name
-	}
-	return tc.Name + " " + truncateRunes(s, 80)
 }
 
 func summarizeToolResult(tr llm.ToolResult) string {

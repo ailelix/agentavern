@@ -16,6 +16,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/store"
+	"github.com/ailelix/AgenTavern/internal/toolview"
 )
 
 const (
@@ -176,6 +177,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	res, err := consumeLoopEvents(evCh, emit, consumeOpts{
 		forwardText: true,
 		forwardTool: true,
+		lore:        toolview.NewLoreNames(in.Lore, in.Lorebooks),
 	})
 	if err != nil {
 		finishFailedPolish(ctx, in.Store, log, run.ID, secrets, original, edits, res.reasoning, err, emit)

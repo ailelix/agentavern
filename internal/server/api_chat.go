@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -24,6 +23,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
 	"github.com/ailelix/AgenTavern/internal/store"
+	"github.com/ailelix/AgenTavern/internal/toolview"
 )
 
 type chatListItem struct {
@@ -1351,11 +1351,11 @@ func (s *Server) buildSingleMessageDTO(ctx context.Context, chatID uint64, msg m
 	return s.buildMessageDTO(ctx, msg, floor, loreTitles)
 }
 
-func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int, loreTitles map[uint64]string) (messageDTO, error) {
+func (s *Server) buildMessageDTO(ctx context.Context, m model.Message, floor int, loreTitles toolview.LoreNames) (messageDTO, error) {
 	return s.buildMessageDTOWithSiblings(ctx, m, floor, loreTitles, nil, false)
 }
 
-func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Message, floor int, loreTitles map[uint64]string, preloadedSiblings []model.Message, hasPreloaded bool) (messageDTO, error) {
+func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Message, floor int, loreTitles toolview.LoreNames, preloadedSiblings []model.Message, hasPreloaded bool) (messageDTO, error) {
 	siblings := preloadedSiblings
 	if !hasPreloaded {
 		var err error
@@ -1418,19 +1418,15 @@ func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Messag
 	}, nil
 }
 
-func (s *Server) loadChatLoreTitles(ctx context.Context, chatID uint64) map[uint64]string {
-	entries, _, err := s.store.ChatLoreEntries(ctx, chatID)
+func (s *Server) loadChatLoreTitles(ctx context.Context, chatID uint64) toolview.LoreNames {
+	entries, books, err := s.store.ChatLoreEntries(ctx, chatID)
 	if err != nil {
 		return nil
 	}
-	out := make(map[uint64]string, len(entries))
-	for _, e := range entries {
-		out[e.ID] = e.Title
-	}
-	return out
+	return toolview.NewLoreNames(entries, books)
 }
 
-func parseToolStepDTOs(raw string, loreTitles map[uint64]string) []toolStepDTO {
+func parseToolStepDTOs(raw string, loreTitles toolview.LoreNames) []toolStepDTO {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return []toolStepDTO{}
@@ -1446,97 +1442,19 @@ func parseToolStepDTOs(raw string, loreTitles map[uint64]string) []toolStepDTO {
 			resByID[r.CallID] = r
 		}
 		for i, c := range step.Calls {
-			var res llm.ToolResult
+			var resPtr *llm.ToolResult
 			if r, ok := resByID[c.ID]; ok {
-				res = r
+				resCopy := r
+				resPtr = &resCopy
 			} else if i < len(step.Results) {
-				res = step.Results[i]
+				resCopy := step.Results[i]
+				resPtr = &resCopy
 			}
 			out = append(out, toolStepDTO{
 				Name:    c.Name,
-				Summary: summarizeToolStep(c, res, loreTitles),
+				Summary: toolview.Summarize(c, resPtr, loreTitles),
 			})
 		}
 	}
 	return out
-}
-
-func summarizeToolStep(c llm.ToolCall, r llm.ToolResult, loreTitles map[uint64]string) string {
-	switch c.Name {
-	case "lore_read":
-		var args struct {
-			ID  uint64   `json:"id"`
-			IDS []uint64 `json:"ids"`
-		}
-		if json.Unmarshal(c.Input, &args) == nil {
-			var labels []string
-			addLabel := func(id uint64) {
-				if id == 0 {
-					return
-				}
-				if title := loreTitles[id]; title != "" {
-					labels = append(labels, title)
-				} else {
-					labels = append(labels, fmt.Sprintf("#%d", id))
-				}
-			}
-			addLabel(args.ID)
-			for _, id := range args.IDS {
-				addLabel(id)
-			}
-			if len(labels) > 0 {
-				return "lore_read：" + strings.Join(labels, "、")
-			}
-		}
-	case "lore_search", "history_search", "wiki_search", "web_search":
-		var args struct {
-			Query string `json:"query"`
-		}
-		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.Query) != "" {
-			return c.Name + "：" + strings.TrimSpace(args.Query)
-		}
-	case "web_fetch":
-		var args struct {
-			URL string `json:"url"`
-		}
-		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.URL) != "" {
-			return "web_fetch：" + strings.TrimSpace(args.URL)
-		}
-	case "history_read":
-		var args struct {
-			From int `json:"from"`
-			To   int `json:"to"`
-		}
-		if json.Unmarshal(c.Input, &args) == nil {
-			return fmt.Sprintf("history_read：#%d–#%d", args.From, args.To)
-		}
-	case "dice_roll":
-		var args struct {
-			Expr string `json:"expr"`
-		}
-		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.Expr) != "" {
-			expr := strings.TrimSpace(args.Expr)
-			if idx := strings.LastIndex(r.Output, "总和 = "); idx >= 0 {
-				sum := strings.TrimSpace(r.Output[idx+len("总和 = "):])
-				return fmt.Sprintf("dice_roll：%s=%s", expr, sum)
-			}
-			return "dice_roll：" + expr
-		}
-	case "state_get":
-		var args struct {
-			Path string `json:"path"`
-		}
-		if json.Unmarshal(c.Input, &args) == nil && strings.TrimSpace(args.Path) != "" {
-			return "state_get：" + strings.TrimSpace(args.Path)
-		}
-		return "state_get：完整状态"
-	case "state_patch":
-		var args struct {
-			Ops []json.RawMessage `json:"ops"`
-		}
-		if json.Unmarshal(c.Input, &args) == nil {
-			return fmt.Sprintf("state_patch：%d 项变更", len(args.Ops))
-		}
-	}
-	return c.Name
 }
