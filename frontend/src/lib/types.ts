@@ -555,6 +555,15 @@ export interface ToolStep {
 	summary: string;
 }
 
+export interface MessageRevision {
+	kind: 'polish' | 'fix';
+	instruction: string;
+	edit_count: number;
+	rewrite: boolean;
+	tool_steps: ToolStep[];
+	created_at: string;
+}
+
 export interface SwipeInfo {
 	index: number;
 	total: number;
@@ -654,6 +663,7 @@ export interface ChatMessage {
 	is_hidden?: boolean;
 	extra?: Record<string, unknown>;
 	tool_steps: ToolStep[];
+	revisions?: MessageRevision[];
 	swipe: SwipeInfo;
 	metrics: MessageMetrics | null;
 	swipes?: ChatMessageSwipe[];

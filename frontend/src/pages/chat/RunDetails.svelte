@@ -4,6 +4,7 @@
 
 	interface CallSummary {
 		name: string;
+		summary?: string;
 		input?: string;
 		output?: string;
 		error?: string | boolean;
@@ -30,8 +31,10 @@
 	}
 
 	interface PolishRunSteps {
+		instruction?: string;
 		original: string;
 		edits: PolishEdit[];
+		steps?: StepSummary[];
 		reasoning?: string;
 	}
 
@@ -41,12 +44,11 @@
 		return typeof v === 'object' && v !== null && !Array.isArray(v);
 	}
 
-	function parseTurnSteps(steps: unknown): TurnRunSteps | null {
-		if (!isRecord(steps) || !('steps' in steps)) return null;
-		const rawSteps = steps.steps;
-		if (rawSteps !== null && !Array.isArray(rawSteps)) return null;
+	function parseStepSummaries(rawSteps: unknown): StepSummary[] | null {
+		if (rawSteps === null || rawSteps === undefined) return [];
+		if (!Array.isArray(rawSteps)) return null;
 		const list: StepSummary[] = [];
-		for (const item of rawSteps ?? []) {
+		for (const item of rawSteps) {
 			if (!isRecord(item) || typeof item.step !== 'number') return null;
 			list.push({
 				step: item.step,
@@ -61,6 +63,7 @@
 							.filter((c): c is Record<string, unknown> => isRecord(c) && typeof c.name === 'string')
 							.map((c) => ({
 								name: c.name as string,
+								summary: typeof c.summary === 'string' ? c.summary : undefined,
 								input: typeof c.input === 'string' ? c.input : undefined,
 								output: typeof c.output === 'string' ? c.output : undefined,
 								error:
@@ -73,6 +76,13 @@
 				text_len: typeof item.text_len === 'number' ? item.text_len : undefined
 			});
 		}
+		return list;
+	}
+
+	function parseTurnSteps(steps: unknown): TurnRunSteps | null {
+		if (!isRecord(steps) || !('steps' in steps)) return null;
+		const list = parseStepSummaries(steps.steps);
+		if (list === null) return null;
 		return {
 			steps: list,
 			reasoning: typeof steps.reasoning === 'string' ? steps.reasoning : undefined
@@ -90,9 +100,12 @@
 			}
 			edits.push({ old: item.old, new: item.new });
 		}
+		const toolSteps = parseStepSummaries(steps.steps) ?? undefined;
 		return {
+			instruction: typeof steps.instruction === 'string' ? steps.instruction : undefined,
 			original: steps.original,
 			edits,
+			steps: toolSteps,
 			reasoning: typeof steps.reasoning === 'string' ? steps.reasoning : undefined
 		};
 	}
@@ -172,7 +185,9 @@
 										{#if call.error}
 											<span class="badge warn">{t('chat.callError')}</span>
 										{/if}
-										{#if call.input}
+										{#if call.summary?.trim()}
+											<span class="rd-call-summary">{call.summary}</span>
+										{:else if call.input}
 											<code class="rd-call-input">{summarizeInput(call.input)}</code>
 										{/if}
 									</div>
@@ -208,6 +223,52 @@
 		</details>
 	{/if}
 {:else if polishData}
+	{#if polishData.instruction?.trim()}
+		<div class="rd-summary muted">{polishData.instruction}</div>
+	{/if}
+	{#if polishData.steps && polishData.steps.length > 0}
+		<div class="rd-steps">
+			{#each polishData.steps as step, idx (`${step.step}-${idx}`)}
+				{@const hasCalls = (step.calls?.length ?? 0) > 0 || (step.tools?.length ?? 0) > 0}
+				{#if hasCalls}
+					<div class="rd-step">
+						<div class="rd-step-head">
+							<span class="rd-step-num">#{step.step}</span>
+						</div>
+						{#if step.calls && step.calls.length > 0}
+							<div class="rd-calls">
+								{#each step.calls as call, cidx (`${call.name}-${cidx}`)}
+									<div class="rd-call">
+										<div class="rd-call-head">
+											<span class="rd-tool-name">{call.name}</span>
+											{#if call.error}
+												<span class="badge warn">{t('chat.callError')}</span>
+											{/if}
+											{#if call.summary?.trim()}
+												<span class="rd-call-summary">{call.summary}</span>
+											{:else if call.input}
+												<code class="rd-call-input">{summarizeInput(call.input)}</code>
+											{/if}
+										</div>
+										{#if call.error || call.output}
+											<details class="rd-fold">
+												<summary>
+													{call.error ? t('chat.viewError') : t('chat.viewResult')}
+												</summary>
+												<pre class="rd-pre">{typeof call.error === 'string' && call.error
+														? call.error
+														: (call.output ?? '')}</pre>
+											</details>
+										{/if}
+									</div>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			{/each}
+		</div>
+	{/if}
 	<div class="rd-polish">
 		<div class="rd-polish-col">
 			<div class="rd-col-title muted">{t('chat.polishOriginal')}</div>
@@ -329,6 +390,12 @@
 		font-family: var(--font-mono);
 		font-size: 11px;
 		color: var(--accent);
+	}
+
+	.rd-call-summary {
+		font-size: 11.5px;
+		color: var(--text);
+		overflow-wrap: anywhere;
 	}
 
 	.rd-call-input {

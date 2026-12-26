@@ -30,6 +30,7 @@
 		generating: boolean;
 		isPolishing: boolean;
 		polishDraftText: string;
+		liveTools?: string[];
 		/** While this message is being regenerated in place: replaces the body, keeps header/footer. */
 		live?: Snippet;
 		editFrame: EditFrame | null;
@@ -62,6 +63,7 @@
 		generating,
 		isPolishing,
 		polishDraftText,
+		liveTools = [],
 		live,
 		editFrame,
 		editing,
@@ -312,8 +314,16 @@
 			<ProcessFold
 				scratch={msg.scratch}
 				toolSteps={msg.tool_steps}
+				revisions={msg.revisions ?? []}
 				onopenDetails={msg.id > 0 ? onopenRuns : undefined}
 			/>
+		{/if}
+		{#if isPolishing && liveTools.length > 0}
+			<div class="live-tools">
+				{#each liveTools as line, i (i)}
+					<div class="live-line muted">{line}</div>
+				{/each}
+			</div>
 		{/if}
 
 		{#if live}
@@ -831,5 +841,21 @@
 	.mono {
 		font-family: var(--font-mono);
 		font-variant-numeric: tabular-nums;
+	}
+
+	.live-tools {
+		margin: 4px 0 6px;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-width: 0;
+	}
+
+	.live-line {
+		font-size: 12.5px;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		border-left: 2px solid var(--line);
+		padding-left: 8px;
 	}
 </style>

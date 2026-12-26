@@ -19,7 +19,12 @@
 	import { activityLabel } from './chat/activity.ts';
 	import { DraftEditPlayer, type EditFrame } from './chat/draftEditPlayer.ts';
 	import { nextFollowBottom } from './chat/followBottom.ts';
-	import { consumeChatSSE, formatToolEventLine, type StreamMode } from './chat/stream.ts';
+	import {
+		consumeChatSSE,
+		formatToolEventLine,
+		isDraftTool,
+		type StreamMode
+	} from './chat/stream.ts';
 	import { t } from '../i18n/index.ts';
 	import { api, ApiError, openGetSSE, postSSE, subscribeJobs } from '../lib/api.ts';
 	import { compatReport, type CompatReportSnapshot } from '../lib/compatReport.ts';
@@ -990,8 +995,21 @@
 		}
 	}
 
+	function polishDisplayText(originalContent: string): string {
+		const trimmed = streamText.trim();
+		if (trimmed && trimmed.length >= 0.3 * originalContent.length) {
+			return streamText;
+		}
+		return polishDraftText;
+	}
+
 	const editPlayer = new DraftEditPlayer({
-		getText: () => (streamMode === 'polish' ? streamText || polishDraftText : streamText),
+		getText: () =>
+			streamMode === 'polish'
+				? polishDisplayText(
+						chat?.messages.find((m) => m.id === polishTargetId)?.content ?? polishDraftText
+					)
+				: streamText,
 		apply: applyDraftEdit,
 		onframe: (frame) => {
 			editFrame = frame;
@@ -1121,10 +1139,13 @@
 			const mvuTargetFloor = saved?.floor ?? generatedFloor;
 			const mvuTargetMsg =
 				fresh.messages.find((message) => message.floor === mvuTargetFloor) ?? saved ?? null;
-			if (!getLoadedCompat() && isMvuPendingMessage(mvuTargetMsg)) {
-				await ensureCompatLoaded(fresh.id);
+			let mvuCommitted = false;
+			if (mode !== 'polish') {
+				if (!getLoadedCompat() && isMvuPendingMessage(mvuTargetMsg)) {
+					await ensureCompatLoaded(fresh.id);
+				}
+				mvuCommitted = await maybeAutoParseMvuMessageIfLoaded(saved?.floor);
 			}
-			const mvuCommitted = await maybeAutoParseMvuMessageIfLoaded(saved?.floor);
 			const currentChat = mvuCommitted && chat?.id === chatId ? chat : fresh;
 			await emitMvuVariableUpdatesIfLoaded(oldMvuData);
 			finishGenerationInjectsIfLoaded();
@@ -1296,6 +1317,7 @@
 					},
 					onToolCall: (_step, name, summary) => {
 						activityTool = name;
+						if (streamMode === 'polish' && isDraftTool(name)) return;
 						streamTools = [...streamTools, formatToolEventLine(name, summary)];
 					},
 					onToolResult: () => {
@@ -1579,7 +1601,8 @@
 								{isLastMessage}
 								{generating}
 								{isPolishing}
-								polishDraftText={streamText || polishDraftText}
+								polishDraftText={isPolishing ? polishDisplayText(msg.content) : polishDraftText}
+								liveTools={isPolishing ? streamTools : []}
 								live={regenInPlaceId === msg.id && (generating || streamError)
 									? liveProgress
 									: undefined}

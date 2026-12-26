@@ -1,6 +1,6 @@
 import { t } from '../../i18n/index.ts';
 import { ApiError } from '../../lib/apiError.ts';
-import type { ChatMessage } from '../../lib/types.ts';
+import type { ChatMessage, MessageRevision } from '../../lib/types.ts';
 
 export type StreamMode = 'send' | 'regenerate' | 'polish';
 
@@ -34,6 +34,62 @@ const KNOWN_TOOLS = new Set([
 	'web_search',
 	'web_fetch'
 ]);
+
+const DRAFT_TOOLS = new Set(['read_draft', 'edit_draft', 'commit_draft']);
+
+export function isDraftTool(name: string): boolean {
+	return DRAFT_TOOLS.has(name);
+}
+
+export function processSummary(
+	toolCount: number,
+	revisions: readonly MessageRevision[] = []
+): string {
+	const parts: string[] = [];
+	if (toolCount > 0) {
+		parts.push(t('chat.toolCallsCount', { count: toolCount }));
+	}
+	let polishCount = 0;
+	let fixCount = 0;
+	for (const rev of revisions) {
+		if (rev.kind === 'fix') fixCount += 1;
+		else polishCount += 1;
+	}
+	if (polishCount > 0) {
+		parts.push(t('chat.revisionPolishCount', { count: polishCount }));
+	}
+	if (fixCount > 0) {
+		parts.push(t('chat.revisionFixCount', { count: fixCount }));
+	}
+	return parts.length > 0 ? parts.join(' · ') : t('chat.processLabel');
+}
+
+export function revisionLines(rev: MessageRevision): {
+	title: string;
+	fullInstruction: string;
+	items: string[];
+} {
+	const instruction = (rev.instruction ?? '').trim();
+	const title =
+		rev.kind === 'fix'
+			? instruction
+				? t('chat.revisionFixTitle', { instruction })
+				: t('chat.revisionFixPlain')
+			: instruction
+				? t('chat.revisionPolishTitle', { instruction })
+				: t('chat.revisionPolishPlain');
+	const items: string[] = [];
+	for (const step of rev.tool_steps ?? []) {
+		if (isDraftTool(step.name)) continue;
+		items.push(formatToolEventLine(step.name, step.summary));
+	}
+	if (rev.rewrite) {
+		items.push(t('chat.revisionRewrite'));
+	} else if (rev.edit_count > 0) {
+		items.push(t('chat.revisionEdited', { count: rev.edit_count }));
+	}
+	return { title, fullInstruction: instruction, items };
+}
 
 export function formatToolEventLine(name: string, summary: string): string {
 	const label = KNOWN_TOOLS.has(name) ? t(`tool.${name}`) : name || 'tool';

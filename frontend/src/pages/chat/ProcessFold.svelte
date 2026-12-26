@@ -1,25 +1,22 @@
 <script lang="ts">
 	import { t } from '../../i18n/index.ts';
-	import type { ToolStep } from '../../lib/types.ts';
-	import { formatToolEventLine } from './stream.ts';
+	import type { MessageRevision, ToolStep } from '../../lib/types.ts';
+	import { formatToolEventLine, processSummary, revisionLines } from './stream.ts';
 
 	interface Props {
 		scratch: string;
 		toolSteps: ToolStep[];
+		revisions?: MessageRevision[];
 		onopenDetails?: () => void;
 	}
 
-	let { scratch, toolSteps, onopenDetails }: Props = $props();
+	let { scratch, toolSteps, revisions = [], onopenDetails }: Props = $props();
 
-	let summaryText = $derived.by(() => {
-		if (toolSteps.length > 0) {
-			return t('chat.toolCallsCount', { count: toolSteps.length });
-		}
-		return t('chat.processLabel');
-	});
+	let summaryText = $derived(processSummary(toolSteps.length, revisions));
+	let revRows = $derived(revisions.map((r) => revisionLines(r)));
 </script>
 
-{#if scratch.trim() || toolSteps.length > 0}
+{#if scratch.trim() || toolSteps.length > 0 || revisions.length > 0}
 	<details class="fold">
 		<summary class="fold-summary">
 			<span class="fold-text">{summaryText}</span>
@@ -38,6 +35,22 @@
 					{/each}
 				</ul>
 			{/if}
+			{#if revRows.length > 0}
+				<div class="rev-list">
+					{#each revRows as row, i (i)}
+						<div class="rev-item">
+							<div class="rev-title" title={row.fullInstruction || row.title}>{row.title}</div>
+							{#if row.items.length > 0}
+								<ul class="rev-steps">
+									{#each row.items as line, j (j)}
+										<li>{line}</li>
+									{/each}
+								</ul>
+							{/if}
+						</div>
+					{/each}
+				</div>
+			{/if}
 			{#if onopenDetails}
 				<button type="button" class="details-btn" onclick={onopenDetails}>
 					{t('chat.openRunDetails')}
@@ -53,6 +66,7 @@
 		border-left: 2px solid var(--accent);
 		padding-left: 10px;
 		font-size: 12.5px;
+		min-width: 0;
 	}
 
 	.fold-summary {
@@ -81,6 +95,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
+		min-width: 0;
 	}
 
 	.scratch-block p {
@@ -97,6 +112,34 @@
 		margin: 0;
 		padding-left: 16px;
 		color: var(--muted);
+		overflow-wrap: anywhere;
+	}
+
+	.rev-list {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		min-width: 0;
+	}
+
+	.rev-item {
+		min-width: 0;
+		color: var(--muted);
+	}
+
+	.rev-title {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--text);
+	}
+
+	.rev-steps {
+		margin: 2px 0 0;
+		padding-left: 16px;
+		list-style: none;
+		color: var(--muted);
+		overflow-wrap: anywhere;
 	}
 
 	.details-btn {
