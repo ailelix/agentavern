@@ -31,8 +31,8 @@ func openTestDB(t *testing.T) *gorm.DB {
 }
 
 func TestMigrateIdempotentAndVersionGuard(t *testing.T) {
-	if CurrentSchemaVersion != 5 {
-		t.Fatalf("expected CurrentSchemaVersion == 5, got %d", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 6 {
+		t.Fatalf("expected CurrentSchemaVersion == 6, got %d", CurrentSchemaVersion)
 	}
 
 	db := openTestDB(t)
@@ -832,4 +832,375 @@ func TestMigrateV4ToV5(t *testing.T) {
 		t.Fatalf("rerun migrateV4ToV5: %v", err)
 	}
 	verify("direct rerun")
+}
+
+func TestMigrateV4ToV5ToV6WithCopy(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.AutoMigrate(allModels...); err != nil {
+		t.Fatalf("AutoMigrate allModels: %v", err)
+	}
+	if err := db.Create(&SchemaVersion{Version: 4}).Error; err != nil {
+		t.Fatalf("seed schema_version=4: %v", err)
+	}
+
+	rawCard := `{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "MVUCard",
+			"character_book": {
+				"entries": [
+					{"id": 1, "comment": "[mvu_update]变量更新规则", "enabled": true},
+					{"id": 2, "comment": "正文输出格式", "enabled": true},
+					{"id": 3, "comment": "作者禁用规则", "enabled": false}
+				]
+			}
+		}
+	}`
+	origBook := Lorebook{Name: "MVU Book", RawJSON: LongText(rawCard)}
+	if err := db.Create(&origBook).Error; err != nil {
+		t.Fatalf("create orig book: %v", err)
+	}
+	ch := Character{
+		Name:       "MVUCard",
+		LorebookID: &origBook.ID,
+		RawJSON:    LongText(rawCard),
+		Report:     ImportReport{MVU: &MVUReport{Signals: []string{"lore_initvar_title"}}},
+	}
+	if err := db.Create(&ch).Error; err != nil {
+		t.Fatalf("create char: %v", err)
+	}
+	if err := db.Model(&origBook).Update("character_id", ch.ID).Error; err != nil {
+		t.Fatalf("link orig book: %v", err)
+	}
+	copyBook := Lorebook{Name: "MVU Book 副本", RawJSON: LongText(rawCard)}
+	if err := db.Create(&copyBook).Error; err != nil {
+		t.Fatalf("create copy book: %v", err)
+	}
+	chat := Chat{CharacterID: ch.ID, Title: "Chat With Copy"}
+	if err := db.Create(&chat).Error; err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	if err := db.Create(&ChatLorebook{ChatID: chat.ID, LorebookID: copyBook.ID, Position: 0}).Error; err != nil {
+		t.Fatalf("bind copy book: %v", err)
+	}
+
+	ruleContent := "---\n变量更新规则:\n  金钱: 用 <JSONPatch> 变更"
+	proseContent := "每段不超过三行，对白单独成行。"
+	if err := db.Create(&[]LoreEntry{
+		{LorebookID: origBook.ID, SourceUID: 1, Title: "[mvu_update]变量更新规则", Content: ruleContent, Enabled: false, MVURole: "rule"},
+		{LorebookID: origBook.ID, SourceUID: 2, Title: "正文输出格式", Content: proseContent, Enabled: true, MVURole: ""},
+		{LorebookID: origBook.ID, SourceUID: 3, Title: "作者禁用规则", Content: "变量更新规则: 关", Enabled: false, MVURole: "rule"},
+		{LorebookID: copyBook.ID, SourceUID: 1, Title: "[mvu_update]变量更新规则", Content: ruleContent, Enabled: false, MVURole: "rule"},
+		{LorebookID: copyBook.ID, SourceUID: 2, Title: "正文输出格式", Content: proseContent, Enabled: true, MVURole: ""},
+		{LorebookID: copyBook.ID, SourceUID: 3, Title: "作者禁用规则", Content: "变量更新规则: 关", Enabled: false, MVURole: "rule"},
+	}).Error; err != nil {
+		t.Fatalf("seed entries: %v", err)
+	}
+	if err := db.Create(&StateSchema{
+		ChatID: chat.ID,
+		Schema: state.Schema{Root: &state.Node{Type: "object", Rule: ruleContent}},
+	}).Error; err != nil {
+		t.Fatalf("create state_schema: %v", err)
+	}
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate v4->v5->v6 failed: %v", err)
+	}
+
+	var gotCopy Lorebook
+	if err := db.First(&gotCopy, copyBook.ID).Error; err != nil {
+		t.Fatalf("load copy book: %v", err)
+	}
+	if gotCopy.SourceLorebookID == nil || *gotCopy.SourceLorebookID != origBook.ID {
+		t.Fatalf("copy source_lorebook_id = %v, want %d", gotCopy.SourceLorebookID, origBook.ID)
+	}
+
+	for label, bookID := range map[string]uint64{"orig": origBook.ID, "copy": copyBook.ID} {
+		var rows []LoreEntry
+		if err := db.Where("lorebook_id = ?", bookID).Order("source_uid asc").Find(&rows).Error; err != nil {
+			t.Fatalf("query %s entries: %v", label, err)
+		}
+		if rows[0].MVURole != "rule" || !rows[0].Enabled {
+			t.Errorf("%s uid=1: got (%q, %v), want (\"rule\", true)", label, rows[0].MVURole, rows[0].Enabled)
+		}
+		if rows[1].MVURole != "" || !rows[1].Enabled {
+			t.Errorf("%s uid=2: got (%q, %v), want (\"\", true)", label, rows[1].MVURole, rows[1].Enabled)
+		}
+		if rows[2].MVURole != "rule" || rows[2].Enabled {
+			t.Errorf("%s uid=3: got (%q, %v), want (\"rule\", false)", label, rows[2].MVURole, rows[2].Enabled)
+		}
+	}
+
+	var gotSS StateSchema
+	if err := db.Where("chat_id = ?", chat.ID).First(&gotSS).Error; err != nil {
+		t.Fatalf("query state_schema: %v", err)
+	}
+	if gotSS.Schema.Root.Rule != "" {
+		t.Fatalf("state_schema root.rule = %q, want empty", gotSS.Schema.Root.Rule)
+	}
+}
+
+func TestMigrateV5ToV6(t *testing.T) {
+	db := openTestDB(t)
+
+	if err := db.AutoMigrate(allModels...); err != nil {
+		t.Fatalf("AutoMigrate allModels: %v", err)
+	}
+	if err := db.Create(&SchemaVersion{Version: 5}).Error; err != nil {
+		t.Fatalf("seed schema_version=5: %v", err)
+	}
+
+	rawCard := `{
+		"spec": "chara_card_v2",
+		"spec_version": "2.0",
+		"data": {
+			"name": "MVUCard",
+			"character_book": {
+				"entries": [
+					{"id": 1, "comment": "[InitVar]初始变量", "enabled": false},
+					{"id": 2, "comment": "[mvu_update]变量更新规则", "enabled": true},
+					{"id": 3, "comment": "[mvu_update]变量输出格式", "enabled": true},
+					{"id": 4, "comment": "正文输出格式", "enabled": true},
+					{"id": 5, "comment": "打脸与装逼机制", "enabled": true},
+					{"id": 6, "comment": "作者禁用规则", "enabled": false},
+					{"id": 7, "comment": "普通禁用设定", "enabled": false}
+				]
+			}
+		}
+	}`
+
+	origBook := Lorebook{Name: "MVU Book", RawJSON: LongText(rawCard)}
+	if err := db.Create(&origBook).Error; err != nil {
+		t.Fatalf("create orig book: %v", err)
+	}
+	ch := Character{
+		Name:       "MVUCard",
+		LorebookID: &origBook.ID,
+		RawJSON:    LongText(rawCard),
+		Report:     ImportReport{MVU: &MVUReport{Signals: []string{"lore_initvar_title"}}},
+	}
+	if err := db.Create(&ch).Error; err != nil {
+		t.Fatalf("create character: %v", err)
+	}
+	if err := db.Model(&origBook).Update("character_id", ch.ID).Error; err != nil {
+		t.Fatalf("link orig book character_id: %v", err)
+	}
+
+	// Chat-local copy created before v5 (unmarked, renamed by user, shared by two chats).
+	copyBook := Lorebook{Name: "玩家自改世界书", RawJSON: LongText(rawCard)}
+	if err := db.Create(&copyBook).Error; err != nil {
+		t.Fatalf("create copy book: %v", err)
+	}
+	// Another copy matched via "<orig> 副本" when both raw_json are empty.
+	emptyOrig := Lorebook{Name: "Empty Raw Orig"}
+	if err := db.Create(&emptyOrig).Error; err != nil {
+		t.Fatalf("create empty orig: %v", err)
+	}
+	emptyChar := Character{
+		Name:       "EmptyRawChar",
+		LorebookID: &emptyOrig.ID,
+		RawJSON:    LongText(rawCard),
+		Report:     ImportReport{MVU: &MVUReport{Signals: []string{"lore_initvar_title"}}},
+	}
+	if err := db.Create(&emptyChar).Error; err != nil {
+		t.Fatalf("create empty char: %v", err)
+	}
+	if err := db.Model(&emptyOrig).Update("character_id", emptyChar.ID).Error; err != nil {
+		t.Fatalf("link empty orig character_id: %v", err)
+	}
+	emptyCopy := Lorebook{Name: "Empty Raw Orig 副本"}
+	if err := db.Create(&emptyCopy).Error; err != nil {
+		t.Fatalf("create empty copy: %v", err)
+	}
+
+	// Unrelated lorebook bound to the same chat must remain untouched.
+	unrelatedBook := Lorebook{Name: "Unrelated Extra", RawJSON: LongText(`{"entries":{}}`)}
+	if err := db.Create(&unrelatedBook).Error; err != nil {
+		t.Fatalf("create unrelated book: %v", err)
+	}
+
+	// Non-MVU character and its copy must not have entries mutated.
+	plainRaw := `{"data":{"character_book":{"entries":[{"id":1,"comment":"变量更新规则","enabled":true}]}}}`
+	plainOrig := Lorebook{Name: "Plain Book", RawJSON: LongText(plainRaw)}
+	if err := db.Create(&plainOrig).Error; err != nil {
+		t.Fatalf("create plain orig: %v", err)
+	}
+	plainChar := Character{Name: "PlainChar", LorebookID: &plainOrig.ID, RawJSON: LongText(plainRaw)}
+	if err := db.Create(&plainChar).Error; err != nil {
+		t.Fatalf("create plain char: %v", err)
+	}
+	if err := db.Model(&plainOrig).Update("character_id", plainChar.ID).Error; err != nil {
+		t.Fatalf("link plain orig character_id: %v", err)
+	}
+	plainCopy := Lorebook{Name: "Plain Book 副本", RawJSON: LongText(plainRaw)}
+	if err := db.Create(&plainCopy).Error; err != nil {
+		t.Fatalf("create plain copy: %v", err)
+	}
+
+	chats := []Chat{
+		{CharacterID: ch.ID, Title: "Chat 1"},
+		{CharacterID: ch.ID, Title: "Chat 2"},
+		{CharacterID: emptyChar.ID, Title: "Chat Empty"},
+		{CharacterID: plainChar.ID, Title: "Chat Plain"},
+	}
+	if err := db.Create(&chats).Error; err != nil {
+		t.Fatalf("create chats: %v", err)
+	}
+	if err := db.Create(&[]ChatLorebook{
+		{ChatID: chats[0].ID, LorebookID: copyBook.ID, Position: 0},
+		{ChatID: chats[0].ID, LorebookID: unrelatedBook.ID, Position: 1},
+		{ChatID: chats[1].ID, LorebookID: copyBook.ID, Position: 0},
+		{ChatID: chats[2].ID, LorebookID: emptyCopy.ID, Position: 0},
+		{ChatID: chats[3].ID, LorebookID: plainCopy.ID, Position: 0},
+	}).Error; err != nil {
+		t.Fatalf("create chat_lorebooks: %v", err)
+	}
+
+	proseContent := "每段不超过三行，对白单独成行。"
+	gameplayContent := "<rule>\n战斗时在 <UpdateVariable> 记录名望。"
+	ruleContent := "---\n变量更新规则:\n  金钱: 用 <JSONPatch> 变更"
+	fmtContent := "---\n变量输出格式:\n  rule: []"
+
+	seed := []LoreEntry{
+		// Character book (already passed through v5; uid=4 was misclassified by bug 3 and user turned it off).
+		{LorebookID: origBook.ID, SourceUID: 1, Title: "[InitVar]初始变量", Content: "hp: 100", Enabled: false, MVURole: "initvar"},
+		{LorebookID: origBook.ID, SourceUID: 2, Title: "[mvu_update]变量更新规则", Content: ruleContent, Enabled: false, MVURole: "rule"}, // user turned off after v5
+		{LorebookID: origBook.ID, SourceUID: 3, Title: "[mvu_update]变量输出格式", Content: fmtContent, Enabled: true, MVURole: "output_format"},
+		{LorebookID: origBook.ID, SourceUID: 4, Title: "正文输出格式", Content: proseContent, Enabled: false, MVURole: "output_format"},
+
+		// Renamed chat-local copy (never touched by v5).
+		{LorebookID: copyBook.ID, SourceUID: 1, Title: "[InitVar]初始变量", Content: "hp: 100", Enabled: false, MVURole: "initvar"},
+		{LorebookID: copyBook.ID, SourceUID: 2, Title: "[mvu_update]变量更新规则", Content: ruleContent, Enabled: false, MVURole: "rule"},
+		{LorebookID: copyBook.ID, SourceUID: 3, Title: "[mvu_update]变量输出格式", Content: fmtContent, Enabled: false, MVURole: "output_format"},
+		{LorebookID: copyBook.ID, SourceUID: 4, Title: "正文输出格式", Content: proseContent, Enabled: false, MVURole: "output_format"},
+		{LorebookID: copyBook.ID, SourceUID: 5, Title: "打脸与装逼机制", Content: gameplayContent, Enabled: false, MVURole: "output_format"},
+		{LorebookID: copyBook.ID, SourceUID: 6, Title: "作者禁用规则", Content: "变量更新规则: 禁用", Enabled: false, MVURole: "rule"},
+		{LorebookID: copyBook.ID, SourceUID: 7, Title: "普通禁用设定", Content: "背景", Enabled: false, MVURole: ""},
+
+		// Empty raw_json copy (matched via "<orig> 副本" + chat binding).
+		{LorebookID: emptyCopy.ID, SourceUID: 2, Title: "[mvu_update]变量更新规则", Content: ruleContent, Enabled: false, MVURole: "rule"},
+
+		// Unrelated bound book.
+		{LorebookID: unrelatedBook.ID, SourceUID: 1, Title: "正文输出格式", Content: proseContent, Enabled: false, MVURole: "output_format"},
+
+		// Non-MVU character copy.
+		{LorebookID: plainCopy.ID, SourceUID: 1, Title: "变量更新规则", Content: "普通非MVU规则", Enabled: false, MVURole: ""},
+	}
+	if err := db.Create(&seed).Error; err != nil {
+		t.Fatalf("seed entries: %v", err)
+	}
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate v5->v6 failed: %v", err)
+	}
+
+	var sv SchemaVersion
+	if err := db.First(&sv).Error; err != nil {
+		t.Fatalf("query schema_version: %v", err)
+	}
+	if sv.Version != 6 {
+		t.Fatalf("schema_version = %d, want 6", sv.Version)
+	}
+
+	// Verify source_lorebook_id markers backfilled on copies and NOT on unrelated book.
+	for name, tc := range map[string]struct {
+		id   uint64
+		want *uint64
+	}{
+		"renamed copy":   {copyBook.ID, &origBook.ID},
+		"empty raw copy": {emptyCopy.ID, &emptyOrig.ID},
+		"unrelated":      {unrelatedBook.ID, nil},
+		"plain copy":     {plainCopy.ID, &plainOrig.ID},
+	} {
+		var lb Lorebook
+		if err := db.First(&lb, tc.id).Error; err != nil {
+			t.Fatalf("load %s: %v", name, err)
+		}
+		if (lb.SourceLorebookID == nil) != (tc.want == nil) || (tc.want != nil && *lb.SourceLorebookID != *tc.want) {
+			t.Errorf("%s: source_lorebook_id = %v, want %v", name, lb.SourceLorebookID, tc.want)
+		}
+	}
+
+	checkBook := func(label string, bookID uint64, want map[int]struct {
+		role    string
+		enabled bool
+	}) {
+		t.Helper()
+		var rows []LoreEntry
+		if err := db.Where("lorebook_id = ?", bookID).Order("source_uid asc").Find(&rows).Error; err != nil {
+			t.Fatalf("%s: query entries: %v", label, err)
+		}
+		for _, e := range rows {
+			w := want[e.SourceUID]
+			if e.MVURole != w.role || e.Enabled != w.enabled {
+				t.Errorf("%s uid=%d (%q): got (role=%q, enabled=%v), want (role=%q, enabled=%v)",
+					label, e.SourceUID, e.Title, e.MVURole, e.Enabled, w.role, w.enabled)
+			}
+		}
+	}
+
+	// Character book: v5 already ran, so enabled flags (including user-disabled uid=2) stay as-is; uid=4 role cleared.
+	checkBook("origBook", origBook.ID, map[int]struct {
+		role    string
+		enabled bool
+	}{
+		1: {"initvar", false},
+		2: {"rule", false},
+		3: {"output_format", true},
+		4: {"", false},
+	})
+
+	// Renamed chat-local copy: rules restored, prose output format role cleared without enabling,
+	// gameplay entry mentioning <UpdateVariable> cleared and enabled, author-disabled and ordinary-disabled untouched.
+	checkBook("copyBook", copyBook.ID, map[int]struct {
+		role    string
+		enabled bool
+	}{
+		1: {"initvar", false},
+		2: {"rule", true},
+		3: {"output_format", true},
+		4: {"", false},
+		5: {"", true},
+		6: {"rule", false},
+		7: {"", false},
+	})
+
+	checkBook("emptyCopy", emptyCopy.ID, map[int]struct {
+		role    string
+		enabled bool
+	}{
+		2: {"rule", true},
+	})
+
+	checkBook("unrelatedBook", unrelatedBook.ID, map[int]struct {
+		role    string
+		enabled bool
+	}{
+		1: {"output_format", false},
+	})
+
+	checkBook("plainCopy", plainCopy.ID, map[int]struct {
+		role    string
+		enabled bool
+	}{
+		1: {"", false},
+	})
+
+	// Direct rerun of migrateV5ToV6 must be idempotent and not revert user disabling uid=2 in copyBook.
+	if err := db.Model(&LoreEntry{}).Where("lorebook_id = ? AND source_uid = ?", copyBook.ID, 2).Update("enabled", false).Error; err != nil {
+		t.Fatalf("disable copy uid 2: %v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error { return migrateV5ToV6(tx) }); err != nil {
+		t.Fatalf("rerun migrateV5ToV6: %v", err)
+	}
+	var afterRerun LoreEntry
+	if err := db.Where("lorebook_id = ? AND source_uid = ?", copyBook.ID, 2).First(&afterRerun).Error; err != nil {
+		t.Fatalf("query copy uid 2: %v", err)
+	}
+	// Note: because v6 only sees copyBook.SourceLorebookID != nil, wait — if a copy was already marked
+	// by v6 on the first run, re-running migrateV5ToV6 sees it already migrated (or still repairs if unmarked)!
+	if afterRerun.Enabled {
+		t.Fatal("idempotent rerun of migrateV5ToV6 must not re-enable a user-disabled entry after v6 already marked the copy")
+	}
 }

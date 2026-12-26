@@ -17,7 +17,7 @@ import (
 )
 
 // CurrentSchemaVersion is the database schema version expected by this binary.
-const CurrentSchemaVersion = 5
+const CurrentSchemaVersion = 6
 
 // ErrNewerSchema indicates the database was created or migrated by a newer version of AgenTavern.
 var ErrNewerSchema = errors.New("database schema version is newer than supported")
@@ -32,6 +32,7 @@ var migrations = []schemaMigration{
 	{version: 3, run: migrateV2ToV3},
 	{version: 4, run: migrateV3ToV4},
 	{version: 5, run: migrateV4ToV5},
+	{version: 6, run: migrateV5ToV6},
 }
 
 var allModels = []any{
@@ -1319,4 +1320,204 @@ func stripDumpedLoreRules(rootRule string, loreContents []string) (string, bool)
 		}
 	}
 	return strings.Join(kept, "\n\n"), true
+}
+
+type lorebookCopyMatch struct {
+	id            uint64
+	alreadyMarked bool
+}
+
+// migrateV5ToV6 backfills Lorebook.SourceLorebookID for chat-local copies created before v6,
+// repairs MVU rule/gameplay entries left disabled in those copies by v5, and reclassifies
+// entries that v5 persisted with the wrong output_format role in both character books and copies.
+func migrateV5ToV6(tx *gorm.DB) error {
+	if !tx.Migrator().HasTable(&Character{}) || !tx.Migrator().HasTable(&Lorebook{}) || !tx.Migrator().HasTable(&LoreEntry{}) {
+		return nil
+	}
+
+	type charRow struct {
+		ID         uint64   `gorm:"column:id"`
+		LorebookID *uint64  `gorm:"column:lorebook_id"`
+		RawJSON    LongText `gorm:"column:raw_json"`
+		Report     string   `gorm:"column:report"`
+	}
+	var chars []charRow
+	if err := tx.Table("characters").
+		Select("id", "lorebook_id", "raw_json", "report").
+		Where("lorebook_id IS NOT NULL").
+		Order("id asc").
+		Find(&chars).Error; err != nil {
+		return fmt.Errorf("query characters for v6 mvu migration: %w", err)
+	}
+
+	hasChatLorebooks := tx.Migrator().HasTable(&Chat{}) && tx.Migrator().HasTable(&ChatLorebook{})
+
+	for _, ch := range chars {
+		if ch.LorebookID == nil || *ch.LorebookID == 0 {
+			continue
+		}
+		var origBook Lorebook
+		if err := tx.First(&origBook, *ch.LorebookID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			return fmt.Errorf("query lorebook %d for character %d in v6 migration: %w", *ch.LorebookID, ch.ID, err)
+		}
+
+		copies, err := findLorebookCopiesForV6(tx, ch.ID, &origBook, hasChatLorebooks)
+		if err != nil {
+			return fmt.Errorf("find copies of lorebook %d for character %d in v6 migration: %w", origBook.ID, ch.ID, err)
+		}
+
+		// Persist the explicit copy marker for every matched legacy copy (including non-MVU books).
+		for _, cp := range copies {
+			if cp.alreadyMarked {
+				continue
+			}
+			if err := tx.Model(&Lorebook{}).Where("id = ?", cp.id).Update("source_lorebook_id", origBook.ID).Error; err != nil {
+				return fmt.Errorf("mark source_lorebook_id on copy %d in v6 migration: %w", cp.id, err)
+			}
+		}
+
+		var origEntries []LoreEntry
+		if err := tx.Where("lorebook_id = ?", origBook.ID).Order("id asc").Find(&origEntries).Error; err != nil {
+			return fmt.Errorf("query orig lore entries for character %d in v6 migration: %w", ch.ID, err)
+		}
+		copyEntriesByID := make(map[uint64][]LoreEntry, len(copies))
+		for _, cp := range copies {
+			var rows []LoreEntry
+			if err := tx.Where("lorebook_id = ?", cp.id).Order("id asc").Find(&rows).Error; err != nil {
+				return fmt.Errorf("query copy lore entries for book %d in v6 migration: %w", cp.id, err)
+			}
+			copyEntriesByID[cp.id] = rows
+		}
+
+		isMVU := reportHasMVU(ch.Report)
+		if !isMVU {
+			for _, e := range origEntries {
+				if e.MVURole != "" {
+					isMVU = true
+					break
+				}
+			}
+		}
+		if !isMVU {
+			for _, rows := range copyEntriesByID {
+				for _, e := range rows {
+					if e.MVURole != "" {
+						isMVU = true
+						break
+					}
+				}
+				if isMVU {
+					break
+				}
+			}
+		}
+		if !isMVU {
+			continue
+		}
+
+		// Character book already went through v5; only fix misclassified mvu_role without touching enabled.
+		for _, e := range origEntries {
+			newRole := ClassifyMVULoreEntry(e.Title, e.Content)
+			if newRole != e.MVURole {
+				if err := tx.Model(&LoreEntry{}).Where("id = ?", e.ID).Update("mvu_role", newRole).Error; err != nil {
+					return fmt.Errorf("reclassify lore entry %d in v6 migration: %w", e.ID, err)
+				}
+			}
+		}
+
+		rawEnabled := parseRawCardBookEnabled([]byte(ch.RawJSON))
+		for _, cp := range copies {
+			for _, e := range copyEntriesByID[cp.id] {
+				newRole := ClassifyMVULoreEntry(e.Title, e.Content)
+				updates := map[string]any{}
+				if newRole != e.MVURole {
+					updates["mvu_role"] = newRole
+				}
+				// Only restore enabled on previously unmarked (pre-v6) copies, and only for entries
+				// the old pre-v5 MVU importer forcibly disabled. Entries that main's importer never
+				// touched (plain "" or prose output_format without MVU markers) stay as-is.
+				if !cp.alreadyMarked && !e.Enabled && oldImporterForcedDisabled(e, newRole) {
+					if origOn, ok := rawEnabled.lookup(e.SourceUID, e.Title); ok && origOn {
+						updates["enabled"] = true
+					}
+				}
+				if len(updates) > 0 {
+					if err := tx.Model(&LoreEntry{}).Where("id = ?", e.ID).Updates(updates).Error; err != nil {
+						return fmt.Errorf("update copy lore entry %d in v6 migration: %w", e.ID, err)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func oldImporterForcedDisabled(e LoreEntry, newRole string) bool {
+	return e.MVURole == "rule" ||
+		e.MVURole == "initvar" ||
+		(e.MVURole == "output_format" && (newRole == "output_format" || reMVUTagMention.MatchString(e.Content)))
+}
+
+func findLorebookCopiesForV6(tx *gorm.DB, charID uint64, orig *Lorebook, hasChatLorebooks bool) ([]lorebookCopyMatch, error) {
+	seen := map[uint64]bool{}
+	var out []lorebookCopyMatch
+
+	var marked []Lorebook
+	if err := tx.Select("id").Where("source_lorebook_id = ? AND id <> ?", orig.ID, orig.ID).Order("id asc").Find(&marked).Error; err != nil {
+		return nil, err
+	}
+	for _, lb := range marked {
+		if !seen[lb.ID] {
+			seen[lb.ID] = true
+			out = append(out, lorebookCopyMatch{id: lb.ID, alreadyMarked: true})
+		}
+	}
+
+	if orig.RawJSON != "" {
+		var byRaw []Lorebook
+		if err := tx.Select("id").
+			Where("id <> ? AND character_id IS NULL AND source_lorebook_id IS NULL AND raw_json = ?", orig.ID, orig.RawJSON).
+			Order("id asc").
+			Find(&byRaw).Error; err != nil {
+			return nil, err
+		}
+		for _, lb := range byRaw {
+			if !seen[lb.ID] {
+				seen[lb.ID] = true
+				out = append(out, lorebookCopyMatch{id: lb.ID, alreadyMarked: false})
+			}
+		}
+		return out, nil
+	}
+
+	// Fallback for synthetic/stripped books where raw_json is empty on both original and copy.
+	if hasChatLorebooks && orig.Name != "" {
+		var boundIDs []uint64
+		if err := tx.Table("chat_lorebooks cl").
+			Joins("JOIN chats c ON c.id = cl.chat_id").
+			Where("c.character_id = ? AND cl.lorebook_id <> ?", charID, orig.ID).
+			Distinct("cl.lorebook_id").
+			Pluck("cl.lorebook_id", &boundIDs).Error; err != nil {
+			return nil, err
+		}
+		if len(boundIDs) > 0 {
+			var byName []Lorebook
+			if err := tx.Select("id").
+				Where("id IN ? AND character_id IS NULL AND source_lorebook_id IS NULL AND raw_json = '' AND name = ?", boundIDs, orig.Name+" 副本").
+				Order("id asc").
+				Find(&byName).Error; err != nil {
+				return nil, err
+			}
+			for _, lb := range byName {
+				if !seen[lb.ID] {
+					seen[lb.ID] = true
+					out = append(out, lorebookCopyMatch{id: lb.ID, alreadyMarked: false})
+				}
+			}
+		}
+	}
+	return out, nil
 }
