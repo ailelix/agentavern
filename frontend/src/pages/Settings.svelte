@@ -137,7 +137,11 @@
 		}
 		await loadBgProviderModels(backgroundProviderId);
 		const firstModel = bgProviderModels[0]?.id ?? '';
-		if (firstModel && !bgProviderModels.some((m) => m.id === backgroundModel)) {
+		if (bgProviderModels.length === 0) {
+			if (Number(backgroundProviderId) !== settingsStore.data.background_provider_id) {
+				backgroundModel = '';
+			}
+		} else if (!bgProviderModels.some((m) => m.id === backgroundModel)) {
 			backgroundModel = firstModel;
 		}
 		if (backgroundModel.trim()) {
