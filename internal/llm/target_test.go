@@ -788,3 +788,76 @@ func TestRunSingleStepToolsSchemaImageAndCustomModel(t *testing.T) {
 		t.Fatalf("expected ResponseFormat passed, got %#v", schemaModel.lastReq.ResponseFormat)
 	}
 }
+
+func TestServiceTierResolutionAndOpenRouterWireBody(t *testing.T) {
+	prov := &model.Provider{
+		Source:  model.SourceOpenRouter,
+		Secrets: model.ProviderSecrets{APIKey: "sk-or-test"},
+	}
+	prof := &model.ModelProfile{
+		ModelID:     "openai/gpt-5",
+		ServiceTier: "flex",
+	}
+	resolved := Resolve(prov, prof, nil)
+	if resolved.ServiceTier != "flex" {
+		t.Fatalf("Resolve ServiceTier = %q, want flex", resolved.ServiceTier)
+	}
+
+	// Verify buildModel wires serviceTier into ProviderOptions for OpenRouter & OpenAI sources,
+	// and omits it for unsupported providers (e.g. Anthropic).
+	for _, tc := range []struct {
+		source string
+		want   any
+	}{
+		{model.SourceOpenRouter, "flex"},
+		{model.SourceCustomOpenAIChat, "flex"},
+		{model.SourceCustomOpenAIResponses, "flex"},
+		{model.SourceCustomAnthropic, nil},
+	} {
+		_, pOpts, _, err := buildModel(context.Background(), &Target{
+			Source:      tc.source,
+			BaseURL:     "http://127.0.0.1:1/v1",
+			Secrets:     model.ProviderSecrets{APIKey: "sk-test"},
+			Model:       "test-model",
+			ServiceTier: "flex",
+		}, nil)
+		if err != nil {
+			t.Fatalf("buildModel(%s): %v", tc.source, err)
+		}
+		if pOpts["serviceTier"] != tc.want {
+			t.Fatalf("source %s providerOpts[serviceTier] = %v, want %v", tc.source, pOpts["serviceTier"], tc.want)
+		}
+	}
+
+	// End-to-end wire check: verify goai sends top-level "service_tier": "flex" to OpenRouter.
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &captured)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	evCh, err := Run(context.Background(), &Target{
+		Source:      model.SourceOpenRouter,
+		BaseURL:     srv.URL,
+		Secrets:     model.ProviderSecrets{APIKey: "sk-or-test"},
+		Model:       "openai/gpt-5",
+		ServiceTier: "flex",
+	}, Request{
+		Messages: []Message{{Role: "user", Parts: []Part{{Text: "hi"}}}},
+	}, nil, 1, "none")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for ev := range evCh {
+		if ev.Kind == EventError {
+			t.Fatalf("unexpected stream error: %v", ev.Err)
+		}
+	}
+	if captured["service_tier"] != "flex" {
+		t.Fatalf("OpenRouter wire body service_tier = %v, want flex (body=%v)", captured["service_tier"], captured)
+	}
+}

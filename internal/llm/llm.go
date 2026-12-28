@@ -88,18 +88,28 @@ type Event struct {
 	Usage              model.TokenUsage // populated when Kind == EventStepEnd or Kind == EventDone
 	CostUSD            *float64         // upstream-reported USD cost when available (EventStepEnd or EventDone)
 	Finish             string           // populated only when Kind == EventDone
+	ResponseMessages   []Message        // populated on EventDone with provider-faithful step messages for replay
 	Err                error            // populated only when Kind == EventError
 }
 
+// ReasoningPart carries assistant reasoning text and optional provider-native replay metadata
+// (e.g. DeepSeek/Qwen reasoning_content, OpenRouter reasoning_details, Anthropic thinking signature).
+type ReasoningPart struct {
+	Text            string
+	ProviderOptions map[string]any
+}
+
 // Part is a single content element within a Message. Each Part carries either
-// text, decoded image bytes, a ToolCall, or a ToolResult.
+// text, reasoning, decoded image bytes, a ToolCall, or a ToolResult.
 type Part struct {
-	Text          string
-	ImageMIMEType string // allowed: image/png, image/jpeg, image/webp, image/gif
-	ImageData     []byte // raw decoded bytes from a data: URL; never fetched from external URLs
-	CacheBreak    bool
-	ToolCall      *ToolCall
-	ToolResult    *ToolResult
+	Text            string
+	Reasoning       *ReasoningPart
+	ImageMIMEType   string // allowed: image/png, image/jpeg, image/webp, image/gif
+	ImageData       []byte // raw decoded bytes from a data: URL; never fetched from external URLs
+	CacheBreak      bool
+	ToolCall        *ToolCall
+	ToolResult      *ToolResult
+	ProviderOptions map[string]any
 }
 
 // SamplingOverrides applies optional per-request sampling parameters over target defaults.
@@ -115,8 +125,9 @@ type SamplingOverrides struct {
 
 // Message is one turn in a Request. The first message is expected to have Role == "system".
 type Message struct {
-	Role  string // system | user | assistant | tool
-	Parts []Part
+	Role            string // system | user | assistant | tool
+	Parts           []Part
+	ProviderOptions map[string]any
 }
 
 // Request carries the ordered messages and optional per-request overrides sent to a provider.
@@ -410,11 +421,75 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 		doneCost = collector.allStepsCost(currentStep - 1)
 	}
 	sendEvent(ctx, out, Event{
-		Kind:    EventDone,
-		Usage:   totalUsage,
-		CostUSD: doneCost,
-		Finish:  string(res.FinishReason),
+		Kind:             EventDone,
+		Usage:            totalUsage,
+		CostUSD:          doneCost,
+		Finish:           string(res.FinishReason),
+		ResponseMessages: fromProviderMessages(res.ResponseMessages),
 	})
+}
+
+func fromProviderMessages(msgs []provider.Message) []Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	out := make([]Message, 0, len(msgs))
+	for _, m := range msgs {
+		parts := make([]Part, 0, len(m.Content))
+		for _, p := range m.Content {
+			switch p.Type {
+			case provider.PartReasoning:
+				if p.Text == "" && len(p.ProviderOptions) == 0 {
+					continue
+				}
+				parts = append(parts, Part{
+					Reasoning: &ReasoningPart{
+						Text:            p.Text,
+						ProviderOptions: p.ProviderOptions,
+					},
+				})
+			case provider.PartText:
+				if p.Text == "" {
+					continue
+				}
+				parts = append(parts, Part{
+					Text:            p.Text,
+					ProviderOptions: p.ProviderOptions,
+				})
+			case provider.PartToolCall:
+				parts = append(parts, Part{
+					ToolCall: &ToolCall{
+						ID:               p.ToolCallID,
+						Name:             p.ToolName,
+						Input:            append(json.RawMessage(nil), p.ToolInput...),
+						ThoughtSignature: googleThoughtSignatureFromMetadata(p.ProviderOptions),
+					},
+					ProviderOptions: p.ProviderOptions,
+				})
+			case provider.PartToolResult:
+				parts = append(parts, Part{
+					ToolResult: &ToolResult{
+						CallID: p.ToolCallID,
+						Name:   p.ToolName,
+						Output: p.ToolOutput,
+					},
+					ProviderOptions: p.ProviderOptions,
+				})
+			}
+		}
+		if len(parts) == 0 && len(m.ProviderOptions) == 0 {
+			continue
+		}
+		out = append(out, Message{
+			Role:            string(m.Role),
+			Parts:           parts,
+			ProviderOptions: m.ProviderOptions,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func reasoningSignatureFromMetadata(meta map[string]any) string {
@@ -691,14 +766,27 @@ func splitRequestMessagesWithOptions(msgs []Message, preserveMidSystem bool) (sy
 			parts := make([]provider.Part, 0, len(msg.Parts))
 			for _, p := range msg.Parts {
 				switch {
+				case p.Reasoning != nil:
+					if p.Reasoning.Text != "" || len(p.Reasoning.ProviderOptions) > 0 {
+						pp := provider.Part{
+							Type:            provider.PartReasoning,
+							Text:            p.Reasoning.Text,
+							ProviderOptions: p.Reasoning.ProviderOptions,
+						}
+						if p.CacheBreak {
+							pp.CacheControl = "ephemeral"
+						}
+						parts = append(parts, pp)
+					}
 				case p.ToolCall != nil:
 					pp := provider.Part{
-						Type:       provider.PartToolCall,
-						ToolCallID: p.ToolCall.ID,
-						ToolName:   p.ToolCall.Name,
-						ToolInput:  p.ToolCall.Input,
+						Type:            provider.PartToolCall,
+						ToolCallID:      p.ToolCall.ID,
+						ToolName:        p.ToolCall.Name,
+						ToolInput:       p.ToolCall.Input,
+						ProviderOptions: p.ProviderOptions,
 					}
-					if p.ToolCall.ThoughtSignature != "" {
+					if p.ToolCall.ThoughtSignature != "" && pp.ProviderOptions == nil {
 						pp.ProviderOptions = map[string]any{
 							"google": map[string]any{
 								"thoughtSignature": p.ToolCall.ThoughtSignature,
@@ -711,10 +799,11 @@ func splitRequestMessagesWithOptions(msgs []Message, preserveMidSystem bool) (sy
 					parts = append(parts, pp)
 				case p.ToolResult != nil:
 					pp := provider.Part{
-						Type:       provider.PartToolResult,
-						ToolCallID: p.ToolResult.CallID,
-						ToolName:   p.ToolResult.Name,
-						ToolOutput: p.ToolResult.Output,
+						Type:            provider.PartToolResult,
+						ToolCallID:      p.ToolResult.CallID,
+						ToolName:        p.ToolResult.Name,
+						ToolOutput:      p.ToolResult.Output,
+						ProviderOptions: p.ProviderOptions,
 					}
 					if p.CacheBreak {
 						pp.CacheControl = "ephemeral"
@@ -723,8 +812,9 @@ func splitRequestMessagesWithOptions(msgs []Message, preserveMidSystem bool) (sy
 				default:
 					if p.Text != "" {
 						pp := provider.Part{
-							Type: provider.PartText,
-							Text: p.Text,
+							Type:            provider.PartText,
+							Text:            p.Text,
+							ProviderOptions: p.ProviderOptions,
 						}
 						if p.CacheBreak {
 							pp.CacheControl = "ephemeral"
@@ -754,8 +844,9 @@ func splitRequestMessagesWithOptions(msgs []Message, preserveMidSystem bool) (sy
 			if len(parts) > 0 {
 				seenNonSystem = true
 				convMsgs = append(convMsgs, provider.Message{
-					Role:    provider.Role(msg.Role),
-					Content: parts,
+					Role:            provider.Role(msg.Role),
+					Content:         parts,
+					ProviderOptions: msg.ProviderOptions,
 				})
 			}
 		default:
@@ -789,7 +880,7 @@ func buildModel(ctx context.Context, target *Target, systemParts []Part) (provid
 			return deepseek.Chat(target.Model, opts...), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
 		}
 		if target.Secrets.APIKey == "" {
-			return compat.Chat(target.Model, compat.WithBaseURL(target.BaseURL)), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+			return compat.Chat(target.Model, compat.WithBaseURL(target.BaseURL)), withServiceTier(reasoningEffortProviderOpts(target.ReasoningEffort), target.ServiceTier), false, nil
 		}
 		opts := []openai.Option{openai.WithAPIKey(target.Secrets.APIKey)}
 		if target.BaseURL != "" {
@@ -799,7 +890,7 @@ func buildModel(ctx context.Context, target *Target, systemParts []Part) (provid
 		if target.ReasoningEffort != "" {
 			providerOpts["reasoning_effort"] = target.ReasoningEffort
 		}
-		return openai.Chat(target.Model, opts...), providerOpts, false, nil
+		return openai.Chat(target.Model, opts...), withServiceTier(providerOpts, target.ServiceTier), false, nil
 
 	case model.SourceCustomOpenAIResponses:
 		opts := []openai.Option{openai.WithAPIKey(target.Secrets.APIKey)}
@@ -810,7 +901,7 @@ func buildModel(ctx context.Context, target *Target, systemParts []Part) (provid
 		if target.ReasoningEffort != "" {
 			providerOpts["reasoning_effort"] = target.ReasoningEffort
 		}
-		return openai.Chat(target.Model, opts...), providerOpts, false, nil
+		return openai.Chat(target.Model, opts...), withServiceTier(providerOpts, target.ServiceTier), false, nil
 
 	case model.SourceCustomAnthropic:
 		opts := []anthropic.Option{anthropic.WithAPIKey(target.Secrets.APIKey)}
@@ -906,7 +997,7 @@ func buildModel(ctx context.Context, target *Target, systemParts []Part) (provid
 		if target.BaseURL != "" {
 			opts = append(opts, openrouter.WithBaseURL(target.BaseURL))
 		}
-		return openrouter.Chat(target.Model, opts...), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+		return openrouter.Chat(target.Model, opts...), withServiceTier(reasoningEffortProviderOpts(target.ReasoningEffort), target.ServiceTier), false, nil
 
 	case model.SourcePerplexity:
 		return buildKeyedChat(target, perplexity.WithAPIKey, perplexity.WithBaseURL, perplexity.Chat), nil, false, nil
@@ -1030,6 +1121,18 @@ func reasoningEffortProviderOpts(effort string) map[string]any {
 		return nil
 	}
 	return map[string]any{"reasoning_effort": effort}
+}
+
+func withServiceTier(opts map[string]any, tier string) map[string]any {
+	tier = strings.TrimSpace(tier)
+	if tier == "" {
+		return opts
+	}
+	if opts == nil {
+		opts = map[string]any{}
+	}
+	opts["serviceTier"] = tier
+	return opts
 }
 
 func anthropicThinkingProviderOpts(effort string) map[string]any {

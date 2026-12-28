@@ -31,14 +31,21 @@
 
 	let name = $state('');
 	let providerId = $state(0);
+	let selectedProviderSource = $derived(providers.find((p) => p.id === providerId)?.source ?? '');
 	// Azure routes by deployment name, which only matches the catalog model ID if unchanged.
-	let isAzure = $derived(providers.find((p) => p.id === providerId)?.source === 'azure');
+	let isAzure = $derived(selectedProviderSource === 'azure');
+	let supportsServiceTier = $derived(
+		selectedProviderSource === 'openrouter' ||
+			selectedProviderSource === 'custom_openai_chat' ||
+			selectedProviderSource === 'custom_openai_responses'
+	);
 	let modelId = $state('');
 	let presetId = $state<number | null>(null);
 	let tempStr = $state('');
 	let topPStr = $state('');
 	let maxOutStr = $state('');
 	let reasoningEffort = $state('');
+	let serviceTier = $state('');
 	let maxSteps = $state(16);
 	let reviewEnabled = $state(false);
 	let stateExtractorEnabled = $state(true);
@@ -70,6 +77,7 @@
 			topPStr = profile.top_p !== null ? String(profile.top_p) : '';
 			maxOutStr = profile.max_output_tokens !== null ? String(profile.max_output_tokens) : '';
 			reasoningEffort = profile.reasoning_effort || '';
+			serviceTier = profile.service_tier || '';
 			maxSteps = profile.max_steps || 16;
 			reviewEnabled = profile.review_enabled;
 			stateExtractorEnabled = profile.state_extractor_enabled;
@@ -82,6 +90,7 @@
 			topPStr = '';
 			maxOutStr = '';
 			reasoningEffort = '';
+			serviceTier = '';
 			maxSteps = 16;
 			reviewEnabled = false;
 			stateExtractorEnabled = true;
@@ -245,6 +254,7 @@
 				top_p: parseOptFloat(topPStr),
 				max_output_tokens: parseOptInt(maxOutStr),
 				reasoning_effort: reasoningEffort,
+				service_tier: supportsServiceTier ? serviceTier : '',
 				max_steps: Math.max(1, Math.min(50, Math.round(maxSteps) || 16)),
 				review_enabled: reviewEnabled,
 				state_extractor_enabled: stateExtractorEnabled
@@ -471,6 +481,21 @@
 						</select>
 					</Field>
 				</div>
+
+				{#if supportsServiceTier}
+					<Field label={t('models.serviceTier')} hint={t('models.serviceTierHint')}>
+						<select bind:value={serviceTier}>
+							<option value="">{t('common.omitDefault')}</option>
+							<option value="auto">{t('models.serviceTierAuto')}</option>
+							<option value="default">{t('models.serviceTierDefault')}</option>
+							<option value="flex">{t('models.serviceTierFlex')}</option>
+							<option value="priority">{t('models.serviceTierPriority')}</option>
+							{#if serviceTier === 'fast'}
+								<option value="fast">{t('models.serviceTierFast')}</option>
+							{/if}
+						</select>
+					</Field>
+				{/if}
 
 				<Field
 					label={t('models.ctxOverride')}

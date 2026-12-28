@@ -448,6 +448,7 @@ type ModelProfile struct {
 	TopP                  *float64
 	MaxOutputTokens       *int
 	ReasoningEffort       string `gorm:"size:32"`
+	ServiceTier           string `gorm:"size:32"`
 	MaxSteps              int
 	ReviewEnabled         bool
 	StateExtractorEnabled bool

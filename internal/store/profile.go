@@ -26,6 +26,7 @@ type ProfilePatch struct {
 	MaxOutputTokens       *int
 	ClearMaxOutputTokens  bool
 	ReasoningEffort       *string
+	ServiceTier           *string
 	MaxSteps              *int
 	ReviewEnabled         *bool
 	StateExtractorEnabled *bool
@@ -111,6 +112,9 @@ func (s *Store) UpdateProfile(ctx context.Context, id uint64, patch ProfilePatch
 		}
 		if patch.ReasoningEffort != nil {
 			p.ReasoningEffort = *patch.ReasoningEffort
+		}
+		if patch.ServiceTier != nil {
+			p.ServiceTier = *patch.ServiceTier
 		}
 		if patch.MaxSteps != nil {
 			p.MaxSteps = *patch.MaxSteps

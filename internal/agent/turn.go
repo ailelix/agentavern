@@ -425,15 +425,24 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		}
 	}
 	draft = res.finalDraft
+	draftReasoning := res.finalDraftReasoning
 	draftStep = res.finalDraftStep
 	draftUsage = res.finalDraftUsage
 	lastStepHadTools = res.lastHadTools
 
+	// Preserve provider-faithful step messages (including reasoning_content / reasoning_details)
+	// across fallback and review transitions so prompt prefix caching stays intact.
+	replayMsgs := res.responseMessages
+
 	// Step 3: If loop stopped on a tool call step (hit maxSteps), force a no-tool draft step.
 	if lastStepHadTools {
-		draftMsgs := make([]llm.Message, 0, len(built.Request.Messages)+len(loopTranscript))
+		stepReplay := replayMsgs
+		if len(stepReplay) == 0 {
+			stepReplay = loopTranscript
+		}
+		draftMsgs := make([]llm.Message, 0, len(built.Request.Messages)+len(stepReplay))
 		draftMsgs = append(draftMsgs, built.Request.Messages...)
-		draftMsgs = append(draftMsgs, loopTranscript...)
+		draftMsgs = append(draftMsgs, stepReplay...)
 
 		fallbackCh, err := runFn(streamCtx, in.Target, llm.Request{Messages: draftMsgs}, tools, 1, "none")
 		if err != nil {
@@ -457,8 +466,16 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		reasoningBuf.WriteString(fbRes.reasoning)
 		stepSummaries = append(stepSummaries, fbRes.summaries...)
 		draft = fbRes.finalDraft
+		draftReasoning = fbRes.finalDraftReasoning
 		draftStep = fbRes.finalDraftStep
 		draftUsage = fbRes.finalDraftUsage
+		if len(replayMsgs) > 0 {
+			if len(fbRes.responseMessages) > 0 {
+				replayMsgs = append(append([]llm.Message(nil), replayMsgs...), fbRes.responseMessages...)
+			} else if msg, ok := buildDraftAssistantMessage(draftReasoning, draft); ok {
+				replayMsgs = append(append([]llm.Message(nil), replayMsgs...), msg)
+			}
+		}
 	}
 
 	// Step 4: Optional review loop (tool calls here are NOT written to ToolEvents).
@@ -471,12 +488,13 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 
 		reviewMsgs := make([]llm.Message, 0, len(built.Request.Messages)+len(loopTranscript)+2)
 		reviewMsgs = append(reviewMsgs, built.Request.Messages...)
-		reviewMsgs = append(reviewMsgs, loopTranscript...)
-		if draft != "" {
-			reviewMsgs = append(reviewMsgs, llm.Message{
-				Role:  "assistant",
-				Parts: []llm.Part{{Text: draft}},
-			})
+		if len(replayMsgs) > 0 {
+			reviewMsgs = append(reviewMsgs, replayMsgs...)
+		} else {
+			reviewMsgs = append(reviewMsgs, loopTranscript...)
+			if msg, ok := buildDraftAssistantMessage(draftReasoning, draft); ok {
+				reviewMsgs = append(reviewMsgs, msg)
+			}
 		}
 		reviewMsgs = append(reviewMsgs, llm.Message{
 			Role:  "user",
@@ -669,20 +687,36 @@ type consumeOpts struct {
 }
 
 type consumeResult struct {
-	finalDraft      string
-	finalDraftStep  int
-	finalDraftUsage model.TokenUsage
-	firstStepUsage  model.TokenUsage
-	hasFirstUsage   bool
-	stepCosts       []llm.StepCost
-	doneCost        *float64
-	lastHadTools    bool
-	scratches       []string
-	summaries       []stepSummary
-	toolSteps       []llm.ToolStep
-	transcript      []llm.Message
-	reasoning       string
-	usage           model.TokenUsage
+	finalDraft          string
+	finalDraftReasoning string
+	finalDraftStep      int
+	finalDraftUsage     model.TokenUsage
+	firstStepUsage      model.TokenUsage
+	hasFirstUsage       bool
+	stepCosts           []llm.StepCost
+	doneCost            *float64
+	lastHadTools        bool
+	scratches           []string
+	summaries           []stepSummary
+	toolSteps           []llm.ToolStep
+	transcript          []llm.Message
+	responseMessages    []llm.Message
+	reasoning           string
+	usage               model.TokenUsage
+}
+
+func buildDraftAssistantMessage(reasoning, draft string) (llm.Message, bool) {
+	var parts []llm.Part
+	if reasoning != "" {
+		parts = append(parts, llm.Part{Reasoning: &llm.ReasoningPart{Text: reasoning}})
+	}
+	if draft != "" {
+		parts = append(parts, llm.Part{Text: draft})
+	}
+	if len(parts) == 0 {
+		return llm.Message{}, false
+	}
+	return llm.Message{Role: "assistant", Parts: parts}, true
 }
 
 func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) (consumeResult, error) {
@@ -690,10 +724,11 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 	var reasoningBuf strings.Builder
 
 	type stepAcc struct {
-		text    strings.Builder
-		calls   []llm.ToolCall
-		results []llm.ToolResult
-		ended   bool
+		text      strings.Builder
+		reasoning strings.Builder
+		calls     []llm.ToolCall
+		results   []llm.ToolResult
+		ended     bool
 	}
 	cur := &stepAcc{}
 	curStepNum := 1
@@ -723,8 +758,13 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 				reasoningBuf.WriteString("\n\n")
 			}
 			reasoningBuf.WriteString(extraReason)
+			if cur.reasoning.Len() > 0 {
+				cur.reasoning.WriteString("\n\n")
+			}
+			cur.reasoning.WriteString(extraReason)
 			emit(Event{Kind: "reasoning", Step: opts.stepOffset + step, Text: extraReason})
 		}
+		stepReasoning := cur.reasoning.String()
 		toolNames, calls := buildCallSummaries(cur.calls, cur.results, opts.lore)
 		out.summaries = append(out.summaries, stepSummary{
 			Step:         opts.stepOffset + step,
@@ -748,6 +788,9 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 					Results: cur.results,
 				})
 				var aParts []llm.Part
+				if stepReasoning != "" {
+					aParts = append(aParts, llm.Part{Reasoning: &llm.ReasoningPart{Text: stepReasoning}})
+				}
 				if text != "" {
 					aParts = append(aParts, llm.Part{Text: text})
 				}
@@ -768,6 +811,7 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 		} else {
 			out.lastHadTools = false
 			out.finalDraft = text
+			out.finalDraftReasoning = stepReasoning
 			out.finalDraftStep = opts.stepOffset + step
 			out.finalDraftUsage = stepUsage
 		}
@@ -798,6 +842,7 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 			}
 		case llm.EventReasoning:
 			reasoningBuf.WriteString(ev.Text)
+			cur.reasoning.WriteString(ev.Text)
 			emit(Event{Kind: "reasoning", Step: opts.stepOffset + step, Text: ev.Text})
 		case llm.EventToolCall:
 			if ev.ToolCall != nil {
@@ -829,6 +874,7 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 			gotDone = true
 			out.usage = ev.Usage
 			out.doneCost = ev.CostUSD
+			out.responseMessages = ev.ResponseMessages
 			if !cur.ended && (cur.text.Len() > 0 || len(cur.calls) > 0) {
 				var fallbackCost *float64
 				if len(out.stepCosts) == 0 {

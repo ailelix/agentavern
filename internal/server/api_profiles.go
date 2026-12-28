@@ -28,6 +28,7 @@ type profileDTO struct {
 	TopP                  *float64            `json:"top_p"`
 	MaxOutputTokens       *int                `json:"max_output_tokens"`
 	ReasoningEffort       string              `json:"reasoning_effort"`
+	ServiceTier           string              `json:"service_tier"`
 	MaxSteps              int                 `json:"max_steps"`
 	ReviewEnabled         bool                `json:"review_enabled"`
 	StateExtractorEnabled bool                `json:"state_extractor_enabled"`
@@ -69,6 +70,7 @@ func (s *Server) buildProfileDTO(ctx context.Context, prof model.ModelProfile, p
 		TopP:                  prof.TopP,
 		MaxOutputTokens:       prof.MaxOutputTokens,
 		ReasoningEffort:       prof.ReasoningEffort,
+		ServiceTier:           prof.ServiceTier,
 		MaxSteps:              prof.MaxSteps,
 		ReviewEnabled:         prof.ReviewEnabled,
 		StateExtractorEnabled: prof.StateExtractorEnabled,
@@ -119,6 +121,7 @@ func (s *Server) createProfile(c *gin.Context) {
 		TopP                  *float64 `json:"top_p"`
 		MaxOutputTokens       *int     `json:"max_output_tokens"`
 		ReasoningEffort       string   `json:"reasoning_effort"`
+		ServiceTier           string   `json:"service_tier"`
 		MaxSteps              int      `json:"max_steps"`
 		ReviewEnabled         bool     `json:"review_enabled"`
 		StateExtractorEnabled bool     `json:"state_extractor_enabled"`
@@ -134,6 +137,11 @@ func (s *Server) createProfile(c *gin.Context) {
 		return
 	}
 	if err := validateProfileParams(req.Temperature, req.TopP, req.MaxOutputTokens, req.MaxSteps); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
+		return
+	}
+	serviceTier, err := normalizeServiceTier(req.ServiceTier)
+	if err != nil {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
 		return
 	}
@@ -167,6 +175,7 @@ func (s *Server) createProfile(c *gin.Context) {
 		TopP:                  req.TopP,
 		MaxOutputTokens:       req.MaxOutputTokens,
 		ReasoningEffort:       strings.TrimSpace(req.ReasoningEffort),
+		ServiceTier:           serviceTier,
 		MaxSteps:              maxSteps,
 		ReviewEnabled:         req.ReviewEnabled,
 		StateExtractorEnabled: req.StateExtractorEnabled,
@@ -202,6 +211,7 @@ func (s *Server) patchProfile(c *gin.Context) {
 		TopP                  *float64 `json:"top_p"`
 		MaxOutputTokens       *int     `json:"max_output_tokens"`
 		ReasoningEffort       *string  `json:"reasoning_effort"`
+		ServiceTier           *string  `json:"service_tier"`
 		MaxSteps              *int     `json:"max_steps"`
 		ReviewEnabled         *bool    `json:"review_enabled"`
 		StateExtractorEnabled *bool    `json:"state_extractor_enabled"`
@@ -235,6 +245,15 @@ func (s *Server) patchProfile(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
 		return
 	}
+	var normalizedServiceTier *string
+	if req.ServiceTier != nil {
+		v, err := normalizeServiceTier(*req.ServiceTier)
+		if err != nil {
+			writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
+			return
+		}
+		normalizedServiceTier = &v
+	}
 
 	ctx := c.Request.Context()
 	if req.ProviderID != nil {
@@ -267,6 +286,9 @@ func (s *Server) patchProfile(c *gin.Context) {
 	if req.ReasoningEffort != nil {
 		v := strings.TrimSpace(*req.ReasoningEffort)
 		patch.ReasoningEffort = &v
+	}
+	if normalizedServiceTier != nil {
+		patch.ServiceTier = normalizedServiceTier
 	}
 	if isExplicitJSONNull(rawKeys, "preset_id") || (req.PresetID != nil && *req.PresetID == 0) {
 		patch.ClearPresetID = true
@@ -340,6 +362,16 @@ func validateProfileParams(temp, topP *float64, maxOut *int, maxSteps int) error
 		return errBadParam("max_steps 必须在 1 到 50 之间")
 	}
 	return nil
+}
+
+func normalizeServiceTier(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "auto", "default", "flex", "priority", "fast":
+		return v, nil
+	default:
+		return "", errBadParam("service_tier 只能为空、auto、default、flex、priority 或 fast")
+	}
 }
 
 type paramError string

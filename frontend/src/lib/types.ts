@@ -446,6 +446,7 @@ export interface ModelProfile {
 	top_p: number | null;
 	max_output_tokens: number | null;
 	reasoning_effort: string;
+	service_tier: string;
 	max_steps: number;
 	review_enabled: boolean;
 	state_extractor_enabled: boolean;

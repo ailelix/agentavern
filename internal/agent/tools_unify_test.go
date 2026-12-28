@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -493,5 +496,142 @@ func TestTimeouts(t *testing.T) {
 	}
 	if extractTimeout != 10*time.Minute {
 		t.Fatalf("extractTimeout = %v, want 10m", extractTimeout)
+	}
+}
+
+// TestRunTurnReviewPreservesReasoningContentPrefix verifies end-to-end through llm.Run
+// (deepseek/qwen reasoning_content dialect) that transitioning from the main turn's
+// multi-step tool loop into the review loop preserves reasoning_content on every prior
+// assistant message so the wire message prefix stays byte-for-byte identical.
+func TestRunTurnReviewPreservesReasoningContentPrefix(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, _ := setupTurnTest(t)
+	u := &model.Message{ChatID: chat.ID, Role: "user", Content: "Roll the dice and narrate.", Status: "committed"}
+	if err := st.AppendMessage(ctx, u); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	branch, _ := st.Branch(ctx, u.ID)
+
+	var (
+		mu       sync.Mutex
+		requests [][]map[string]any
+		reqNum   int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.Unmarshal(body, &payload)
+
+		mu.Lock()
+		n := reqNum
+		reqNum++
+		requests = append(requests, payload.Messages)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch n {
+		case 0:
+			// Main step 1: emit reasoning_content + dice_roll tool call.
+			_, _ = io.WriteString(w, `data: {"id":"m1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step1-think-1186"}}]}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"id":"m1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"dice_roll","arguments":"{\"expr\":\"1d6\"}"}}]}}]}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"id":"m1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case 1:
+			// Main step 2: emit reasoning_content + draft text.
+			_, _ = io.WriteString(w, `data: {"id":"m2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step2-draft-think"}}]}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"id":"m2","choices":[{"index":0,"delta":{"content":"The die lands on six."}}]}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"id":"m2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":140,"completion_tokens":30}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case 2:
+			// Review step 1: commit_draft.
+			_, _ = io.WriteString(w, `data: {"id":"r1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"review-think"}}]}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"id":"r1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r1","type":"function","function":{"name":"commit_draft","arguments":"{}"}}]}}]}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"id":"r1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":180,"completion_tokens":15}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			_, _ = io.WriteString(w, `data: {"id":"r2","choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":5}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	target := &llm.Target{
+		Source:  model.SourceCustomOpenAIChat,
+		Dialect: "deepseek",
+		BaseURL: srv.URL,
+		Secrets: model.ProviderSecrets{APIKey: "sk-local"},
+		Model:   "qwen4-35b-a3b",
+	}
+
+	var doneErr error
+	var doneMsg *model.Message
+	RunTurn(ctx, TurnInput{
+		Store:         st,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:         llm.Run,
+		Chat:          chat,
+		Character:     ch,
+		Lore:          lore,
+		Branch:        branch,
+		Target:        target,
+		ParentMsgID:   u.ID,
+		MaxSteps:      4,
+		ReviewEnabled: true,
+	}, func(ev Event) {
+		if ev.Kind == "error" {
+			doneErr = ev.Err
+		}
+		if ev.Kind == "done" {
+			doneMsg = ev.Message
+		}
+	})
+	if doneErr != nil {
+		t.Fatalf("RunTurn error: %v", doneErr)
+	}
+	if doneMsg == nil || string(doneMsg.Content) != "The die lands on six." {
+		t.Fatalf("unexpected committed message: %+v", doneMsg)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) < 3 {
+		t.Fatalf("expected at least 3 HTTP requests (main step1, main step2, review step1), got %d", len(requests))
+	}
+	mainStep2Msgs := requests[1]
+	reviewStep1Msgs := requests[2]
+
+	if len(reviewStep1Msgs) < len(mainStep2Msgs)+2 {
+		t.Fatalf("review step 1 has %d msgs, expected at least %d (main step 2 + draft + review instruction)", len(reviewStep1Msgs), len(mainStep2Msgs)+2)
+	}
+	// Every message sent in main step 2 (including step 1's assistant message with reasoning_content)
+	// must match the prefix of review step 1 byte-for-byte.
+	for i := range mainStep2Msgs {
+		b1, _ := json.Marshal(mainStep2Msgs[i])
+		b2, _ := json.Marshal(reviewStep1Msgs[i])
+		if string(b1) != string(b2) {
+			t.Fatalf("message[%d] diverged between main step 2 and review step 1:\nmain:   %s\nreview: %s", i, b1, b2)
+		}
+	}
+	// Specifically confirm step 1 assistant message carries reasoning_content and draft message carries step2-draft-think.
+	foundStep1Reasoning := false
+	foundDraftReasoning := false
+	for _, m := range reviewStep1Msgs {
+		if m["role"] != "assistant" {
+			continue
+		}
+		if rc, _ := m["reasoning_content"].(string); rc == "step1-think-1186" {
+			foundStep1Reasoning = true
+		}
+		if rc, _ := m["reasoning_content"].(string); rc == "step2-draft-think" && m["content"] == "The die lands on six." {
+			foundDraftReasoning = true
+		}
+	}
+	if !foundStep1Reasoning {
+		t.Fatalf("review step 1 missing step 1 reasoning_content; msgs=%v", reviewStep1Msgs)
+	}
+	if !foundDraftReasoning {
+		t.Fatalf("review step 1 missing draft reasoning_content; msgs=%v", reviewStep1Msgs)
 	}
 }

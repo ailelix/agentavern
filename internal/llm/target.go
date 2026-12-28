@@ -29,6 +29,7 @@ type Target struct {
 	TopP            *float64
 	MaxOutputTokens *int
 	ReasoningEffort string
+	ServiceTier     string
 	Dialect         string // "" | "deepseek" (for custom_openai_chat relays)
 	Pricing         *Pricing
 }
@@ -114,6 +115,7 @@ func Resolve(p *model.Provider, prof *model.ModelProfile, cm *model.CatalogModel
 		TopP:            copyFloatPtr(prof.TopP),
 		MaxOutputTokens: copyIntPtr(prof.MaxOutputTokens),
 		ReasoningEffort: prof.ReasoningEffort,
+		ServiceTier:     prof.ServiceTier,
 	}
 	if cm == nil {
 		return t

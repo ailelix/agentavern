@@ -370,6 +370,79 @@ func TestProviderAPIKeyRules(t *testing.T) {
 	}
 }
 
+func TestProfileServiceTierCRUDAndValidation(t *testing.T) {
+	env := setupTestServer(t, "")
+	ctx := context.Background()
+
+	prov := &model.Provider{
+		Name:    "OR",
+		Source:  model.SourceOpenRouter,
+		BaseURL: "https://openrouter.ai/api/v1",
+	}
+	if err := env.store.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+
+	// Reject invalid service_tier on create.
+	if code, body := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
+		"name":         "BadTier",
+		"provider_id":  prov.ID,
+		"model_id":     "openai/gpt-5",
+		"service_tier": "turbo_invalid",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("create invalid service_tier status = %d, want 400: %s", code, body)
+	}
+
+	// Create with valid service_tier (normalized to lowercase).
+	code, raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
+		"name":         "OR Flex",
+		"provider_id":  prov.ID,
+		"model_id":     "openai/gpt-5",
+		"service_tier": " FLEX ",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create profile status = %d: %s", code, raw)
+	}
+	var p struct {
+		ID          uint64 `json:"id"`
+		ServiceTier string `json:"service_tier"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	if p.ServiceTier != "flex" {
+		t.Fatalf("created service_tier = %q, want flex", p.ServiceTier)
+	}
+
+	// Reject invalid service_tier on patch.
+	if code, body := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, p.ID), map[string]any{
+		"service_tier": "nope",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("patch invalid service_tier status = %d, want 400: %s", code, body)
+	}
+
+	// Patch to priority, then clear back to "".
+	code, raw = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, p.ID), map[string]any{
+		"service_tier": "priority",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("patch priority status = %d: %s", code, raw)
+	}
+	_ = json.Unmarshal(raw, &p)
+	if p.ServiceTier != "priority" {
+		t.Fatalf("patched service_tier = %q, want priority", p.ServiceTier)
+	}
+
+	code, raw = doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, p.ID), map[string]any{
+		"service_tier": "",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("clear service_tier status = %d: %s", code, raw)
+	}
+	_ = json.Unmarshal(raw, &p)
+	if p.ServiceTier != "" {
+		t.Fatalf("cleared service_tier = %q, want empty", p.ServiceTier)
+	}
+}
+
 func TestFirstProfileBecomesDefault(t *testing.T) {
 	env := setupTestServer(t, "")
 	ctx := context.Background()
