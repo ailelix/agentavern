@@ -37,6 +37,18 @@ type Compactor struct {
 	// much may pile up on top of it before the oldest part is compacted (see Thresholds).
 	KeepTokens  int
 	ChunkTokens int
+	// ContextWindow, when > 0, enables total-token (T) compaction against Ratios (section A).
+	ContextWindow int
+	Ratios        Ratios
+	// ChatModel is the active conversation model name (used for A.1 anchor matching and A.4 calibration).
+	ChatModel    string
+	EstimateOpts EstimateOptions
+	// FixedTokens is the non-history prompt estimate (tools + ① + ② + ④).
+	FixedTokens int
+	// FixedTokensFn, when non-nil, dynamically computes FixedTokens for each reloaded branch/memory.
+	FixedTokensFn func(ctx context.Context, branch []model.Message, mem *model.MemoryVersion) int
+	// Calibration overrides the per-model calibration factor when > 0.
+	Calibration float64
 	OnCommitted func(ctx context.Context, chatID uint64)
 }
 
@@ -106,8 +118,16 @@ func LoadRatios(ctx context.Context, st *store.Store) Ratios {
 	return ParseRatios(compact, keep)
 }
 
-// SetContextWindow sets KeepTokens/ChunkTokens from the chat model's context window.
+// SetContextWindow sets KeepTokens/ChunkTokens and total-token compaction thresholds from the chat model's context window.
 func (c *Compactor) SetContextWindow(contextTokens int, r Ratios) {
+	if contextTokens <= 0 {
+		contextTokens = DefaultMaxContextTokens
+	}
+	if !r.valid() {
+		r = DefaultRatios
+	}
+	c.ContextWindow = contextTokens
+	c.Ratios = r
 	c.KeepTokens, c.ChunkTokens = Thresholds(contextTokens, r)
 }
 
@@ -157,11 +177,22 @@ func (c *Compactor) ProcessAfterTurn(ctx context.Context, chatID uint64, assista
 	return c.MaybeCompact(ctx, chatID)
 }
 
-// MaybeCompact checks raw window tokens along chatID's current branch and compacts oldest chunks.
+// MaybeCompact checks tokens along chatID's current branch and compacts oldest chunks.
 // Each iteration reloads the chat's current leaf and branch so concurrent deletions, edits, or
 // swipe switches cannot trap compaction in a loop or persist stale summaries.
 func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
-	rawLimit, chunkTokens := c.KeepTokens, c.ChunkTokens
+	useTotalMode := c.ContextWindow > 0
+	keepTarget, chunkTokens := c.KeepTokens, c.ChunkTokens
+	compactTrigger := keepTarget + chunkTokens
+	if useTotalMode {
+		ratios := c.Ratios
+		if !ratios.valid() {
+			ratios = LoadRatios(ctx, c.store)
+		}
+		keepTarget, chunkTokens = Thresholds(c.ContextWindow, ratios)
+		compactTrigger = keepTarget + chunkTokens
+	}
+
 	mode := c.loadMemoryMode(ctx)
 	seenAnchors := make(map[uint64]bool)
 	chunks := 0
@@ -198,11 +229,50 @@ func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
 		}
 
 		raw := RawWindow(branch, committedMem)
-		if EstimateMessagesTokens(raw) <= rawLimit+chunkTokens {
-			return nil
+		var end int
+		var ok bool
+		if useTotalMode {
+			fixed := c.FixedTokens
+			if c.FixedTokensFn != nil {
+				fixed = c.FixedTokensFn(ctx, branch, committedMem)
+			}
+			cal := c.Calibration
+			if cal <= 0 && c.ChatModel != "" {
+				if recent, rErr := c.store.RecentTurnRunsForModel(ctx, chatID, c.ChatModel, 5); rErr == nil {
+					cal = CalibrationFactorFromRuns(recent)
+				}
+			}
+			anchorRun, anchorUserIdx, _ := c.store.LatestTurnRunOnBranch(ctx, chatID, branch)
+			totalRes := EstimateTotalTokens(TotalTokensInput{
+				Branch:        branch,
+				ActiveMemory:  committedMem,
+				Model:         c.ChatModel,
+				FixedTokens:   fixed,
+				Calibration:   cal,
+				EstimateOpts:  c.EstimateOpts,
+				AnchorRun:     anchorRun,
+				AnchorUserIdx: anchorUserIdx,
+			})
+			if chunks == 0 && totalRes.Total <= compactTrigger {
+				return nil
+			}
+			if chunks > 0 && totalRes.Total <= keepTarget {
+				return nil
+			}
+			if EstimateMessagesTokensWithOptions(raw, c.EstimateOpts) <= 0 {
+				return nil
+			}
+			desired := totalRes.Total - keepTarget
+			if chunkTokens > 0 && desired > chunkTokens {
+				desired = chunkTokens
+			}
+			end, ok = selectChunkForTarget(raw, desired, c.EstimateOpts)
+		} else {
+			if EstimateMessagesTokensWithOptions(raw, c.EstimateOpts) <= compactTrigger {
+				return nil
+			}
+			end, ok = SelectChunkWithOptions(raw, chunkTokens, c.EstimateOpts)
 		}
-
-		end, ok := SelectChunk(raw, chunkTokens)
 		if !ok || end <= 0 {
 			return nil
 		}
@@ -470,11 +540,13 @@ func (c *Compactor) runStructuredMemoryLLM(
 
 	skipItems := c.hasInventoryState(ctx, chatID)
 
+	start := time.Now()
 	run := &model.AgentRun{
 		ChatID:    chatID,
 		MessageID: &anchorMsgID,
 		Kind:      runKind,
 		Status:    "running",
+		Model:     target.Model,
 	}
 	if err := c.store.CreateAgentRun(ctx, run); err != nil {
 		return Document{}, model.TokenUsage{}, fmt.Errorf("create %s run: %w", runKind, err)
@@ -494,13 +566,18 @@ func (c *Compactor) runStructuredMemoryLLM(
 
 	secrets := target.SecretValues()
 	var totalUsage model.TokenUsage
+	var stepCosts []llm.StepCost
+	var lastDoneCost *float64
 	attempts := 0
 	for attempt := 0; attempt < 2; attempt++ {
 		attempts++
-		reply, usage, callErr := c.invokeOnce(ctx, target, req)
+		reply, usage, callSteps, doneCost, callErr := c.invokeOnce(ctx, target, req)
 		totalUsage = addTokenUsage(totalUsage, usage)
+		stepCosts = append(stepCosts, callSteps...)
+		lastDoneCost = doneCost
 		if callErr != nil {
-			c.finishFailedRun(run.ID, secrets, attempts, callErr)
+			costUSD, costSource := llm.ComputeRunCost(stepCosts, totalUsage, lastDoneCost, target.Pricing)
+			c.finishFailedRun(run.ID, secrets, attempts, totalUsage, time.Since(start).Milliseconds(), costUSD, costSource, callErr)
 			return Document{}, totalUsage, llm.SanitizeError(callErr, secrets...)
 		}
 
@@ -512,7 +589,12 @@ func (c *Compactor) runStructuredMemoryLLM(
 			stepsJSON, _ := json.Marshal(struct {
 				Attempts int `json:"attempts"`
 			}{Attempts: attempts})
-			if err := c.store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsJSON), totalUsage); err != nil {
+			costUSD, costSource := llm.ComputeRunCost(stepCosts, totalUsage, lastDoneCost, target.Pricing)
+			if err := c.store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsJSON), totalUsage, store.AgentRunMetrics{
+				DurationMs: time.Since(start).Milliseconds(),
+				CostUSD:    costUSD,
+				CostSource: costSource,
+			}); err != nil {
 				c.log.Warn("finish memory agent run failed", "run_id", run.ID, "err", err)
 			}
 			return doc, totalUsage, nil
@@ -526,43 +608,52 @@ func (c *Compactor) runStructuredMemoryLLM(
 			continue
 		}
 
-		c.finishFailedRun(run.ID, secrets, attempts, parseErr)
+		costUSD, costSource := llm.ComputeRunCost(stepCosts, totalUsage, lastDoneCost, target.Pricing)
+		c.finishFailedRun(run.ID, secrets, attempts, totalUsage, time.Since(start).Milliseconds(), costUSD, costSource, parseErr)
 		return Document{}, totalUsage, parseErr
 	}
 
 	return Document{}, totalUsage, errors.New("unreachable")
 }
 
-func (c *Compactor) invokeOnce(ctx context.Context, target *llm.Target, req llm.Request) (string, model.TokenUsage, error) {
+func (c *Compactor) invokeOnce(ctx context.Context, target *llm.Target, req llm.Request) (string, model.TokenUsage, []llm.StepCost, *float64, error) {
 	callCtx, cancel := context.WithTimeout(ctx, compactTimeout)
 	defer cancel()
 
 	ch, err := c.run(callCtx, target, req, nil, 1, "none")
 	if err != nil {
-		return "", model.TokenUsage{}, err
+		return "", model.TokenUsage{}, nil, nil, err
 	}
 
 	var text strings.Builder
 	var usage model.TokenUsage
+	var stepCosts []llm.StepCost
+	var doneCost *float64
 	gotDone := false
 	for ev := range ch {
 		switch ev.Kind {
 		case llm.EventText:
 			text.WriteString(ev.Text)
+		case llm.EventStepEnd:
+			stepCosts = append(stepCosts, llm.StepCost{
+				Usage:           ev.Usage,
+				UpstreamCostUSD: ev.CostUSD,
+			})
 		case llm.EventDone:
 			usage = ev.Usage
+			doneCost = ev.CostUSD
 			gotDone = true
 		case llm.EventError:
-			return text.String(), usage, ev.Err
+			return text.String(), usage, stepCosts, doneCost, ev.Err
 		}
 	}
 	if !gotDone {
-		return text.String(), usage, errors.New("memory llm stream ended without done event")
+		return text.String(), usage, stepCosts, doneCost, errors.New("memory llm stream ended without done event")
 	}
-	return text.String(), usage, nil
+	return text.String(), usage, stepCosts, doneCost, nil
 }
 
-func (c *Compactor) finishFailedRun(runID uint64, secrets []string, attempts int, err error) {
+func (c *Compactor) finishFailedRun(runID uint64, secrets []string, attempts int, usage model.TokenUsage, durationMs int64, costUSD *float64, costSource string, err error) {
 	stepsJSON, _ := json.Marshal(struct {
 		Attempts int `json:"attempts"`
 	}{Attempts: attempts})
@@ -572,7 +663,11 @@ func (c *Compactor) finishFailedRun(runID uint64, secrets []string, attempts int
 	}
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if dbErr := c.store.FinishAgentRun(dbCtx, runID, "error", fmt.Sprintf("%T: %s", err, msg), model.LongText(stepsJSON), model.TokenUsage{}); dbErr != nil {
+	if dbErr := c.store.FinishAgentRunWithMetrics(dbCtx, runID, "error", fmt.Sprintf("%T: %s", err, msg), model.LongText(stepsJSON), usage, store.AgentRunMetrics{
+		DurationMs: durationMs,
+		CostUSD:    costUSD,
+		CostSource: costSource,
+	}); dbErr != nil {
 		c.log.Warn("finish failed memory run error", "run_id", runID, "err", dbErr)
 	}
 }

@@ -15,10 +15,11 @@ import (
 )
 
 type userProfileLastRunDTO struct {
-	Status  string   `json:"status"`
-	Error   string   `json:"error"`
-	Model   string   `json:"model"`
-	CostUSD *float64 `json:"cost_usd"`
+	Status     string   `json:"status"`
+	Error      string   `json:"error"`
+	Model      string   `json:"model"`
+	CostUSD    *float64 `json:"cost_usd"`
+	CostSource string   `json:"cost_source,omitempty"`
 }
 
 type userProfileDTO struct {
@@ -75,10 +76,11 @@ func (s *Server) getUserProfile(c *gin.Context) {
 	var lastRun *userProfileLastRunDTO
 	if latestRun != nil {
 		lastRun = &userProfileLastRunDTO{
-			Status:  latestRun.Status,
-			Error:   latestRun.Error,
-			Model:   latestRun.Model,
-			CostUSD: latestRun.CostUSD,
+			Status:     latestRun.Status,
+			Error:      latestRun.Error,
+			Model:      latestRun.Model,
+			CostUSD:    latestRun.CostUSD,
+			CostSource: effectiveCostSource(latestRun.CostUSD, latestRun.CostSource),
 		}
 	}
 

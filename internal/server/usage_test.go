@@ -83,6 +83,7 @@ func TestChatUsageMixedModels(t *testing.T) {
 			Model:            "a",
 			Usage:            model.TokenUsage{Input: 80, CacheRead: 20, Output: 15},
 			CostUSD:          &costA,
+			CostSource:       "upstream",
 			ContextBreakdown: model.LongText(bd1),
 		},
 		{
@@ -103,6 +104,7 @@ func TestChatUsageMixedModels(t *testing.T) {
 			Model:   "a",
 			Usage:   model.TokenUsage{Input: 100, Output: 30},
 			CostUSD: &costComp,
+			// Legacy empty CostSource must be treated as estimated.
 		},
 	}
 	for _, r := range runs {
@@ -130,21 +132,24 @@ func TestChatUsageMixedModels(t *testing.T) {
 			Runs         int              `json:"runs"`
 			Usage        model.TokenUsage `json:"usage"`
 			CostUSD      *float64         `json:"cost_usd"`
+			CostSource   string           `json:"cost_source"`
 			UnpricedRuns int              `json:"unpriced_runs"`
 			CacheHitRate *float64         `json:"cache_hit_rate"`
 		} `json:"totals"`
 		ByModel []struct {
-			Model   string           `json:"model"`
-			Turns   int              `json:"turns"`
-			Runs    int              `json:"runs"`
-			Usage   model.TokenUsage `json:"usage"`
-			CostUSD *float64         `json:"cost_usd"`
+			Model      string           `json:"model"`
+			Turns      int              `json:"turns"`
+			Runs       int              `json:"runs"`
+			Usage      model.TokenUsage `json:"usage"`
+			CostUSD    *float64         `json:"cost_usd"`
+			CostSource string           `json:"cost_source"`
 		} `json:"by_model"`
 		ByKind []struct {
-			Kind    string           `json:"kind"`
-			Runs    int              `json:"runs"`
-			Usage   model.TokenUsage `json:"usage"`
-			CostUSD *float64         `json:"cost_usd"`
+			Kind       string           `json:"kind"`
+			Runs       int              `json:"runs"`
+			Usage      model.TokenUsage `json:"usage"`
+			CostUSD    *float64         `json:"cost_usd"`
+			CostSource string           `json:"cost_source"`
 		} `json:"by_kind"`
 		ReviewUsage model.TokenUsage `json:"review_usage"`
 	}
@@ -158,11 +163,25 @@ func TestChatUsageMixedModels(t *testing.T) {
 	if resp.Totals.CostUSD == nil || math.Abs(*resp.Totals.CostUSD-0.6) > 1e-9 {
 		t.Fatalf("totals.cost_usd = %v, want 0.6", resp.Totals.CostUSD)
 	}
+	if resp.Totals.CostSource != "mixed" {
+		t.Fatalf("totals.cost_source = %q, want mixed (upstream + legacy empty)", resp.Totals.CostSource)
+	}
 	if resp.Totals.UnpricedRuns != 1 {
 		t.Fatalf("totals.unpriced_runs = %d, want 1", resp.Totals.UnpricedRuns)
 	}
 	if len(resp.ByModel) != 2 || resp.ByModel[0].Model != "a" {
 		t.Fatalf("by_model = %+v, want [0].model == a", resp.ByModel)
+	}
+	if resp.ByModel[0].CostSource != "mixed" {
+		t.Fatalf("by_model[0].cost_source = %q, want mixed", resp.ByModel[0].CostSource)
+	}
+	for _, k := range resp.ByKind {
+		if k.Kind == "turn" && k.CostSource != "upstream" {
+			t.Fatalf("by_kind turn cost_source = %q, want upstream", k.CostSource)
+		}
+		if k.Kind == "compaction" && k.CostSource != "estimated" {
+			t.Fatalf("by_kind compaction cost_source = %q, want estimated (legacy empty)", k.CostSource)
+		}
 	}
 	if resp.Context == nil || resp.Context.MessageID != asst2.ID {
 		t.Fatalf("context = %+v, want message_id = %d", resp.Context, asst2.ID)

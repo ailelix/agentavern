@@ -178,11 +178,17 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		return
 	}
 
+	modelName := in.Model
+	if modelName == "" && in.Target != nil {
+		modelName = in.Target.Model
+	}
+	start := time.Now()
 	run := &model.AgentRun{
 		ChatID:    in.Chat.ID,
 		MessageID: &in.TargetMsg.ID,
 		Kind:      kind,
 		Status:    "running",
+		Model:     modelName,
 	}
 	if err := in.Store.CreateAgentRun(ctx, run); err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("create agent run: %w", err)})
@@ -280,7 +286,16 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		Steps:       res.summaries,
 		Reasoning:   res.reasoning,
 	})
-	if err := in.Store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsBytes), res.usage); err != nil {
+	var pricing *llm.Pricing
+	if in.Target != nil {
+		pricing = in.Target.Pricing
+	}
+	costUSD, costSource := llm.ComputeRunCost(res.stepCosts, res.usage, res.doneCost, pricing)
+	if err := in.Store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsBytes), res.usage, store.AgentRunMetrics{
+		DurationMs: time.Since(start).Milliseconds(),
+		CostUSD:    costUSD,
+		CostSource: costSource,
+	}); err != nil {
 		log.Warn("finish polish agent run failed", "run_id", run.ID, "err", err)
 	}
 

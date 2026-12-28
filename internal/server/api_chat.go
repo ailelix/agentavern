@@ -62,6 +62,7 @@ type runMetricsDTO struct {
 	TPS          *float64         `json:"tps"`
 	DurationMs   int64            `json:"duration_ms"`
 	CostUSD      *float64         `json:"cost_usd"`
+	CostSource   string           `json:"cost_source,omitempty"`
 	Usage        model.TokenUsage `json:"usage"`
 	Context      json.RawMessage  `json:"context"`
 }
@@ -845,6 +846,7 @@ type agentRunDTO struct {
 	TPS          *float64         `json:"tps"`
 	DurationMs   int64            `json:"duration_ms"`
 	CostUSD      *float64         `json:"cost_usd"`
+	CostSource   string           `json:"cost_source,omitempty"`
 	CreatedAt    time.Time        `json:"created_at"`
 	UpdatedAt    time.Time        `json:"updated_at"`
 }
@@ -890,6 +892,7 @@ func (s *Server) listMessageRuns(c *gin.Context) {
 			TPS:          r.TPS,
 			DurationMs:   r.DurationMs,
 			CostUSD:      r.CostUSD,
+			CostSource:   effectiveCostSource(r.CostUSD, r.CostSource),
 			CreatedAt:    r.CreatedAt,
 			UpdatedAt:    r.UpdatedAt,
 		}
@@ -1419,6 +1422,7 @@ func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Messag
 			TPS:          run.TPS,
 			DurationMs:   run.DurationMs,
 			CostUSD:      run.CostUSD,
+			CostSource:   effectiveCostSource(run.CostUSD, run.CostSource),
 			Usage:        run.Usage,
 			Context:      rawCtx,
 		}

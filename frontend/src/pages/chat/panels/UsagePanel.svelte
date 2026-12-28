@@ -1,6 +1,6 @@
 <script lang="ts">
 	import BreakdownBar from '../../../components/BreakdownBar.svelte';
-	import { formatCostUSD, formatPercent } from '../../../format.ts';
+	import { formatCostWithSource, formatPercent } from '../../../format.ts';
 	import { formatNumber, t } from '../../../i18n/index.ts';
 	import { formatCompactTokens, sumTokenUsage } from '../../../lib/tokenBreakdown.ts';
 	import type { ChatUsage } from '../../../lib/types.ts';
@@ -10,6 +10,27 @@
 	}
 
 	let { usageData }: Props = $props();
+
+	function kindLabel(kind: string): string {
+		switch (kind) {
+			case 'turn':
+				return t('usage.kind.turn');
+			case 'polish':
+				return t('usage.kind.polish');
+			case 'fix':
+				return t('usage.kind.fix');
+			case 'compaction':
+				return t('usage.kind.compaction');
+			case 'memory_update':
+				return t('usage.kind.memory_update');
+			case 'state_extract':
+				return t('usage.kind.state_extract');
+			case 'user_profile':
+				return t('usage.kind.user_profile');
+			default:
+				return kind || '—';
+		}
+	}
 </script>
 
 <div class="panel-inner">
@@ -78,7 +99,9 @@
 				<div class="stat-item">
 					<span class="stat-label muted">{t('usage.totalCost')}</span>
 					<strong class="stat-val mono">
-						{usageData.totals.cost_usd !== null ? formatCostUSD(usageData.totals.cost_usd) : '—'}
+						{usageData.totals.cost_usd !== null
+							? formatCostWithSource(usageData.totals.cost_usd, usageData.totals.cost_source)
+							: '—'}
 					</strong>
 				</div>
 				<div class="stat-item">
@@ -118,7 +141,31 @@
 								</span>
 							</div>
 							<span class="model-cost mono">
-								{m.cost_usd !== null ? formatCostUSD(m.cost_usd) : '—'}
+								{m.cost_usd !== null ? formatCostWithSource(m.cost_usd, m.cost_source) : '—'}
+							</span>
+						</li>
+					{/each}
+				</ul>
+			</section>
+		{/if}
+
+		{#if usageData.by_kind.length > 0}
+			<section class="sec">
+				<h4>{t('usage.byKind')}</h4>
+				<ul class="model-list">
+					{#each usageData.by_kind as k (k.kind)}
+						<li class="model-row">
+							<div class="model-main">
+								<span class="model-name">{kindLabel(k.kind)}</span>
+								<span class="muted model-meta">
+									{t('usage.kindMeta', {
+										runs: formatNumber(k.runs),
+										tokens: formatNumber(sumTokenUsage(k.usage))
+									})}
+								</span>
+							</div>
+							<span class="model-cost mono">
+								{k.cost_usd !== null ? formatCostWithSource(k.cost_usd, k.cost_source) : '—'}
 							</span>
 						</li>
 					{/each}

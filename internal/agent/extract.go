@@ -91,11 +91,13 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 		return nil
 	}
 
+	start := time.Now()
 	run := &model.AgentRun{
 		ChatID:    in.ChatID,
 		MessageID: &msg.ID,
 		Kind:      "state_extract",
 		Status:    "running",
+		Model:     in.Target.Model,
 	}
 	if err := in.Store.CreateAgentRun(ctx, run); err != nil {
 		return fmt.Errorf("create extract agent run: %w", err)
@@ -171,7 +173,12 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 		Steps:     res.summaries,
 		Reasoning: res.reasoning,
 	})
-	if err := in.Store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsBytes), res.usage); err != nil {
+	costUSD, costSource := llm.ComputeRunCost(res.stepCosts, res.usage, res.doneCost, in.Target.Pricing)
+	if err := in.Store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsBytes), res.usage, store.AgentRunMetrics{
+		DurationMs: time.Since(start).Milliseconds(),
+		CostUSD:    costUSD,
+		CostSource: costSource,
+	}); err != nil {
 		log.Warn("finish state_extract agent run failed", "run_id", run.ID, "err", err)
 	}
 	return nil

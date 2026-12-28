@@ -512,6 +512,7 @@ export interface UserProfileLastRun {
 	error: string;
 	model: string;
 	cost_usd: number | null;
+	cost_source?: string;
 }
 
 export interface UserProfileResponse {
@@ -595,6 +596,7 @@ export interface MessageMetrics {
 	tps: number | null;
 	duration_ms: number;
 	cost_usd: number | null;
+	cost_source?: string;
 	usage: TokenUsage;
 	context: ContextBreakdown | null;
 }
@@ -613,6 +615,7 @@ export interface UsageTotals {
 	runs: number;
 	usage: TokenUsage;
 	cost_usd: number | null;
+	cost_source?: string;
 	unpriced_runs: number;
 	cache_hit_rate: number | null;
 }
@@ -623,6 +626,7 @@ export interface ModelUsage {
 	runs: number;
 	usage: TokenUsage;
 	cost_usd: number | null;
+	cost_source?: string;
 }
 
 export interface KindUsage {
@@ -630,6 +634,7 @@ export interface KindUsage {
 	runs: number;
 	usage: TokenUsage;
 	cost_usd: number | null;
+	cost_source?: string;
 }
 
 export interface ChatUsage {

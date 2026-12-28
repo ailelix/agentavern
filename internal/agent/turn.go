@@ -60,6 +60,7 @@ type TurnCommit struct {
 	BaseSnapshotID   *uint64
 	MainPatches      []state.PatchOp
 	StickyInjects    []prompt.PTStickyInject
+	FixedTokens      int
 }
 
 // TurnInput supplies all context required to execute one Agent narrative turn.
@@ -247,16 +248,19 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		return
 	}
 
+	estOpts := memory.EstimateOptions{
+		IncludeThoughtSignature: llm.SendsThoughtSignature(in.Target),
+	}
 	effectiveWindow := rawWindow
 	if in.MaxContextTokens > 0 {
 		fixedTokens := memory.EstimateTokens(built.Prefix) +
 			memory.EstimateTokens(in.UserProfile) +
 			memory.EstimateTokens(memory.Format(in.Memory)) +
 			memory.EstimateTokens(built.Tail)
-		if fixedTokens+memory.EstimateMessagesTokens(rawWindow) > in.MaxContextTokens {
+		if fixedTokens+memory.EstimateMessagesTokensWithOptions(rawWindow, estOpts) > in.MaxContextTokens {
 			dropped := 0
 			trimmed := slices.Clone(rawWindow)
-			for fixedTokens+memory.EstimateMessagesTokens(trimmed) > in.MaxContextTokens {
+			for fixedTokens+memory.EstimateMessagesTokensWithOptions(trimmed, estOpts) > in.MaxContextTokens {
 				next, ok := dropOldestTurn(trimmed)
 				if !ok {
 					break
@@ -344,15 +348,19 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	}
 
 	var (
-		totalUsage       model.TokenUsage
-		draftUsage       model.TokenUsage
-		reviewUsage      model.TokenUsage
-		reasoningBuf     strings.Builder
-		scratchParts     []string
-		loopTranscript   []llm.Message
-		draft            string
-		draftStep        int
-		lastStepHadTools bool
+		totalUsage        model.TokenUsage
+		draftUsage        model.TokenUsage
+		reviewUsage       model.TokenUsage
+		firstPromptTokens int64
+		allStepCosts      []llm.StepCost
+		singleDoneCost    *float64
+		runCalls          int
+		reasoningBuf      strings.Builder
+		scratchParts      []string
+		loopTranscript    []llm.Message
+		draft             string
+		draftStep         int
+		lastStepHadTools  bool
 	)
 
 	res, err := consumeLoopEvents(evCh, emit, consumeOpts{
@@ -365,7 +373,15 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, res.summaries...), res.reasoning, err, emit)
 		return
 	}
+	runCalls++
 	totalUsage = addUsage(totalUsage, res.usage)
+	allStepCosts = append(allStepCosts, res.stepCosts...)
+	singleDoneCost = res.doneCost
+	if res.hasFirstUsage {
+		firstPromptTokens = res.firstStepUsage.Input + res.firstStepUsage.CacheRead + res.firstStepUsage.CacheWrite
+	} else {
+		firstPromptTokens = res.usage.Input + res.usage.CacheRead + res.usage.CacheWrite
+	}
 	reasoningBuf.WriteString(res.reasoning)
 	stepSummaries = append(stepSummaries, res.summaries...)
 	scratchParts = append(scratchParts, res.scratches...)
@@ -401,7 +417,10 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, fbRes.summaries...), reasoningBuf.String()+fbRes.reasoning, err, emit)
 			return
 		}
+		runCalls++
 		totalUsage = addUsage(totalUsage, fbRes.usage)
+		allStepCosts = append(allStepCosts, fbRes.stepCosts...)
+		singleDoneCost = nil
 		reasoningBuf.WriteString(fbRes.reasoning)
 		stepSummaries = append(stepSummaries, fbRes.summaries...)
 		draft = fbRes.finalDraft
@@ -447,7 +466,10 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, revRes.summaries...), reasoningBuf.String()+revRes.reasoning, err, emit)
 			return
 		}
+		runCalls++
 		totalUsage = addUsage(totalUsage, revRes.usage)
+		allStepCosts = append(allStepCosts, revRes.stepCosts...)
+		singleDoneCost = nil
 		reviewUsage = revRes.usage
 		reasoningBuf.WriteString(revRes.reasoning)
 		stepSummaries = append(stepSummaries, revRes.summaries...)
@@ -527,6 +549,19 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		pricing = in.Target.Pricing
 	}
 	metrics := rec.finish(draftStep, draft, totalUsage, pricing)
+	var doneCostForRun *float64
+	if runCalls == 1 {
+		doneCostForRun = singleDoneCost
+	}
+	costUSD, costSource := llm.ComputeRunCost(allStepCosts, totalUsage, doneCostForRun, pricing)
+	if costUSD != nil {
+		metrics.CostUSD = costUSD
+	}
+	var memVerID *uint64
+	if in.Memory != nil && in.Memory.ID > 0 {
+		id := in.Memory.ID
+		memVerID = &id
+	}
 	breakdownJSON := buildContextBreakdownJSON(built.Sections, tools, loopTranscript, draftUsage, stepSummaries, reviewUsage)
 
 	stepsBytes, _ := json.Marshal(turnRunSteps{
@@ -534,12 +569,15 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Reasoning: reasoningBuf.String(),
 	})
 	if err := in.Store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsBytes), totalUsage, store.AgentRunMetrics{
-		TTFTMs:           metrics.TTFTMs,
-		FirstTokenMs:     metrics.FirstTokenMs,
-		TPS:              metrics.TPS,
-		DurationMs:       metrics.DurationMs,
-		CostUSD:          metrics.CostUSD,
-		ContextBreakdown: breakdownJSON,
+		TTFTMs:            metrics.TTFTMs,
+		FirstTokenMs:      metrics.FirstTokenMs,
+		TPS:               metrics.TPS,
+		DurationMs:        metrics.DurationMs,
+		CostUSD:           costUSD,
+		CostSource:        costSource,
+		FirstPromptTokens: firstPromptTokens,
+		MemoryVersionID:   memVerID,
+		ContextBreakdown:  breakdownJSON,
 	}); err != nil {
 		log.Warn("finish agent run failed", "run_id", run.ID, "err", err)
 	}
@@ -564,6 +602,15 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		if ptRT != nil {
 			sticky = ptRT.NextStickyInjects()
 		}
+		fixedTokens := estimateToolsUnits(tools, nil)
+		for _, k := range prompt.SectionKeys {
+			if k == "history" {
+				continue
+			}
+			if u := built.Sections[k]; u > 0 {
+				fixedTokens += u
+			}
+		}
 		in.OnCommitted(TurnCommit{
 			AssistantMsg:     assistantMsg,
 			UserText:         userText,
@@ -571,6 +618,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			BaseSnapshotID:   baseSnapID,
 			MainPatches:      patches,
 			StickyInjects:    sticky,
+			FixedTokens:      fixedTokens,
 		})
 	}
 
@@ -593,6 +641,10 @@ type consumeResult struct {
 	finalDraft      string
 	finalDraftStep  int
 	finalDraftUsage model.TokenUsage
+	firstStepUsage  model.TokenUsage
+	hasFirstUsage   bool
+	stepCosts       []llm.StepCost
+	doneCost        *float64
 	lastHadTools    bool
 	scratches       []string
 	summaries       []stepSummary
@@ -616,11 +668,19 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 	curStepNum := 1
 	var gotDone bool
 
-	finalizeStep := func(step int, hadTools bool, fullText string, stepUsage model.TokenUsage) {
+	finalizeStep := func(step int, hadTools bool, fullText string, stepUsage model.TokenUsage, stepCost *float64) {
 		if cur.ended {
 			return
 		}
 		cur.ended = true
+		if !out.hasFirstUsage {
+			out.firstStepUsage = stepUsage
+			out.hasFirstUsage = true
+		}
+		out.stepCosts = append(out.stepCosts, llm.StepCost{
+			Usage:           stepUsage,
+			UpstreamCostUSD: stepCost,
+		})
 		text := fullText
 		if text == "" {
 			text = cur.text.String()
@@ -733,12 +793,17 @@ func consumeLoopEvents(ch <-chan llm.Event, emit func(Event), opts consumeOpts) 
 				}
 			}
 		case llm.EventStepEnd:
-			finalizeStep(step, ev.HadToolCalls, ev.Text, ev.Usage)
+			finalizeStep(step, ev.HadToolCalls, ev.Text, ev.Usage, ev.CostUSD)
 		case llm.EventDone:
 			gotDone = true
 			out.usage = ev.Usage
+			out.doneCost = ev.CostUSD
 			if !cur.ended && (cur.text.Len() > 0 || len(cur.calls) > 0) {
-				finalizeStep(curStepNum, len(cur.calls) > 0, cur.text.String(), ev.Usage)
+				var fallbackCost *float64
+				if len(out.stepCosts) == 0 {
+					fallbackCost = ev.CostUSD
+				}
+				finalizeStep(curStepNum, len(cur.calls) > 0, cur.text.String(), ev.Usage, fallbackCost)
 			}
 		case llm.EventError:
 			out.reasoning = reasoningBuf.String()

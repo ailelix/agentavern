@@ -1,7 +1,7 @@
 <script lang="ts">
 	import {
 		cacheRate,
-		formatCostUSD,
+		formatCostWithSource,
 		formatDuration,
 		formatPercent,
 		formatTps
@@ -45,7 +45,7 @@
 			}
 		}
 		if (s.cost && metrics.cost_usd !== null) {
-			list.push(formatCostUSD(metrics.cost_usd));
+			list.push(formatCostWithSource(metrics.cost_usd, metrics.cost_source));
 		}
 		return list;
 	});

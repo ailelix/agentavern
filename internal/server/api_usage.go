@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/store"
@@ -29,23 +30,26 @@ type usageTotalsDTO struct {
 	Runs         int              `json:"runs"`
 	Usage        model.TokenUsage `json:"usage"`
 	CostUSD      *float64         `json:"cost_usd"`
+	CostSource   string           `json:"cost_source,omitempty"`
 	UnpricedRuns int              `json:"unpriced_runs"`
 	CacheHitRate *float64         `json:"cache_hit_rate"`
 }
 
 type modelUsageDTO struct {
-	Model   string           `json:"model"`
-	Turns   int              `json:"turns"`
-	Runs    int              `json:"runs"`
-	Usage   model.TokenUsage `json:"usage"`
-	CostUSD *float64         `json:"cost_usd"`
+	Model      string           `json:"model"`
+	Turns      int              `json:"turns"`
+	Runs       int              `json:"runs"`
+	Usage      model.TokenUsage `json:"usage"`
+	CostUSD    *float64         `json:"cost_usd"`
+	CostSource string           `json:"cost_source,omitempty"`
 }
 
 type kindUsageDTO struct {
-	Kind    string           `json:"kind"`
-	Runs    int              `json:"runs"`
-	Usage   model.TokenUsage `json:"usage"`
-	CostUSD *float64         `json:"cost_usd"`
+	Kind       string           `json:"kind"`
+	Runs       int              `json:"runs"`
+	Usage      model.TokenUsage `json:"usage"`
+	CostUSD    *float64         `json:"cost_usd"`
+	CostSource string           `json:"cost_source,omitempty"`
 }
 
 type chatUsageDTO struct {
@@ -117,11 +121,12 @@ func (s *Server) getChatUsage(c *gin.Context) {
 	}
 
 	type accum struct {
-		turns   int
-		runs    int
-		usage   model.TokenUsage
-		cost    float64
-		hasCost bool
+		turns       int
+		runs        int
+		usage       model.TokenUsage
+		cost        float64
+		hasCost     bool
+		costSources []string
 	}
 
 	var totalsAcc accum
@@ -139,6 +144,7 @@ func (s *Server) getChatUsage(c *gin.Context) {
 		if r.CostUSD != nil {
 			totalsAcc.hasCost = true
 			totalsAcc.cost += *r.CostUSD
+			totalsAcc.costSources = append(totalsAcc.costSources, r.CostSource)
 		} else {
 			unpriced++
 		}
@@ -156,6 +162,7 @@ func (s *Server) getChatUsage(c *gin.Context) {
 		if r.CostUSD != nil {
 			ma.hasCost = true
 			ma.cost += *r.CostUSD
+			ma.costSources = append(ma.costSources, r.CostSource)
 		}
 
 		ka, exists := byKindMap[r.Kind]
@@ -168,6 +175,7 @@ func (s *Server) getChatUsage(c *gin.Context) {
 		if r.CostUSD != nil {
 			ka.hasCost = true
 			ka.cost += *r.CostUSD
+			ka.costSources = append(ka.costSources, r.CostSource)
 		}
 
 		if r.Kind == "turn" {
@@ -203,11 +211,12 @@ func (s *Server) getChatUsage(c *gin.Context) {
 			costPtr = &v
 		}
 		byModel = append(byModel, modelUsageDTO{
-			Model:   mName,
-			Turns:   a.turns,
-			Runs:    a.runs,
-			Usage:   a.usage,
-			CostUSD: costPtr,
+			Model:      mName,
+			Turns:      a.turns,
+			Runs:       a.runs,
+			Usage:      a.usage,
+			CostUSD:    costPtr,
+			CostSource: llm.AggregateCostSource(a.costSources),
 		})
 	}
 	sort.Slice(byModel, func(i, j int) bool {
@@ -242,10 +251,11 @@ func (s *Server) getChatUsage(c *gin.Context) {
 			costPtr = &v
 		}
 		byKind = append(byKind, kindUsageDTO{
-			Kind:    kName,
-			Runs:    a.runs,
-			Usage:   a.usage,
-			CostUSD: costPtr,
+			Kind:       kName,
+			Runs:       a.runs,
+			Usage:      a.usage,
+			CostUSD:    costPtr,
+			CostSource: llm.AggregateCostSource(a.costSources),
 		})
 	}
 	sort.Slice(byKind, func(i, j int) bool {
@@ -267,6 +277,7 @@ func (s *Server) getChatUsage(c *gin.Context) {
 			Runs:         totalsAcc.runs,
 			Usage:        totalsAcc.usage,
 			CostUSD:      totalCost,
+			CostSource:   llm.AggregateCostSource(totalsAcc.costSources),
 			UnpricedRuns: unpriced,
 			CacheHitRate: cacheHitRate,
 		},
@@ -319,4 +330,14 @@ func addTokenUsage(a, b model.TokenUsage) model.TokenUsage {
 
 func totalTokensCount(u model.TokenUsage) int64 {
 	return u.Input + u.Output + u.CacheRead + u.CacheWrite + u.Reasoning
+}
+
+func effectiveCostSource(cost *float64, raw string) string {
+	if cost == nil {
+		return ""
+	}
+	if raw == "" {
+		return llm.CostSourceEstimated
+	}
+	return raw
 }

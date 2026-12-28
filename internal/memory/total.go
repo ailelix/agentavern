@@ -1,0 +1,165 @@
+package memory
+
+import (
+	"encoding/json"
+	"math"
+
+	"github.com/ailelix/AgenTavern/internal/model"
+)
+
+const (
+	// MinCalibrationFactor / MaxCalibrationFactor bound the per-model actual/estimated ratio.
+	MinCalibrationFactor = 0.5
+	MaxCalibrationFactor = 1.5
+	// DefaultOutputReserveCap caps the output portion of R (min(maxOutput, 8k) + 10% * W).
+	DefaultOutputReserveCap = 8000
+)
+
+// ReserveTokens computes R = min(maxOutputTokens, 8000) + 10% * window.
+// When maxOutputTokens <= 0 (unset), 8000 is used.
+func ReserveTokens(window, maxOutputTokens int) int {
+	if window <= 0 {
+		window = DefaultMaxContextTokens
+	}
+	outCap := maxOutputTokens
+	if outCap <= 0 || outCap > DefaultOutputReserveCap {
+		outCap = DefaultOutputReserveCap
+	}
+	return outCap + int(float64(window)*0.10)
+}
+
+// AvailableTokens computes U = W - R, clamped >= 0.
+func AvailableTokens(window, maxOutputTokens int) int {
+	if window <= 0 {
+		window = DefaultMaxContextTokens
+	}
+	u := window - ReserveTokens(window, maxOutputTokens)
+	if u < 0 {
+		return 0
+	}
+	return u
+}
+
+// ClampCalibrationFactor clamps raw (actual / estimated) into [0.5, 1.5].
+// Non-positive, NaN, or infinite values return 1.0.
+func ClampCalibrationFactor(raw float64) float64 {
+	if raw <= 0 || math.IsNaN(raw) || math.IsInf(raw, 0) {
+		return 1.0
+	}
+	if raw < MinCalibrationFactor {
+		return MinCalibrationFactor
+	}
+	if raw > MaxCalibrationFactor {
+		return MaxCalibrationFactor
+	}
+	return raw
+}
+
+// CalibrationFactorFromRuns derives the per-model calibration factor (actual / estimated)
+// from recent completed turn runs with both FirstPromptTokens > 0 and an embedded
+// estimated_prompt_tokens value in ContextBreakdown. Returns 1.0 when no valid sample exists.
+func CalibrationFactorFromRuns(runs []model.AgentRun) float64 {
+	var sumActual, sumEst float64
+	for _, r := range runs {
+		if r.FirstPromptTokens <= 0 || len(r.ContextBreakdown) == 0 {
+			continue
+		}
+		var partial struct {
+			EstimatedPromptTokens int64 `json:"estimated_prompt_tokens"`
+		}
+		if json.Unmarshal([]byte(r.ContextBreakdown), &partial) != nil || partial.EstimatedPromptTokens <= 0 {
+			continue
+		}
+		sumActual += float64(r.FirstPromptTokens)
+		sumEst += float64(partial.EstimatedPromptTokens)
+	}
+	if sumEst <= 0 {
+		return 1.0
+	}
+	return ClampCalibrationFactor(sumActual / sumEst)
+}
+
+// TotalTokensInput supplies the inputs for EstimateTotalTokens (design section A.1–A.5).
+type TotalTokensInput struct {
+	Branch          []model.Message
+	ActiveMemory    *model.MemoryVersion
+	Model           string
+	FixedTokens     int // tools + ① + ② + ④ (excluding pending user text)
+	PendingUserText string
+	Calibration     float64 // clamped to [0.5, 1.5]; 0 defaults to 1.0
+	EstimateOpts    EstimateOptions
+	// AnchorRun is the most recent completed turn run on Branch with FirstPromptTokens > 0.
+	// AnchorUserIdx is the index in Branch of the user message that started AnchorRun.
+	AnchorRun     *model.AgentRun
+	AnchorUserIdx int
+}
+
+// TotalTokensResult reports the estimated next-request prompt token count T and its provenance.
+type TotalTokensResult struct {
+	Total       int
+	UsedActual  bool
+	Calibration float64
+	FixedTokens int
+	RawTokens   int
+}
+
+func scaleTokens(est int, cal float64) int {
+	if est <= 0 {
+		return 0
+	}
+	return int(math.Round(float64(est) * cal))
+}
+
+func sameMemoryVersion(runMVID *uint64, active *model.MemoryVersion) bool {
+	var activeID uint64
+	if active != nil {
+		activeID = active.ID
+	}
+	var runID uint64
+	if runMVID != nil {
+		runID = *runMVID
+	}
+	return runID == activeID
+}
+
+// EstimateTotalTokens computes T (estimated next-request prompt tokens, including F and history).
+//
+// A.1: If AnchorRun exists on the branch for the same model and memory version with
+// FirstPromptTokens > 0, T = FirstPromptTokens + calibrated estimate of messages added after
+// AnchorUserIdx plus PendingUserText.
+// A.2: Otherwise, T = calibrated estimate of FixedTokens + RawWindow(Branch, ActiveMemory) + PendingUserText.
+func EstimateTotalTokens(in TotalTokensInput) TotalTokensResult {
+	cal := ClampCalibrationFactor(in.Calibration)
+	raw := RawWindow(in.Branch, in.ActiveMemory)
+	rawEst := EstimateMessagesTokensWithOptions(raw, in.EstimateOpts)
+	pendingEst := EstimateTokens(in.PendingUserText)
+	fixedEst := max(0, in.FixedTokens)
+
+	// A.1: Same model, recorded first_prompt_tokens, valid user anchor index, and unchanged memory version.
+	if in.AnchorRun != nil &&
+		in.Model != "" &&
+		in.AnchorRun.Model == in.Model &&
+		in.AnchorRun.FirstPromptTokens > 0 &&
+		in.AnchorUserIdx >= 0 &&
+		in.AnchorUserIdx < len(in.Branch) &&
+		sameMemoryVersion(in.AnchorRun.MemoryVersionID, in.ActiveMemory) {
+		deltaMsgs := in.Branch[in.AnchorUserIdx+1:]
+		deltaEst := EstimateMessagesTokensWithOptions(deltaMsgs, in.EstimateOpts) + pendingEst
+		return TotalTokensResult{
+			Total:       int(in.AnchorRun.FirstPromptTokens) + scaleTokens(deltaEst, cal),
+			UsedActual:  true,
+			Calibration: cal,
+			FixedTokens: fixedEst,
+			RawTokens:   rawEst,
+		}
+	}
+
+	// A.2: Full estimate when model differs, memory changed, or no recorded run exists.
+	return TotalTokensResult{
+		Total:       scaleTokens(fixedEst+rawEst+pendingEst, cal),
+		UsedActual:  false,
+		Calibration: cal,
+		FixedTokens: fixedEst,
+		RawTokens:   rawEst,
+	}
+}

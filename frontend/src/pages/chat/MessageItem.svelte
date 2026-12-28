@@ -3,7 +3,7 @@
 	import BreakdownBar from '../../components/BreakdownBar.svelte';
 	import Icon from '../../components/Icon.svelte';
 	import Modal from '../../components/Modal.svelte';
-	import { formatCostUSD } from '../../format.ts';
+	import { formatCostWithSource } from '../../format.ts';
 	import { formatDateTime, formatNumber, t } from '../../i18n/index.ts';
 	import { sumTokenUsage } from '../../lib/tokenBreakdown.ts';
 	import { registerMessageElementIfLoaded } from '../../lib/display/compatLoader.ts';
@@ -481,7 +481,7 @@
 					{#if m.cost_usd !== null}
 						<div class="bd-cell">
 							<span class="muted">{t('usage.cost')}</span>
-							<span class="mono">{formatCostUSD(m.cost_usd)}</span>
+							<span class="mono">{formatCostWithSource(m.cost_usd, m.cost_source)}</span>
 						</div>
 					{/if}
 				</div>

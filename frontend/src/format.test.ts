@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { cacheRate, formatCostUSD, formatDuration, formatPercent, formatTps } from './format.ts';
+import { cacheRate, formatCostUSD, formatCostWithSource, formatDuration, formatPercent, formatTps } from './format.ts';
 
 describe('formatters', () => {
 	it('formats duration in ms under 1000 and s at/above 1000', () => {
@@ -22,6 +22,14 @@ describe('formatters', () => {
 		assert.equal(formatCostUSD(0.0099), '$0.0099');
 		assert.equal(formatCostUSD(0.01), '$0.01');
 		assert.equal(formatCostUSD(0.123), '$0.12');
+	});
+
+	it('prefixes non-upstream costs with approx marker', () => {
+		assert.equal(formatCostWithSource(0.0017, 'upstream'), '$0.0017');
+		assert.equal(formatCostWithSource(0.0017, 'estimated'), '约 $0.0017');
+		assert.equal(formatCostWithSource(0.02, 'mixed'), '约 $0.02');
+		assert.equal(formatCostWithSource(0.02, ''), '约 $0.02');
+		assert.equal(formatCostWithSource(0.02), '约 $0.02');
 	});
 
 	it('computes cache hit rate and handles zero denominator', () => {

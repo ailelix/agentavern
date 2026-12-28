@@ -151,6 +151,12 @@ func (s *Service) ScheduleCompaction(chatID uint64) {
 			main, bg, err := s.resolveProfiles(jobCtx, ch)
 			if err == nil && main != nil {
 				compactor.SetContextWindow(main.contextTokens(), memory.LoadRatios(jobCtx, s.store))
+				if main.Target != nil {
+					compactor.ChatModel = main.Target.Model
+					compactor.EstimateOpts = memory.EstimateOptions{
+						IncludeThoughtSignature: llm.SendsThoughtSignature(main.Target),
+					}
+				}
 			}
 			if err == nil && bg != nil {
 				compactor.Target = bg.Target
@@ -1440,9 +1446,17 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 					if bgTarget == nil {
 						bgTarget = tc.target
 					}
+					fixedTokens := c.FixedTokens
+					chatModel := tc.target.Model
+					estOpts := memory.EstimateOptions{
+						IncludeThoughtSignature: llm.SendsThoughtSignature(tc.target),
+					}
 					s.jobs.SubmitInLane(tc.chat.ID, jobs.LaneCompaction, jobName, func(jobCtx context.Context) error {
 						compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
 						compactor.SetContextWindow(tc.maxContextTokens, memory.LoadRatios(jobCtx, s.store))
+						compactor.ChatModel = chatModel
+						compactor.EstimateOpts = estOpts
+						compactor.FixedTokens = fixedTokens
 						compactor.Target = bgTarget
 						compactor.SystemPrompt = compPrompt
 						compactor.OnCommitted = s.onCompactionCommitted

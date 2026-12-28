@@ -41,6 +41,24 @@ func (t *Target) SecretValues() []string {
 	return t.Secrets.Values()
 }
 
+// SendsThoughtSignature reports whether requests to t serialize persisted thought_signature
+// fields on tool calls. In goai v0.11.0, only native Google/Gemini paths send thoughtSignature;
+// OpenRouter and other OpenAI-compatible/Anthropic paths omit it.
+func SendsThoughtSignature(t *Target) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Source {
+	case model.SourceCustomGemini:
+		return true
+	case model.SourceVertex:
+		lower := strings.ToLower(strings.TrimSpace(t.Model))
+		return strings.HasPrefix(lower, "gemini") || strings.HasPrefix(lower, "google/gemini")
+	default:
+		return false
+	}
+}
+
 // SanitizeString replaces every non-empty secret in secrets with "[REDACTED]" in msg.
 func SanitizeString(msg string, secrets ...string) string {
 	if msg == "" || len(secrets) == 0 {

@@ -694,6 +694,15 @@ export const zhCN: Record<string, string> = {
 	'usage.turnsCount': '回合数',
 	'usage.byModel': '按模型',
 	'usage.modelMeta': '{turns} 回合 · {tokens} tokens',
+	'usage.byKind': '按类型',
+	'usage.kindMeta': '{runs} 次 · {tokens} tokens',
+	'usage.kind.turn': '对话回复',
+	'usage.kind.polish': '润色',
+	'usage.kind.fix': '修正',
+	'usage.kind.compaction': '记忆压缩',
+	'usage.kind.memory_update': '记忆增量更新',
+	'usage.kind.state_extract': '状态提取',
+	'usage.kind.user_profile': '用户画像',
 	'usage.emptyChat': '当前聊天暂无用量记录',
 	'usage.noContext': '当前分支暂无上下文构成数据'
 };
