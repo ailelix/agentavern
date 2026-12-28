@@ -13,11 +13,12 @@ import (
 
 // ContextBreakdown captures the per-category input token allocation for a turn's final draft request.
 type ContextBreakdown struct {
-	PromptTokens int64            `json:"prompt_tokens"`
-	Exact        bool             `json:"exact"`
-	Categories   map[string]int64 `json:"categories"`
-	Requests     int              `json:"requests"`
-	ReviewUsage  model.TokenUsage `json:"review_usage"`
+	PromptTokens          int64            `json:"prompt_tokens"`
+	EstimatedPromptTokens int64            `json:"estimated_prompt_tokens,omitempty"`
+	Exact                 bool             `json:"exact"`
+	Categories            map[string]int64 `json:"categories"`
+	Requests              int              `json:"requests"`
+	ReviewUsage           model.TokenUsage `json:"review_usage"`
 }
 
 // allocate distributes total tokens across prompt.SectionKeys proportionally to units
@@ -125,12 +126,23 @@ func buildContextBreakdownJSON(
 		}
 	}
 
+	var estimatedFirst int64
+	for _, k := range prompt.SectionKeys {
+		if u := sections[k]; u > 0 {
+			estimatedFirst += int64(u)
+		}
+	}
+	for _, t := range mainTools {
+		estimatedFirst += int64(tokens.Estimate(t.Name + t.Description + string(t.Schema)))
+	}
+
 	bd := ContextBreakdown{
-		PromptTokens: total,
-		Exact:        exact,
-		Categories:   allocate(units, total),
-		Requests:     requests,
-		ReviewUsage:  reviewUsage,
+		PromptTokens:          total,
+		EstimatedPromptTokens: estimatedFirst,
+		Exact:                 exact,
+		Categories:            allocate(units, total),
+		Requests:              requests,
+		ReviewUsage:           reviewUsage,
 	}
 	b, err := json.Marshal(bd)
 	if err != nil {

@@ -96,17 +96,6 @@
 		}
 	}
 
-	async function resetSelected() {
-		if (!selectedPreset) return;
-		try {
-			await api.resetPreset(selectedPreset.id);
-			await selectPreset(selectedPreset.id, false);
-			toast('ok', t('presets.resetSuccess'));
-		} catch (err) {
-			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
-		}
-	}
-
 	async function confirmDelete() {
 		if (!selectedPreset || selectedPreset.builtin) return;
 		try {
@@ -191,9 +180,6 @@
 						<Icon name="copy" size={14} />
 						<span>{t('presets.copy')}</span>
 					</button>
-					{#if selectedPreset.kind === 'background'}
-						<button type="button" onclick={resetSelected}>{t('presets.resetDefault')}</button>
-					{/if}
 					{#if !selectedPreset.builtin}
 						<button type="button" class="danger" onclick={() => (deleteConfirmOpen = true)}>
 							<Icon name="delete" size={14} />

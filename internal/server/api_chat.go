@@ -62,6 +62,7 @@ type runMetricsDTO struct {
 	TPS          *float64         `json:"tps"`
 	DurationMs   int64            `json:"duration_ms"`
 	CostUSD      *float64         `json:"cost_usd"`
+	CostSource   string           `json:"cost_source,omitempty"`
 	Usage        model.TokenUsage `json:"usage"`
 	Context      json.RawMessage  `json:"context"`
 }
@@ -778,6 +779,11 @@ func (s *Server) streamChatEvents(c *gin.Context, chatID uint64, sub *chat.Subsc
 					"old": ev.Old,
 					"new": ev.New,
 				}
+			case "compacting":
+				payload = gin.H{
+					"chunk": ev.Step,
+					"total": ev.Total,
+				}
 			case "done":
 				var msgDTO *messageDTO
 				if ev.Message != nil {
@@ -845,6 +851,7 @@ type agentRunDTO struct {
 	TPS          *float64         `json:"tps"`
 	DurationMs   int64            `json:"duration_ms"`
 	CostUSD      *float64         `json:"cost_usd"`
+	CostSource   string           `json:"cost_source,omitempty"`
 	CreatedAt    time.Time        `json:"created_at"`
 	UpdatedAt    time.Time        `json:"updated_at"`
 }
@@ -890,6 +897,7 @@ func (s *Server) listMessageRuns(c *gin.Context) {
 			TPS:          r.TPS,
 			DurationMs:   r.DurationMs,
 			CostUSD:      r.CostUSD,
+			CostSource:   effectiveCostSource(r.CostUSD, r.CostSource),
 			CreatedAt:    r.CreatedAt,
 			UpdatedAt:    r.UpdatedAt,
 		}
@@ -980,6 +988,33 @@ func toMemoryVersionDTO(mv *model.MemoryVersion) *memoryVersionDTO {
 	}
 }
 
+func (s *Server) getChatContextPreview(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var profileID *uint64
+	if raw := strings.TrimSpace(c.Query("profile_id")); raw != "" {
+		if raw == "0" || raw == "null" {
+			z := uint64(0)
+			profileID = &z
+		} else {
+			id, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				writeErr(c, http.StatusBadRequest, CodeBadRequest, "profile_id 格式错误")
+				return
+			}
+			profileID = &id
+		}
+	}
+	preview, err := s.chat.PreviewContext(c.Request.Context(), chatID, profileID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, preview)
+}
+
 func (s *Server) getChatMemory(c *gin.Context) {
 	chatID, ok := parseUintParam(c, "id")
 	if !ok {
@@ -996,12 +1031,12 @@ func (s *Server) getChatMemory(c *gin.Context) {
 		return
 	}
 	eff, err := s.store.LatestMemoryOnBranch(ctx, *ch.CurrentLeafID)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, store.ErrMessageNotFound) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
 	lat, err := s.store.LatestAnyMemoryOnBranch(ctx, *ch.CurrentLeafID)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, store.ErrMessageNotFound) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
@@ -1419,6 +1454,7 @@ func (s *Server) buildMessageDTOWithSiblings(ctx context.Context, m model.Messag
 			TPS:          run.TPS,
 			DurationMs:   run.DurationMs,
 			CostUSD:      run.CostUSD,
+			CostSource:   effectiveCostSource(run.CostUSD, run.CostSource),
 			Usage:        run.Usage,
 			Context:      rawCtx,
 		}

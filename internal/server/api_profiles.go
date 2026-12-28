@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -245,27 +244,8 @@ func (s *Server) patchProfile(c *gin.Context) {
 		}
 	}
 	if req.PresetID != nil && *req.PresetID != 0 {
-		pr, err := s.store.GetPreset(ctx, *req.PresetID)
-		if err != nil {
+		if _, err := s.store.GetPreset(ctx, *req.PresetID); err != nil {
 			s.mapAndWriteErr(c, err)
-			return
-		}
-		// A profile's kind follows its preset; only the profiles currently set as the default
-		// (writing) or background profile are held to their role.
-		hasRole := func(key string) bool {
-			v, gErr := s.store.GetSetting(ctx, key)
-			if gErr != nil {
-				return false
-			}
-			n, pErr := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
-			return pErr == nil && n == id
-		}
-		if pr.Kind != "background" && hasRole(store.SettingBackgroundProfile) {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, "后台方案只能使用后台预设")
-			return
-		}
-		if pr.Kind == "background" && hasRole(store.SettingDefaultProfile) {
-			writeErr(c, http.StatusBadRequest, CodeBadRequest, "默认写作方案不能使用后台预设")
 			return
 		}
 	}

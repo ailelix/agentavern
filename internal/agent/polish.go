@@ -13,6 +13,7 @@ import (
 
 	"github.com/ailelix/AgenTavern/internal/ejs"
 	"github.com/ailelix/AgenTavern/internal/llm"
+	"github.com/ailelix/AgenTavern/internal/memory"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/store"
@@ -50,8 +51,9 @@ type PolishInput struct {
 	Regex         []model.RegexScript
 	Branch        []model.Message // root -> target assistant message (inclusive)
 	PromptBranch  []model.Message // raw window slice for ③ context; defaults to Branch when nil
-	Memory        *model.MemoryVersion
-	UserProfile   string
+	Memory                  *model.MemoryVersion
+	StatePatchPruneAnchorID uint64
+	UserProfile             string
 	Target        *llm.Target
 	TargetMsg     *model.Message
 	Mode          string // "polish" | "fix" (empty falls back to instruction presence)
@@ -157,32 +159,48 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		staticMacros.User = in.Macros.User
 	}
 
+	floorByMsgID := prompt.FloorMap(in.Branch)
+	pruneAnchorID := in.StatePatchPruneAnchorID
+	if pruneAnchorID == 0 {
+		if a := memory.LatestStatePatchPruneAnchorOnBranch(in.Branch); a != nil {
+			pruneAnchorID = *a
+		}
+	}
+
 	built, err := buildFn(prompt.Input{
-		Character:   in.Character,
-		Persona:     in.Persona,
-		Preset:      in.Preset,
-		Lore:        in.Lore,
-		Lorebooks:   in.Lorebooks,
-		Regex:       in.Regex,
-		Branch:      buildBranch,
-		Memory:      in.Memory,
-		UserProfile: in.UserProfile,
-		StateView:   in.StateView,
-		Model:       in.Model,
-		Render:      in.Render,
-		Renderer:    in.Renderer,
-		Skills:      in.Skills,
+		Character:               in.Character,
+		Persona:                 in.Persona,
+		Preset:                  in.Preset,
+		Lore:                    in.Lore,
+		Lorebooks:               in.Lorebooks,
+		Regex:                   in.Regex,
+		Branch:                  buildBranch,
+		Memory:                  in.Memory,
+		FloorByMsgID:            floorByMsgID,
+		StatePatchPruneAnchorID: pruneAnchorID,
+		UserProfile:             in.UserProfile,
+		StateView:               in.StateView,
+		Model:                   in.Model,
+		Render:                  in.Render,
+		Renderer:                in.Renderer,
+		Skills:                  in.Skills,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
 		return
 	}
 
+	modelName := in.Model
+	if modelName == "" && in.Target != nil {
+		modelName = in.Target.Model
+	}
+	start := time.Now()
 	run := &model.AgentRun{
 		ChatID:    in.Chat.ID,
 		MessageID: &in.TargetMsg.ID,
 		Kind:      kind,
 		Status:    "running",
+		Model:     modelName,
 	}
 	if err := in.Store.CreateAgentRun(ctx, run); err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("create agent run: %w", err)})
@@ -197,17 +215,19 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	}
 	var edits []polishEdit
 	tb := &Toolbox{
-		Character:     in.Character,
-		Lore:          in.Lore,
-		Branch:        in.Branch,
-		State:         in.State,
-		Web:           in.Web,
-		StaticMacros:  staticMacros,
-		Render:        in.Render,
-		InContext:     inContext,
-		Draft:         &draft,
-		Phase:         phase,
-		CanPatchState: in.CanPatchState,
+		Character:           in.Character,
+		Lore:                in.Lore,
+		Branch:              in.Branch,
+		State:               in.State,
+		Web:                 in.Web,
+		StaticMacros:        staticMacros,
+		Render:              in.Render,
+		InContext:           inContext,
+		Draft:               &draft,
+		Phase:               phase,
+		CanPatchState:       in.CanPatchState,
+		HasVerbatimBoundary: true,
+		VerbatimStartFloor:  verbatimStartFloor(in.Branch, in.Memory),
 		OnEdit: func(oldText, newText string) {
 			edits = append(edits, polishEdit{Old: oldText, New: newText})
 			emit(Event{Kind: "draft_edit", Old: oldText, New: newText})
@@ -280,7 +300,16 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		Steps:       res.summaries,
 		Reasoning:   res.reasoning,
 	})
-	if err := in.Store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsBytes), res.usage); err != nil {
+	var pricing *llm.Pricing
+	if in.Target != nil {
+		pricing = in.Target.Pricing
+	}
+	costUSD, costSource := llm.ComputeRunCost(res.stepCosts, res.usage, res.doneCost, pricing)
+	if err := in.Store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsBytes), res.usage, store.AgentRunMetrics{
+		DurationMs: time.Since(start).Milliseconds(),
+		CostUSD:    costUSD,
+		CostSource: costSource,
+	}); err != nil {
 		log.Warn("finish polish agent run failed", "run_id", run.ID, "err", err)
 	}
 

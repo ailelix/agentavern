@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,8 +32,8 @@ func openTestDB(t *testing.T) *gorm.DB {
 }
 
 func TestMigrateIdempotentAndVersionGuard(t *testing.T) {
-	if CurrentSchemaVersion != 6 {
-		t.Fatalf("expected CurrentSchemaVersion == 6, got %d", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 7 {
+		t.Fatalf("expected CurrentSchemaVersion == 7, got %d", CurrentSchemaVersion)
 	}
 
 	db := openTestDB(t)
@@ -1099,8 +1100,8 @@ func TestMigrateV5ToV6(t *testing.T) {
 	if err := db.First(&sv).Error; err != nil {
 		t.Fatalf("query schema_version: %v", err)
 	}
-	if sv.Version != 6 {
-		t.Fatalf("schema_version = %d, want 6", sv.Version)
+	if sv.Version != 7 {
+		t.Fatalf("schema_version = %d, want 7", sv.Version)
 	}
 
 	// Verify source_lorebook_id markers backfilled on copies and NOT on unrelated book.
@@ -1419,5 +1420,135 @@ func TestMigrateV5ToV6DuplicateRawJSONCopyAssignment(t *testing.T) {
 		if e.Enabled {
 			t.Errorf("book %d uid=1 was re-enabled on rerun", bookID)
 		}
+	}
+}
+
+func TestMigrateV6ToV7(t *testing.T) {
+	db := openTestDB(t)
+	if err := Migrate(db); err != nil {
+		t.Fatalf("initial Migrate: %v", err)
+	}
+
+	if err := db.Model(&SchemaVersion{}).Where("id > 0").Update("version", 6).Error; err != nil {
+		t.Fatalf("rewind schema_version to 6: %v", err)
+	}
+
+	prov := Provider{Name: "BGProv", Source: SourceCustomOpenAIChat}
+	if err := db.Create(&prov).Error; err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+	writePreset := Preset{Name: "Writing", Kind: "writing"}
+	bgPreset := Preset{Name: "BuiltInBG", Kind: "background", Builtin: true}
+	if err := db.Create(&writePreset).Error; err != nil {
+		t.Fatalf("create writing preset: %v", err)
+	}
+	if err := db.Create(&bgPreset).Error; err != nil {
+		t.Fatalf("create bg preset: %v", err)
+	}
+	writeEntry := PresetEntry{PresetID: writePreset.ID, Identifier: "main", Content: "keep", Enabled: true}
+	bgEntry := PresetEntry{PresetID: bgPreset.ID, Identifier: "memory_compaction", Content: "old", Enabled: true}
+	if err := db.Create(&writeEntry).Error; err != nil {
+		t.Fatalf("create writing entry: %v", err)
+	}
+	if err := db.Create(&bgEntry).Error; err != nil {
+		t.Fatalf("create bg entry: %v", err)
+	}
+	writeRx := RegexScript{Scope: "preset", OwnerID: writePreset.ID, Name: "keep-rx"}
+	bgRx := RegexScript{Scope: "preset", OwnerID: bgPreset.ID, Name: "drop-rx"}
+	if err := db.Create(&writeRx).Error; err != nil {
+		t.Fatalf("create writing rx: %v", err)
+	}
+	if err := db.Create(&bgRx).Error; err != nil {
+		t.Fatalf("create bg rx: %v", err)
+	}
+	bgProf := ModelProfile{Name: "OldBG", ProviderID: prov.ID, ModelID: "bg-fast-model", PresetID: &bgPreset.ID}
+	if err := db.Create(&bgProf).Error; err != nil {
+		t.Fatalf("create bg profile: %v", err)
+	}
+	if err := db.Create(&Setting{Key: "background_profile_id", Value: strconv.FormatUint(bgProf.ID, 10)}).Error; err != nil {
+		t.Fatalf("create bg setting: %v", err)
+	}
+
+	ch := Chat{CharacterID: 1, Title: "c"}
+	_ = db.Create(&ch).Error
+	mvKeep := MemoryVersion{ChatID: ch.ID, AnchorMessageID: 1, Abstract: "keep"}
+	mvOrphan := MemoryVersion{ChatID: ch.ID, AnchorMessageID: 1, Abstract: "orphan"}
+	_ = db.Create(&mvKeep).Error
+	_ = db.Create(&mvOrphan).Error
+	msg := Message{ChatID: ch.ID, Role: "assistant", Content: "hi", MemoryVersionID: &mvKeep.ID}
+	_ = db.Create(&msg).Error
+
+	// Run v6 -> v7 migration.
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate v6->v7: %v", err)
+	}
+
+	var sv SchemaVersion
+	if err := db.Order("id asc").First(&sv).Error; err != nil || sv.Version != 7 {
+		t.Fatalf("schema_version = %d err=%v, want 7", sv.Version, err)
+	}
+
+	// 1. Orphan deleted, referenced preserved.
+	var mvs []MemoryVersion
+	if err := db.Find(&mvs).Error; err != nil {
+		t.Fatalf("find memory_versions: %v", err)
+	}
+	if len(mvs) != 1 || mvs[0].ID != mvKeep.ID {
+		t.Fatalf("memory_versions after migration = %+v, want only %d", mvs, mvKeep.ID)
+	}
+
+	// 2. background_profile_id migrated to background_provider_id + background_model, legacy deleted.
+	var legacy Setting
+	if err := db.Where("key = ?", "background_profile_id").First(&legacy).Error; err == nil {
+		t.Fatalf("legacy background_profile_id setting still exists: %+v", legacy)
+	}
+	var provSet, modelSet Setting
+	if err := db.Where("key = ?", "background_provider_id").First(&provSet).Error; err != nil || provSet.Value != strconv.FormatUint(prov.ID, 10) {
+		t.Fatalf("background_provider_id = %+v err=%v, want %d", provSet, err, prov.ID)
+	}
+	if err := db.Where("key = ?", "background_model").First(&modelSet).Error; err != nil || modelSet.Value != "bg-fast-model" {
+		t.Fatalf("background_model = %+v err=%v, want bg-fast-model", modelSet, err)
+	}
+
+	// 3. Background preset/entry/regex deleted; profile preserved with preset_id=NULL; writing preset intact.
+	var bgPresetCnt, bgEntryCnt, bgRxCnt int64
+	db.Model(&Preset{}).Where("id = ?", bgPreset.ID).Count(&bgPresetCnt)
+	db.Model(&PresetEntry{}).Where("preset_id = ?", bgPreset.ID).Count(&bgEntryCnt)
+	db.Model(&RegexScript{}).Where("scope = ? AND owner_id = ?", "preset", bgPreset.ID).Count(&bgRxCnt)
+	if bgPresetCnt != 0 || bgEntryCnt != 0 || bgRxCnt != 0 {
+		t.Fatalf("background preset artifacts left behind: presets=%d entries=%d rx=%d", bgPresetCnt, bgEntryCnt, bgRxCnt)
+	}
+	var profAfter ModelProfile
+	if err := db.First(&profAfter, bgProf.ID).Error; err != nil {
+		t.Fatalf("profile row was deleted instead of kept: %v", err)
+	}
+	if profAfter.PresetID != nil {
+		t.Fatalf("profile.preset_id = %v, want nil", *profAfter.PresetID)
+	}
+	var wPresetCnt, wEntryCnt, wRxCnt int64
+	db.Model(&Preset{}).Where("id = ?", writePreset.ID).Count(&wPresetCnt)
+	db.Model(&PresetEntry{}).Where("id = ?", writeEntry.ID).Count(&wEntryCnt)
+	db.Model(&RegexScript{}).Where("id = ?", writeRx.ID).Count(&wRxCnt)
+	if wPresetCnt != 1 || wEntryCnt != 1 || wRxCnt != 1 {
+		t.Fatalf("writing preset damaged: preset=%d entry=%d rx=%d", wPresetCnt, wEntryCnt, wRxCnt)
+	}
+
+	// Idempotency: re-running Migrate is a no-op.
+	if err := Migrate(db); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+
+	// Unset background_profile_id stays follow-chat.
+	db2 := openTestDB(t)
+	_ = Migrate(db2)
+	_ = db2.Model(&SchemaVersion{}).Where("id > 0").Update("version", 6).Error
+	_ = db2.Create(&Setting{Key: "background_profile_id", Value: ""}).Error
+	if err := Migrate(db2); err != nil {
+		t.Fatalf("Migrate unset bg: %v", err)
+	}
+	var cnt int64
+	db2.Model(&Setting{}).Where("key IN ?", []string{"background_profile_id", "background_provider_id", "background_model"}).Count(&cnt)
+	if cnt != 0 {
+		t.Fatalf("expected no background settings when unset, got %d rows", cnt)
 	}
 }

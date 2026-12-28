@@ -16,6 +16,13 @@ var ErrBranchConflict = errors.New("branch leaf mismatch")
 // ErrConflict indicates a resource state or uniqueness conflict (mapped to HTTP 409).
 var ErrConflict = errors.New("conflict")
 
+// ErrMessageNotFound indicates a referenced message row no longer exists in the database.
+// It is distinct from gorm.ErrRecordNotFound returned when an existing branch simply has no memory yet.
+var ErrMessageNotFound = errors.New("message not found")
+
+// ErrMemoryStale indicates a memory version could not be committed because the branch or summarized messages changed.
+var ErrMemoryStale = errors.New("memory commit stale")
+
 // Store provides transactional and entity-scoped data access.
 type Store struct {
 	db *gorm.DB

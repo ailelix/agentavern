@@ -53,14 +53,15 @@ func TestSkillsAtEndOfTail(t *testing.T) {
 	lastMsg := msgs[len(msgs)-1]
 	lastText := lastMsg.Parts[len(lastMsg.Parts)-1].Text
 	wantBlock := prompt.FormatSkills(skills)
-	if !strings.HasSuffix(lastText, wantBlock) {
-		t.Fatalf("expected last part to end with skill block, got:\n%s", lastText)
+	if !strings.Contains(lastText, wantBlock) {
+		t.Fatalf("expected last part to contain skill block, got:\n%s", lastText)
 	}
 	idxPreset := strings.Index(lastText, "PRESET_AFTER")
 	idxGenAfter := strings.Index(lastText, "GEN_AFTER")
 	idxSkill := strings.Index(lastText, wantBlock)
-	if idxPreset < 0 || idxGenAfter < 0 || idxSkill <= idxPreset || idxSkill <= idxGenAfter {
-		t.Fatalf("ordering wrong: preset=%d genAfter=%d skill=%d\ntext:\n%s", idxPreset, idxGenAfter, idxSkill, lastText)
+	idxRange := strings.Index(lastText, "现在是第 0 楼。")
+	if idxPreset < 0 || idxGenAfter < 0 || idxSkill <= idxPreset || idxSkill <= idxGenAfter || idxRange <= idxSkill {
+		t.Fatalf("ordering wrong: preset=%d genAfter=%d skill=%d range=%d\ntext:\n%s", idxPreset, idxGenAfter, idxSkill, idxRange, lastText)
 	}
 }
 
@@ -125,11 +126,15 @@ func TestSkillsDoNotTouchPrefix(t *testing.T) {
 	}
 	lastWithout := without.Request.Messages[len(without.Request.Messages)-1]
 	lastWith := with.Request.Messages[len(with.Request.Messages)-1]
-	if len(lastWith.Parts) != len(lastWithout.Parts)+1 {
-		t.Fatalf("expected 1 extra tail part on last user message, got %d vs %d", len(lastWith.Parts), len(lastWithout.Parts))
+	// Both builds now include the volatile tail part (history range note); skills append into that tail part.
+	if len(lastWith.Parts) != len(lastWithout.Parts) {
+		t.Fatalf("expected same part count with tail range note present, got %d vs %d", len(lastWith.Parts), len(lastWithout.Parts))
 	}
-	if !reflect.DeepEqual(lastWith.Parts[:len(lastWithout.Parts)], lastWithout.Parts) {
+	if !reflect.DeepEqual(lastWith.Parts[:len(lastWithout.Parts)-1], lastWithout.Parts[:len(lastWithout.Parts)-1]) {
 		t.Fatalf("history part of last user message changed")
+	}
+	if !strings.Contains(lastWith.Parts[len(lastWith.Parts)-1].Text, "style rule") {
+		t.Fatalf("expected skills in volatile tail part, got %q", lastWith.Parts[len(lastWith.Parts)-1].Text)
 	}
 }
 
@@ -158,7 +163,8 @@ func TestSkillsAfterKeywordToolResult(t *testing.T) {
 	if last.Role != "user" {
 		t.Fatalf("expected appended final user message, got role=%q", last.Role)
 	}
-	if last.Parts[len(last.Parts)-1].Text != prompt.FormatSkills(skills) {
-		t.Fatalf("unexpected final user message text: %q", last.Parts[len(last.Parts)-1].Text)
+	lastText := last.Parts[len(last.Parts)-1].Text
+	if !strings.HasPrefix(lastText, prompt.FormatSkills(skills)) || !strings.Contains(lastText, "不需要搜索历史") {
+		t.Fatalf("unexpected final user message text: %q", lastText)
 	}
 }

@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	SettingDefaultProfile    = "default_profile_id"
-	SettingBackgroundProfile = "background_profile_id"
+	SettingDefaultProfile       = "default_profile_id"
+	SettingBackgroundProviderID = "background_provider_id"
+	SettingBackgroundModel      = "background_model"
 	SettingAppearance        = "appearance"
 	SettingMemoryUpdateMode  = "memory_update_mode"
 	// SettingMemoryCompactRatio / SettingMemoryKeepRatio hold whole percents of the context window.
@@ -31,14 +32,18 @@ func (s *Store) CreateAgentRun(ctx context.Context, run *model.AgentRun) error {
 	return s.db.WithContext(ctx).Create(run).Error
 }
 
-// AgentRunMetrics holds timing and cost metrics recorded for an AgentRun.
+// AgentRunMetrics holds timing, token, and cost metrics recorded for an AgentRun.
 type AgentRunMetrics struct {
-	TTFTMs           *int64
-	FirstTokenMs     *int64
-	TPS              *float64
-	DurationMs       int64
-	CostUSD          *float64
-	ContextBreakdown model.LongText
+	TTFTMs            *int64
+	FirstTokenMs      *int64
+	TPS               *float64
+	DurationMs        int64
+	CostUSD           *float64
+	CostSource        string
+	FirstPromptTokens       int64
+	MemoryVersionID         *uint64
+	StatePatchPruneAnchorID *uint64
+	ContextBreakdown        model.LongText
 }
 
 // FinishAgentRun updates the status, error, steps, and token usage of an AgentRun.
@@ -51,18 +56,27 @@ func (s *Store) FinishAgentRunWithMetrics(ctx context.Context, id uint64, status
 	return s.db.WithContext(ctx).
 		Model(&model.AgentRun{}).
 		Where("id = ?", id).
-		Select("status", "error", "steps", "usage", "ttft_ms", "first_token_ms", "tps", "duration_ms", "cost_usd", "context_breakdown").
+		Select(
+			"status", "error", "steps", "usage",
+			"ttft_ms", "first_token_ms", "tps", "duration_ms",
+			"cost_usd", "cost_source", "first_prompt_tokens", "memory_version_id",
+			"state_patch_prune_anchor_id", "context_breakdown",
+		).
 		Updates(&model.AgentRun{
-			Status:           status,
-			Error:            errMsg,
-			Steps:            steps,
-			Usage:            usage,
-			TTFTMs:           m.TTFTMs,
-			FirstTokenMs:     m.FirstTokenMs,
-			TPS:              m.TPS,
-			DurationMs:       m.DurationMs,
-			CostUSD:          m.CostUSD,
-			ContextBreakdown: m.ContextBreakdown,
+			Status:            status,
+			Error:             errMsg,
+			Steps:             steps,
+			Usage:             usage,
+			TTFTMs:            m.TTFTMs,
+			FirstTokenMs:      m.FirstTokenMs,
+			TPS:               m.TPS,
+			DurationMs:        m.DurationMs,
+			CostUSD:           m.CostUSD,
+			CostSource:        m.CostSource,
+			FirstPromptTokens:       m.FirstPromptTokens,
+			MemoryVersionID:         m.MemoryVersionID,
+			StatePatchPruneAnchorID: m.StatePatchPruneAnchorID,
+			ContextBreakdown:        m.ContextBreakdown,
 		}).Error
 }
 
@@ -135,6 +149,79 @@ func (s *Store) TurnRunForMessage(ctx context.Context, msg *model.Message) (*mod
 		return nil, err
 	}
 	return &run, nil
+}
+
+// LatestTurnRunOnBranch returns the most recent completed turn AgentRun with FirstPromptTokens > 0
+// belonging to an assistant message on branch, along with the branch index of its parent user message.
+// Returns (nil, -1, nil) if none exists.
+func (s *Store) LatestTurnRunOnBranch(ctx context.Context, chatID uint64, branch []model.Message) (*model.AgentRun, int, error) {
+	if len(branch) == 0 {
+		return nil, -1, nil
+	}
+	var runs []model.AgentRun
+	if err := s.db.WithContext(ctx).
+		Where("chat_id = ? AND kind = ? AND status = ? AND first_prompt_tokens > 0 AND message_id IS NOT NULL",
+			chatID, "turn", "done").
+		Order("id desc").
+		Find(&runs).Error; err != nil {
+		return nil, -1, err
+	}
+	if len(runs) == 0 {
+		return nil, -1, nil
+	}
+	byParent := make(map[uint64][]model.AgentRun, len(runs))
+	for _, r := range runs {
+		if r.MessageID != nil {
+			byParent[*r.MessageID] = append(byParent[*r.MessageID], r)
+		}
+	}
+	for i := len(branch) - 1; i >= 1; i-- {
+		asst := branch[i]
+		if asst.Role != "assistant" || asst.ParentID == nil {
+			continue
+		}
+		if branch[i-1].ID != *asst.ParentID {
+			continue
+		}
+		for idx := range byParent[*asst.ParentID] {
+			r := byParent[*asst.ParentID][idx]
+			if !r.CreatedAt.After(asst.CreatedAt) {
+				return &r, i - 1, nil
+			}
+		}
+	}
+	return nil, -1, nil
+}
+
+// RecentTurnRunsForModel returns up to limit recent completed turn runs with FirstPromptTokens > 0
+// for the given model, preferring runs from chatID when available and falling back to all chats
+// so per-model calibration works immediately after switching a chat to a known model.
+func (s *Store) RecentTurnRunsForModel(ctx context.Context, chatID uint64, modelID string, limit int) ([]model.AgentRun, error) {
+	if modelID == "" || limit <= 0 {
+		return nil, nil
+	}
+	if chatID > 0 {
+		var local []model.AgentRun
+		if err := s.db.WithContext(ctx).
+			Where("chat_id = ? AND kind = ? AND status = ? AND model = ? AND first_prompt_tokens > 0 AND context_breakdown LIKE ?",
+				chatID, "turn", "done", modelID, "%estimated_prompt_tokens%").
+			Order("id desc").
+			Limit(limit).
+			Find(&local).Error; err != nil {
+			return nil, err
+		}
+		if len(local) > 0 {
+			return local, nil
+		}
+	}
+	var global []model.AgentRun
+	err := s.db.WithContext(ctx).
+		Where("kind = ? AND status = ? AND model = ? AND first_prompt_tokens > 0 AND context_breakdown LIKE ?",
+			"turn", "done", modelID, "%estimated_prompt_tokens%").
+		Order("id desc").
+		Limit(limit).
+		Find(&global).Error
+	return global, err
 }
 
 // GetSetting reads a setting value by key.

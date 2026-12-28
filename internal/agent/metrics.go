@@ -100,33 +100,5 @@ func (r *metricsRecorder) finish(draftStep int, draftText string, usage model.To
 
 // ComputeCostUSD prices usage with per-million-token rates; nil when the model has no price.
 func ComputeCostUSD(usage model.TokenUsage, pricing *llm.Pricing) *float64 {
-	if pricing == nil || pricing.Input == nil || pricing.Output == nil {
-		return nil
-	}
-	inPrice := *pricing.Input
-	outPrice := *pricing.Output
-	reasonPrice := outPrice
-	if pricing.Reasoning != nil {
-		reasonPrice = *pricing.Reasoning
-	}
-	// Missing cache prices fall back to the input price rather than free, so the
-	// estimate errs high instead of hiding cached tokens.
-	cacheReadPrice, cacheWritePrice := inPrice, inPrice
-	if pricing.CacheRead != nil {
-		cacheReadPrice = *pricing.CacheRead
-	}
-	if pricing.CacheWrite != nil {
-		cacheWritePrice = *pricing.CacheWrite
-	}
-
-	nonReasoningOut := usage.Output - usage.Reasoning
-	if nonReasoningOut < 0 {
-		nonReasoningOut = 0
-	}
-	cost := (float64(usage.Input)*inPrice +
-		float64(usage.CacheRead)*cacheReadPrice +
-		float64(usage.CacheWrite)*cacheWritePrice +
-		float64(nonReasoningOut)*outPrice +
-		float64(usage.Reasoning)*reasonPrice) / 1e6
-	return &cost
+	return llm.ComputeCostUSD(usage, pricing)
 }

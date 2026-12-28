@@ -7,6 +7,7 @@
 		ChatDetail,
 		ChatListItem,
 		ChatLorebook,
+		ContextPreview,
 		LorebookItem,
 		ModelProfile,
 		Persona
@@ -41,9 +42,34 @@
 	let titleDraft = $state('');
 	let addBookId = $state('');
 	let busy = $state(false);
+	let contextPreview = $state<ContextPreview | null>(null);
+	let previewReqSeq = 0;
 
 	$effect(() => {
 		titleDraft = chat.title;
+	});
+
+	function formatWan(n: number): string {
+		const wan = n / 10000;
+		return wan >= 10 ? `${Math.round(wan)} 万` : `${wan.toFixed(1)} 万`;
+	}
+
+	async function loadContextPreview(chatId: number, profileId: number | null) {
+		const seq = ++previewReqSeq;
+		try {
+			const res = await api.getChatContextPreview(chatId, profileId);
+			if (seq === previewReqSeq) {
+				contextPreview = res;
+			}
+		} catch {
+			if (seq === previewReqSeq) {
+				contextPreview = null;
+			}
+		}
+	}
+
+	$effect(() => {
+		void loadContextPreview(chat.id, chat.profile_id);
 	});
 
 	let availableLorebooks = $derived(
@@ -71,8 +97,10 @@
 	async function changeProfile(raw: string) {
 		busy = true;
 		try {
-			await api.patchChat(chat.id, { profile_id: raw ? Number(raw) : null });
+			const nextProfileId = raw ? Number(raw) : null;
+			await api.patchChat(chat.id, { profile_id: nextProfileId });
 			onchatUpdated(await api.getChat(chat.id));
+			void loadContextPreview(chat.id, nextProfileId);
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.saveFailed'));
 		} finally {
@@ -167,6 +195,22 @@
 				{/each}
 			</select>
 		</Field>
+		{#if contextPreview?.status === 'needs_compaction'}
+			<p class="preview-hint warn">
+				{t('panel.previewNeedsCompaction', {
+					current: formatWan(contextPreview.current_tokens),
+					available: formatWan(contextPreview.available_tokens),
+					chunks: contextPreview.estimated_chunks
+				})}
+			</p>
+		{:else if contextPreview?.status === 'too_small'}
+			<p class="preview-hint err">
+				{t('panel.previewTooSmall', {
+					fixed: formatWan(contextPreview.fixed_min_tokens),
+					available: formatWan(contextPreview.available_tokens)
+				})}
+			</p>
+		{/if}
 	</section>
 
 	<section class="sec">
@@ -356,6 +400,26 @@
 
 	.empty {
 		margin: 0;
+	}
+
+	.preview-hint {
+		margin: 6px 0 0;
+		padding: 6px 8px;
+		border-radius: var(--radius);
+		font-size: 11.5px;
+		line-height: 1.45;
+		border: 1px solid var(--line);
+		background: var(--surface);
+	}
+
+	.preview-hint.warn {
+		color: var(--warn);
+		border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+	}
+
+	.preview-hint.err {
+		color: var(--danger, #e5484d);
+		border-color: color-mix(in srgb, var(--danger, #e5484d) 45%, var(--line));
 	}
 
 	.other-list {

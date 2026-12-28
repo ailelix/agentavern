@@ -86,6 +86,7 @@ type Event struct {
 	ToolCall           *ToolCall        // populated when Kind == EventToolCall
 	ToolResult         *ToolResult      // populated when Kind == EventToolResult
 	Usage              model.TokenUsage // populated when Kind == EventStepEnd or Kind == EventDone
+	CostUSD            *float64         // upstream-reported USD cost when available (EventStepEnd or EventDone)
 	Finish             string           // populated only when Kind == EventDone
 	Err                error            // populated only when Kind == EventError
 }
@@ -182,6 +183,12 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 		}
 	}
 
+	collector := CostCollectorFromContext(ctx)
+	if collector == nil {
+		collector = newCostCollector()
+		ctx = WithCostCollector(ctx, collector)
+	}
+
 	if len(req.ResponseSchema) > 0 {
 		if !json.Valid(req.ResponseSchema) {
 			return nil, errors.New("llm: invalid response schema JSON")
@@ -192,7 +199,7 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 			return nil, SanitizeError(err, secrets...)
 		}
 		out := make(chan Event, 64)
-		go forwardProviderStream(ctx, sr.Stream, secrets, out)
+		go forwardProviderStream(ctx, sr.Stream, secrets, collector, out)
 		return out, nil
 	}
 
@@ -263,7 +270,7 @@ func Run(ctx context.Context, target *Target, req Request, tools []Tool, maxStep
 	}
 
 	out := make(chan Event, 64)
-	go forwardStream(ctx, ts, secrets, toolLoopActive, toolResultsCh, out)
+	go forwardStream(ctx, ts, secrets, toolLoopActive, toolResultsCh, collector, out)
 	return out, nil
 }
 
@@ -272,7 +279,7 @@ type stepToolResult struct {
 	res  *ToolResult
 }
 
-func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, toolLoopActive bool, toolResultsCh <-chan stepToolResult, out chan<- Event) {
+func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, toolLoopActive bool, toolResultsCh <-chan stepToolResult, collector *CostCollector, out chan<- Event) {
 	defer close(out)
 
 	currentStep := 1
@@ -295,12 +302,17 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 				}
 			}
 		}
+		var stepCost *float64
+		if collector != nil {
+			stepCost = collector.CostAt(currentStep - 1)
+		}
 		ev := Event{
 			Kind:         EventStepEnd,
 			Step:         currentStep,
 			HadToolCalls: withTools,
 			Text:         stepText.String(),
 			Usage:        usage,
+			CostUSD:      stepCost,
 		}
 		splitter = NewThinkSplitter()
 		stepText.Reset()
@@ -379,6 +391,10 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 		sendEvent(ctx, out, Event{Kind: EventError, Err: SanitizeError(err, secrets...)})
 		return
 	}
+	if err := ctx.Err(); err != nil {
+		sendEvent(ctx, out, Event{Kind: EventError, Err: SanitizeError(err, secrets...)})
+		return
+	}
 
 	totalUsage := mapUsage(res.TotalUsage)
 
@@ -389,10 +405,15 @@ func forwardStream(ctx context.Context, ts *goai.TextStream, secrets []string, t
 		}
 	}
 
+	var doneCost *float64
+	if collector != nil {
+		doneCost = collector.allStepsCost(currentStep - 1)
+	}
 	sendEvent(ctx, out, Event{
-		Kind:   EventDone,
-		Usage:  totalUsage,
-		Finish: string(res.FinishReason),
+		Kind:    EventDone,
+		Usage:   totalUsage,
+		CostUSD: doneCost,
+		Finish:  string(res.FinishReason),
 	})
 }
 
@@ -427,7 +448,7 @@ func googleThoughtSignatureFromMetadata(meta map[string]any) string {
 	return ""
 }
 
-func forwardProviderStream(ctx context.Context, stream <-chan provider.StreamChunk, secrets []string, out chan<- Event) {
+func forwardProviderStream(ctx context.Context, stream <-chan provider.StreamChunk, secrets []string, collector *CostCollector, out chan<- Event) {
 	defer close(out)
 
 	const currentStep = 1
@@ -495,20 +516,30 @@ func forwardProviderStream(ctx context.Context, stream <-chan provider.StreamChu
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		sendEvent(ctx, out, Event{Kind: EventError, Err: SanitizeError(err, secrets...)})
+		return
+	}
+	var stepCost *float64
+	if collector != nil {
+		stepCost = collector.CostAt(0)
+	}
 	if !sendEvent(ctx, out, Event{
 		Kind:         EventStepEnd,
 		Step:         currentStep,
 		HadToolCalls: stepToolCalls > 0,
 		Text:         stepText.String(),
 		Usage:        totalUsage,
+		CostUSD:      stepCost,
 	}) {
 		return
 	}
 
 	sendEvent(ctx, out, Event{
-		Kind:   EventDone,
-		Usage:  totalUsage,
-		Finish: finishReason,
+		Kind:    EventDone,
+		Usage:   totalUsage,
+		CostUSD: stepCost,
+		Finish:  finishReason,
 	})
 }
 
@@ -868,7 +899,14 @@ func buildModel(ctx context.Context, target *Target, systemParts []Part) (provid
 		return buildKeyedChat(target, groq.WithAPIKey, groq.WithBaseURL, groq.Chat), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
 
 	case model.SourceOpenRouter:
-		return buildKeyedChat(target, openrouter.WithAPIKey, openrouter.WithBaseURL, openrouter.Chat), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
+		opts := []openrouter.Option{
+			openrouter.WithAPIKey(target.Secrets.APIKey),
+			openrouter.WithHTTPClient(newOpenRouterHTTPClient()),
+		}
+		if target.BaseURL != "" {
+			opts = append(opts, openrouter.WithBaseURL(target.BaseURL))
+		}
+		return openrouter.Chat(target.Model, opts...), reasoningEffortProviderOpts(target.ReasoningEffort), false, nil
 
 	case model.SourcePerplexity:
 		return buildKeyedChat(target, perplexity.WithAPIKey, perplexity.WithBaseURL, perplexity.Chat), nil, false, nil

@@ -20,7 +20,8 @@ import (
 
 var allowedSettingsKeys = []string{
 	store.SettingDefaultProfile,
-	store.SettingBackgroundProfile,
+	store.SettingBackgroundProviderID,
+	store.SettingBackgroundModel,
 	store.SettingMemoryUpdateMode,
 	store.SettingMemoryCompactRatio,
 	store.SettingMemoryKeepRatio,
@@ -34,9 +35,10 @@ var allowedSettingsKeys = []string{
 }
 
 type settingsDTO struct {
-	DefaultProfileID    *uint64          `json:"default_profile_id"`
-	BackgroundProfileID *uint64          `json:"background_profile_id"`
-	MemoryUpdateMode    string           `json:"memory_update_mode"`
+	DefaultProfileID     *uint64          `json:"default_profile_id"`
+	BackgroundProviderID *uint64          `json:"background_provider_id"`
+	BackgroundModel      string           `json:"background_model"`
+	MemoryUpdateMode     string           `json:"memory_update_mode"`
 	MemoryCompactRatio  int              `json:"memory_compact_ratio"`
 	MemoryKeepRatio     int              `json:"memory_keep_ratio"`
 	RenderDepth         int              `json:"render_depth"`
@@ -58,9 +60,10 @@ func (s *Server) buildSettingsDTO(m map[string]string) settingsDTO {
 		_ = json.Unmarshal([]byte(raw), &savedSites)
 	}
 	dto := settingsDTO{
-		DefaultProfileID:    parseOptionalUint(m[store.SettingDefaultProfile]),
-		BackgroundProfileID: parseOptionalUint(m[store.SettingBackgroundProfile]),
-		MemoryUpdateMode:    memory.DefaultMemoryUpdateMode,
+		DefaultProfileID:     parseOptionalUint(m[store.SettingDefaultProfile]),
+		BackgroundProviderID: parseOptionalUint(m[store.SettingBackgroundProviderID]),
+		BackgroundModel:      strings.TrimSpace(m[store.SettingBackgroundModel]),
+		MemoryUpdateMode:     memory.DefaultMemoryUpdateMode,
 		RenderDepth:         parsePositiveIntOr(m[store.SettingRenderDepth], 5),
 		Appearance:          appearance,
 		UserProfileEnabled:  strings.TrimSpace(m[store.SettingUserProfileEnabled]) == "1",
@@ -108,6 +111,10 @@ func (s *Server) putSettings(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
 		return
 	}
+	if err := s.checkBackgroundModel(ctx, updates); err != nil {
+		writeErr(c, http.StatusBadRequest, CodeBadRequest, err.Error())
+		return
+	}
 
 	for k, v := range updates {
 		if err := s.store.PutSetting(ctx, k, v); err != nil {
@@ -138,7 +145,7 @@ func (s *Server) putSettings(c *gin.Context) {
 
 func (s *Server) validateSettingValue(ctx context.Context, key string, val any) (string, error) {
 	switch key {
-	case store.SettingDefaultProfile, store.SettingBackgroundProfile:
+	case store.SettingDefaultProfile:
 		if val == nil || val == "" {
 			return "", nil
 		}
@@ -163,23 +170,49 @@ func (s *Server) validateSettingValue(ctx context.Context, key string, val any) 
 			return "", fmt.Errorf("%s 类型无效", key)
 		}
 
-		prof, err := s.store.GetProfile(ctx, id)
-		if err != nil {
+		if _, err := s.store.GetProfile(ctx, id); err != nil {
 			return "", fmt.Errorf("%s 指定的模型方案不存在", key)
 		}
-		if prof.PresetID != nil && *prof.PresetID > 0 {
-			pr, err := s.store.GetPreset(ctx, *prof.PresetID)
-			if err != nil {
-				return "", fmt.Errorf("方案关联的预设不存在")
+		return strconv.FormatUint(id, 10), nil
+
+	case store.SettingBackgroundProviderID:
+		if val == nil || val == "" {
+			return "", nil
+		}
+		var id uint64
+		switch x := val.(type) {
+		case float64:
+			if x <= 0 || x != float64(uint64(x)) {
+				return "", fmt.Errorf("%s 必须为正整数或空", key)
 			}
-			if key == store.SettingBackgroundProfile && pr.Kind != "background" {
-				return "", fmt.Errorf("后台方案只能使用后台预设")
+			id = uint64(x)
+		case string:
+			trimmed := strings.TrimSpace(x)
+			if trimmed == "" {
+				return "", nil
 			}
-			if key == store.SettingDefaultProfile && pr.Kind == "background" {
-				return "", fmt.Errorf("默认写作方案不能使用后台预设")
+			n, err := strconv.ParseUint(trimmed, 10, 64)
+			if err != nil || n == 0 {
+				return "", fmt.Errorf("%s 必须为正整数或空", key)
 			}
+			id = n
+		default:
+			return "", fmt.Errorf("%s 类型无效", key)
+		}
+		if _, err := s.store.GetProvider(ctx, id); err != nil {
+			return "", fmt.Errorf("后台模型指定的供应商不存在")
 		}
 		return strconv.FormatUint(id, 10), nil
+
+	case store.SettingBackgroundModel:
+		if val == nil {
+			return "", nil
+		}
+		str, ok := val.(string)
+		if !ok {
+			return "", fmt.Errorf("%s 必须为字符串", key)
+		}
+		return strings.TrimSpace(str), nil
 
 	case store.SettingRenderDepth:
 		return validateIntSetting(key, val, 1, 9999)
@@ -283,6 +316,44 @@ func (s *Server) validateSettingValue(ctx context.Context, key string, val any) 
 	default:
 		return "", fmt.Errorf("不允许修改设置项 %q", key)
 	}
+}
+
+// checkBackgroundModel validates the combined final state of background_provider_id and
+// background_model: both empty (follow chat model) or both validly set together.
+func (s *Server) checkBackgroundModel(ctx context.Context, updates map[string]string) error {
+	provVal, hasProv := updates[store.SettingBackgroundProviderID]
+	modelVal, hasModel := updates[store.SettingBackgroundModel]
+	if !hasProv && !hasModel {
+		return nil
+	}
+	cur, err := s.store.ListSettings(ctx, []string{store.SettingBackgroundProviderID, store.SettingBackgroundModel})
+	if err != nil {
+		return err
+	}
+	p := strings.TrimSpace(cur[store.SettingBackgroundProviderID])
+	m := strings.TrimSpace(cur[store.SettingBackgroundModel])
+	if hasProv {
+		p = strings.TrimSpace(provVal)
+		// Clearing provider without specifying a model also clears the model.
+		if p == "" && !hasModel {
+			m = ""
+			updates[store.SettingBackgroundModel] = ""
+		}
+	}
+	if hasModel {
+		m = strings.TrimSpace(modelVal)
+		if m == "" && !hasProv {
+			p = ""
+			updates[store.SettingBackgroundProviderID] = ""
+		}
+	}
+	if p == "" && m == "" {
+		return nil
+	}
+	if p == "" || m == "" {
+		return fmt.Errorf("后台模型的供应商和模型名必须同时设置，或同时留空以跟随对话模型")
+	}
+	return nil
 }
 
 // checkCompactionRatios rejects a patch that would leave the keep ratio at or above the

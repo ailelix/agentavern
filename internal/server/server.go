@@ -154,7 +154,6 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.DELETE("/preset-entries/:id", s.deletePresetEntry)
 	api.PUT("/presets/:id/order", s.putPresetOrder)
 	api.DELETE("/presets/:id", s.deletePreset)
-	api.POST("/presets/:id/reset", s.resetPreset)
 	api.POST("/presets/:id/copy", s.copyPreset)
 
 	api.GET("/regex", s.listRegex)
@@ -211,6 +210,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.POST("/chats/:id/generate", s.generateChatText)
 	api.GET("/chats/:id/compat-bootstrap", s.getCompatBootstrap)
 	api.GET("/chats/:id/memory", s.getChatMemory)
+	api.GET("/chats/:id/context-preview", s.getChatContextPreview)
 	api.GET("/chats/:id/usage", s.getChatUsage)
 	api.GET("/chats/:id/lorebooks", s.getChatLorebooks)
 	api.PUT("/chats/:id/lorebooks", s.putChatLorebooks)

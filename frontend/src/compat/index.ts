@@ -329,10 +329,16 @@ class CompatHostRuntime implements CompatGlobal {
 		getCardName: () => this.getCardName()
 	});
 
+	private getCurrentPresetName(): string | undefined {
+		const id = this.cache.bootstrap.in_use_preset_id;
+		if (id == null) return undefined;
+		return this.cache.bootstrap.presets.find((p) => p.id === id)?.name;
+	}
+
 	private readonly runExtraGenerate = async (opts: ExtraGenerateOptions): Promise<string> => {
 		const res = await this.generateRunner.runGenerate({
 			user_input: opts.user_input,
-			preset_name: opts.preset_name ?? this.cache.bootstrap.background_profile,
+			preset_name: opts.preset_name ?? this.getCurrentPresetName(),
 			should_silence: opts.should_silence ?? true,
 			...(opts.prompts ? { ordered_prompts: opts.prompts } : {})
 		});
@@ -343,7 +349,7 @@ class CompatHostRuntime implements CompatGlobal {
 		substituteMacros: (text) => this.substitudeMacros(text),
 		runExtraGenerate: this.runExtraGenerate,
 		duringExtraAnalysis: this.duringExtraAnalysis,
-		getBackgroundProfile: () => this.cache.bootstrap.background_profile || undefined
+		getBackgroundProfile: () => this.getCurrentPresetName()
 	});
 	private readonly eraDeps: EraDeps = {
 		getFloors: (): EraFloorSnapshot[] =>
@@ -1975,7 +1981,7 @@ class CompatHostRuntime implements CompatGlobal {
 			substituteMacros: this.substitudeMacros,
 			runExtraGenerate: this.runExtraGenerate,
 			duringExtraAnalysis: this.duringExtraAnalysis,
-			getBackgroundProfile: () => this.cache.bootstrap.background_profile || undefined
+			getBackgroundProfile: () => this.getCurrentPresetName()
 		});
 
 		const waitGlobalInitialized = async (name: string): Promise<unknown> => {

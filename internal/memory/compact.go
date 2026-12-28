@@ -20,6 +20,9 @@ import (
 
 const compactTimeout = 10 * time.Minute
 
+// MaxChunksPerJob bounds how many compaction chunks a single MaybeCompact invocation may run.
+const MaxChunksPerJob = 32
+
 // RunFunc matches llm.Run for dependency injection in tests.
 type RunFunc func(ctx context.Context, target *llm.Target, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
 
@@ -34,7 +37,25 @@ type Compactor struct {
 	// much may pile up on top of it before the oldest part is compacted (see Thresholds).
 	KeepTokens  int
 	ChunkTokens int
-	OnCommitted func(ctx context.Context, chatID uint64)
+	// ContextWindow, when > 0, enables total-token (T) compaction against Ratios (section A).
+	ContextWindow int
+	Ratios        Ratios
+	// CompactorContextWindow / CompactorMaxOutputTokens bound each chunk's input size so
+	// smaller background models never overflow (section E.3 / E.4).
+	CompactorContextWindow   int
+	CompactorMaxOutputTokens int
+	// ChatModel is the active conversation model name (used for A.1 anchor matching and A.4 calibration).
+	ChatModel    string
+	EstimateOpts EstimateOptions
+	// FixedTokens is the non-history prompt estimate (tools + ① + ② + ④).
+	FixedTokens int
+	// FixedTokensFn, when non-nil, dynamically computes FixedTokens for each reloaded branch/memory.
+	FixedTokensFn func(ctx context.Context, branch []model.Message, mem *model.MemoryVersion) int
+	// Calibration overrides the per-model calibration factor when > 0.
+	Calibration float64
+	// OnChunkStart is invoked before each chunk begins compacting during CompactToTarget/MaybeCompact.
+	OnChunkStart func(chunk int, estTotal int)
+	OnCommitted  func(ctx context.Context, chatID uint64)
 }
 
 // Ratios are the compaction thresholds as fractions of the chat model's context window: raw
@@ -103,8 +124,16 @@ func LoadRatios(ctx context.Context, st *store.Store) Ratios {
 	return ParseRatios(compact, keep)
 }
 
-// SetContextWindow sets KeepTokens/ChunkTokens from the chat model's context window.
+// SetContextWindow sets KeepTokens/ChunkTokens and total-token compaction thresholds from the chat model's context window.
 func (c *Compactor) SetContextWindow(contextTokens int, r Ratios) {
+	if contextTokens <= 0 {
+		contextTokens = DefaultMaxContextTokens
+	}
+	if !r.valid() {
+		r = DefaultRatios
+	}
+	c.ContextWindow = contextTokens
+	c.Ratios = r
 	c.KeepTokens, c.ChunkTokens = Thresholds(contextTokens, r)
 }
 
@@ -154,65 +183,343 @@ func (c *Compactor) ProcessAfterTurn(ctx context.Context, chatID uint64, assista
 	return c.MaybeCompact(ctx, chatID)
 }
 
-// MaybeCompact checks raw window tokens along chatID's current branch and compacts oldest chunks.
+// MaybeCompact checks tokens along chatID's current branch and compacts oldest chunks.
+// Each iteration reloads the chat's current leaf and branch so concurrent deletions, edits, or
+// swipe switches cannot trap compaction in a loop or persist stale summaries.
 func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
-	ch, err := c.store.GetChat(ctx, chatID)
-	if err != nil {
-		return fmt.Errorf("load chat %d: %w", chatID, err)
+	_, err := c.compactLoop(ctx, chatID, 0, false, 0, false)
+	return err
+}
+
+// CompactToTarget synchronously compacts chatID until T <= targetTokens (always keeping at
+// least the last complete turn verbatim), saving each chunk immediately so interrupted runs
+// resume cleanly. Returns the number of chunks committed.
+func (c *Compactor) CompactToTarget(ctx context.Context, chatID uint64, targetTokens int) (int, error) {
+	return c.CompactBranchToTarget(ctx, chatID, 0, targetTokens, false)
+}
+
+// CompactBranchToTarget synchronously compacts chatID along leafID (or chat.CurrentLeafID when
+// leafID == 0) until T <= targetTokens (always keeping at least the last complete turn verbatim).
+// When forceAtLeastOne is true, it compacts at least 1 chunk on the first iteration even if the
+// estimated T is already <= targetTokens (e.g. after upstream reported a context overflow).
+func (c *Compactor) CompactBranchToTarget(ctx context.Context, chatID uint64, leafID uint64, targetTokens int, forceAtLeastOne bool) (int, error) {
+	return c.compactLoop(ctx, chatID, leafID, true, targetTokens, forceAtLeastOne)
+}
+
+func (c *Compactor) sysPromptText() string {
+	s := strings.TrimSpace(c.SystemPrompt)
+	if s == "" {
+		return store.DefaultCompactionSystemPrompt
 	}
-	if ch.CurrentLeafID == nil {
-		return nil
+	return s
+}
+
+// InputBudget returns the maximum input token budget for one compaction call given prevMem,
+// or (0, nil) when CompactorContextWindow is unset.
+func (c *Compactor) InputBudget(prevMem *model.MemoryVersion) (int, error) {
+	if c.CompactorContextWindow <= 0 {
+		return 0, nil
+	}
+	bgReserve := ReserveTokens(c.CompactorContextWindow, c.CompactorMaxOutputTokens)
+	oldSummaryTok := EstimateTokens(formatPrevMemoryJSON(prevMem))
+	sysTok := EstimateTokens(c.sysPromptText())
+	const promptOverhead = 512
+	budget := c.CompactorContextWindow - bgReserve - oldSummaryTok - sysTok - promptOverhead
+	if budget < 256 {
+		return 0, fmt.Errorf("后台压缩模型上下文不足：提示词与已有摘要约占 %d token，模型可用约 %d token",
+			oldSummaryTok+sysTok+promptOverhead, max(0, c.CompactorContextWindow-bgReserve))
+	}
+	return budget, nil
+}
+
+func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, targetLeafID uint64, forceTarget bool, explicitTarget int, forceAtLeastOne bool) (int, error) {
+	useTotalMode := c.ContextWindow > 0
+	keepTarget, chunkTokens := c.KeepTokens, c.ChunkTokens
+	compactTrigger := keepTarget + chunkTokens
+	if useTotalMode {
+		ratios := c.Ratios
+		if !ratios.valid() {
+			ratios = LoadRatios(ctx, c.store)
+		}
+		keepTarget, chunkTokens = Thresholds(c.ContextWindow, ratios)
+		compactTrigger = keepTarget + chunkTokens
+	}
+	stopTarget := keepTarget
+	if forceTarget {
+		stopTarget = explicitTarget
 	}
 
-	rawLimit, chunkTokens := c.KeepTokens, c.ChunkTokens
 	mode := c.loadMemoryMode(ctx)
-
-	branch, err := c.store.Branch(ctx, *ch.CurrentLeafID)
-	if err != nil {
-		return fmt.Errorf("load branch: %w", err)
-	}
-	if len(branch) == 0 {
-		return nil
-	}
+	seenAnchors := make(map[uint64]bool)
+	chunks := 0
+	triedPrune := false
 
 	for {
-		committedMem, err := c.latestCommittedMemory(ctx, branch[len(branch)-1].ID)
+		if err := ctx.Err(); err != nil {
+			return chunks, err
+		}
+		ch, err := c.store.GetChat(ctx, chatID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return chunks, nil
+		}
 		if err != nil {
-			return err
+			return chunks, fmt.Errorf("load chat %d: %w", chatID, err)
+		}
+		if ch.CurrentLeafID == nil {
+			return chunks, nil
+		}
+		leafID := *ch.CurrentLeafID
+		if targetLeafID > 0 {
+			leafID = targetLeafID
+		}
+
+		branch, err := c.store.Branch(ctx, leafID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return chunks, nil
+		}
+		if err != nil {
+			return chunks, fmt.Errorf("load branch: %w", err)
+		}
+		if len(branch) == 0 {
+			return chunks, nil
+		}
+
+		committedMem, err := c.latestCommittedMemory(ctx, branch[len(branch)-1].ID)
+		if errors.Is(err, store.ErrMessageNotFound) {
+			return chunks, nil
+		}
+		if err != nil {
+			return chunks, err
 		}
 
 		raw := RawWindow(branch, committedMem)
-		if EstimateMessagesTokens(raw) <= rawLimit+chunkTokens {
-			return nil
-		}
-
-		end, ok := SelectChunk(raw, chunkTokens)
-		if !ok || end <= 0 {
-			return nil
-		}
-
 		startFloor := len(branch) - len(raw)
+		estOpts := c.EstimateOpts
+		if a := LatestStatePatchPruneAnchorOnBranch(branch); a != nil {
+			estOpts.StatePatchPruneAnchorID = *a
+		} else {
+			estOpts.StatePatchPruneAnchorID = 0
+		}
+
+		var end int
+		var ok bool
+		var estTotal int
+		if useTotalMode {
+			fixed := c.FixedTokens
+			if c.FixedTokensFn != nil {
+				fixed = c.FixedTokensFn(ctx, branch, committedMem)
+			}
+			cal := c.Calibration
+			if cal <= 0 && c.ChatModel != "" {
+				if recent, rErr := c.store.RecentTurnRunsForModel(ctx, chatID, c.ChatModel, 5); rErr == nil {
+					cal = CalibrationFactorFromRuns(recent)
+				}
+			}
+			anchorRun, anchorUserIdx, _ := c.store.LatestTurnRunOnBranch(ctx, chatID, branch)
+			evalTotal := func(opts EstimateOptions) TotalTokensResult {
+				return EstimateTotalTokens(TotalTokensInput{
+					Branch:        branch,
+					ActiveMemory:  committedMem,
+					Model:         c.ChatModel,
+					FixedTokens:   fixed,
+					Calibration:   cal,
+					EstimateOpts:  opts,
+					AnchorRun:     anchorRun,
+					AnchorUserIdx: anchorUserIdx,
+				})
+			}
+			totalRes := evalTotal(estOpts)
+			midpoint := (compactTrigger + keepTarget) / 2
+			mustCompactOne := forceAtLeastOne && chunks == 0
+			if !forceTarget && chunks == 0 && totalRes.Total <= compactTrigger {
+				return chunks, nil
+			}
+			if (forceTarget || chunks > 0) && totalRes.Total <= stopTarget && !mustCompactOne {
+				return chunks, nil
+			}
+
+			// C.1: Before calling the LLM, try advancing the state_patch prune boundary first.
+			if !triedPrune && chunks == 0 && !mustCompactOne {
+				triedPrune = true
+				if candID, canPrune := NextStatePatchPruneAnchor(branch, StatePatchKeepTurns); canPrune &&
+					HasUnprunedStatePatch(branch, startFloor, estOpts.StatePatchPruneAnchorID, candID) {
+					if marked, mErr := c.store.MarkStatePatchPruneAnchor(ctx, chatID, candID); mErr != nil {
+						return chunks, fmt.Errorf("mark state_patch prune anchor: %w", mErr)
+					} else if marked {
+						estOpts.StatePatchPruneAnchorID = candID
+						totalRes = evalTotal(estOpts)
+						if !forceTarget && totalRes.Total < midpoint {
+							return chunks, nil
+						}
+						if forceTarget && totalRes.Total <= stopTarget {
+							return chunks, nil
+						}
+					}
+				}
+			}
+
+			rawEst := EstimateMessagesTokensForBranch(branch, startFloor, estOpts)
+			if rawEst <= 0 {
+				return chunks, nil
+			}
+			desired := totalRes.Total - stopTarget
+			if mustCompactOne && desired <= 0 {
+				desired = 1
+			}
+			if chunkTokens > 0 && desired > chunkTokens {
+				desired = chunkTokens
+			}
+			bgBudget, bErr := c.InputBudget(committedMem)
+			if bErr != nil {
+				return chunks, bErr
+			}
+			if bgBudget > 0 {
+				estTotal = chunks + EstimateCompactionChunks(totalRes.Total-stopTarget, bgBudget)
+			} else if chunkTokens > 0 {
+				estTotal = chunks + EstimateCompactionChunks(totalRes.Total-stopTarget, chunkTokens)
+			}
+			if mustCompactOne && estTotal < 1 {
+				estTotal = 1
+			}
+			end, ok = selectChunkForTargetWithBranch(branch, startFloor, desired, bgBudget, estOpts)
+		} else {
+			mustCompactOne := forceAtLeastOne && chunks == 0
+			if EstimateMessagesTokensForBranch(branch, startFloor, estOpts) <= compactTrigger && !mustCompactOne {
+				return chunks, nil
+			}
+			targetChunk := chunkTokens
+			if mustCompactOne && targetChunk <= 0 {
+				targetChunk = 1
+			}
+			end, ok = selectChunkWithBranch(branch, startFloor, targetChunk, estOpts)
+			if (!ok || end <= 0) && mustCompactOne {
+				end, ok = selectChunkForTargetWithBranch(branch, startFloor, 1, 0, estOpts)
+			}
+		}
+		if !ok || end <= 0 {
+			return chunks, nil
+		}
+
 		chunk := raw[:end]
 		anchorMsg := chunk[len(chunk)-1]
+		anchorFloor := startFloor + end - 1
+
+		// Guard against non-advancing anchors (corrupt/stale pointers or buggy selection).
+		if committedMem != nil {
+			if anchorMsg.ID == committedMem.AnchorMessageID {
+				return chunks, errors.New("compaction anchor did not advance")
+			}
+			for i, m := range branch {
+				if m.ID == committedMem.AnchorMessageID && anchorFloor <= i {
+					return chunks, errors.New("compaction anchor did not advance")
+				}
+			}
+		}
+		if seenAnchors[anchorMsg.ID] {
+			return chunks, errors.New("compaction anchor did not advance")
+		}
+		if chunks >= MaxChunksPerJob {
+			return chunks, fmt.Errorf("compaction exceeded max chunks per job (%d)", MaxChunksPerJob)
+		}
+
+		if c.OnChunkStart != nil {
+			c.OnChunkStart(chunks+1, estTotal)
+		}
+
+		expectedMsgs := snapshotMessages(chunk)
+		var prevCommittedID *uint64
+		if committedMem != nil {
+			id := committedMem.ID
+			prevCommittedID = &id
+		}
 
 		if mode == "every_reply" {
-			promoted, err := c.promotePendingMemory(ctx, chatID, branch[len(branch)-1].ID, anchorMsg.ID)
+			promoted, stale, err := c.promotePendingMemory(ctx, chatID, branch[len(branch)-1].ID, anchorMsg.ID, expectedMsgs, prevCommittedID)
+			if errors.Is(err, store.ErrMessageNotFound) {
+				return chunks, nil
+			}
 			if err != nil {
-				return err
+				return chunks, err
+			}
+			if stale {
+				return chunks, nil
 			}
 			if promoted {
+				seenAnchors[anchorMsg.ID] = true
+				chunks++
 				continue
 			}
 		}
 
-		if err := c.compactChunkWithLLM(ctx, chatID, committedMem, chunk, startFloor, anchorMsg.ID); err != nil {
-			return err
+		committed, err := c.compactChunkWithLLM(ctx, chatID, committedMem, chunk, startFloor, anchorMsg.ID, expectedMsgs, prevCommittedID)
+		if err != nil {
+			return chunks, err
 		}
+		if !committed {
+			return chunks, nil
+		}
+		seenAnchors[anchorMsg.ID] = true
+		chunks++
 	}
 }
 
+func snapshotMessages(msgs []model.Message) []store.MessageSnapshot {
+	out := make([]store.MessageSnapshot, len(msgs))
+	for i, m := range msgs {
+		var p *uint64
+		if m.ParentID != nil {
+			v := *m.ParentID
+			p = &v
+		}
+		out[i] = store.MessageSnapshot{
+			ID:       m.ID,
+			ParentID: p,
+			Content:  m.Content,
+			IsHidden: m.IsHidden,
+		}
+	}
+	return out
+}
+
+func (c *Compactor) isOnCurrentBranch(ctx context.Context, chatID, msgID uint64) (bool, error) {
+	ch, err := c.store.GetChat(ctx, chatID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if ch.CurrentLeafID == nil {
+		return false, nil
+	}
+	branch, err := c.store.Branch(ctx, *ch.CurrentLeafID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, m := range branch {
+		if m.ID == msgID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assistantMsgID uint64) error {
+	onBranch, err := c.isOnCurrentBranch(ctx, chatID, assistantMsgID)
+	if err != nil {
+		return fmt.Errorf("check branch for memory_update: %w", err)
+	}
+	if !onBranch {
+		return nil
+	}
+
 	branch, err := c.store.Branch(ctx, assistantMsgID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("load branch for memory_update: %w", err)
 	}
@@ -223,6 +530,9 @@ func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assista
 	var prevMem *model.MemoryVersion
 	if len(branch) >= 2 {
 		mv, err := c.store.LatestAnyMemoryOnBranch(ctx, branch[len(branch)-2].ID)
+		if errors.Is(err, store.ErrMessageNotFound) {
+			return nil
+		}
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("load previous memory: %w", err)
 		}
@@ -235,6 +545,7 @@ func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assista
 		startIdx--
 	}
 	turnMsgs := branch[startIdx:]
+	expectedMsgs := snapshotMessages(turnMsgs)
 
 	doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, assistantMsgID, "memory_update", prevMem, turnMsgs, startIdx)
 	if err != nil {
@@ -247,25 +558,34 @@ func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assista
 		Pending:         true,
 	}
 	WriteDocument(mv, doc)
-	if err := c.store.SaveMemoryVersion(ctx, mv); err != nil {
+	committed, err := c.store.SaveAndLinkMemoryVersion(ctx, mv, store.MemoryCommitCheck{
+		AnchorMsgID:         assistantMsgID,
+		ExpectedMsgs:        expectedMsgs,
+		CheckAnchorUnlinked: true,
+	})
+	if err != nil {
 		return fmt.Errorf("save pending memory version: %w", err)
 	}
-	if err := c.store.UpdateMessageMemoryVersion(ctx, assistantMsgID, &mv.ID); err != nil {
-		return fmt.Errorf("link pending memory version: %w", err)
+	if !committed {
+		c.log.Debug("discarded stale pending memory_update result", "chat_id", chatID, "anchor_msg_id", assistantMsgID)
 	}
 	return nil
 }
 
-func (c *Compactor) promotePendingMemory(ctx context.Context, chatID, leafID, anchorMsgID uint64) (bool, error) {
+func (c *Compactor) promotePendingMemory(ctx context.Context, chatID, leafID, anchorMsgID uint64, expectedMsgs []store.MessageSnapshot, expectedPrevCommittedID *uint64) (promoted bool, stale bool, err error) {
 	latestAny, err := c.store.LatestAnyMemoryOnBranch(ctx, leafID)
+	if errors.Is(err, store.ErrMessageNotFound) {
+		return false, false, err
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) || latestAny == nil || !latestAny.Pending {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("load latest pending memory: %w", err)
+		return false, false, fmt.Errorf("load latest pending memory: %w", err)
 	}
 
-	promoted := &model.MemoryVersion{
+	srcID := latestAny.ID
+	mv := &model.MemoryVersion{
 		ChatID:          chatID,
 		AnchorMessageID: anchorMsgID,
 		Pending:         false,
@@ -275,22 +595,30 @@ func (c *Compactor) promotePendingMemory(ctx context.Context, chatID, leafID, an
 		Timeline:        latestAny.Timeline,
 		Items:           latestAny.Items,
 	}
-	if err := c.store.SaveMemoryVersion(ctx, promoted); err != nil {
-		return false, fmt.Errorf("save promoted memory version: %w", err)
+	committed, err := c.store.SaveAndLinkMemoryVersion(ctx, mv, store.MemoryCommitCheck{
+		AnchorMsgID:               anchorMsgID,
+		ExpectedMsgs:              expectedMsgs,
+		VerifyPrevCommitted:       true,
+		ExpectedPrevCommittedMVID: expectedPrevCommittedID,
+		SourcePendingMVID:         &srcID,
+	})
+	if err != nil {
+		return false, false, fmt.Errorf("save promoted memory version: %w", err)
 	}
-	if err := c.store.UpdateMessageMemoryVersion(ctx, anchorMsgID, &promoted.ID); err != nil {
-		return false, fmt.Errorf("link promoted memory version: %w", err)
+	if !committed {
+		c.log.Debug("discarded stale pending memory promotion", "chat_id", chatID, "anchor_msg_id", anchorMsgID, "pending_id", srcID)
+		return false, true, nil
 	}
 	if c.OnCommitted != nil {
 		c.OnCommitted(ctx, chatID)
 	}
-	return true, nil
+	return true, false, nil
 }
 
-func (c *Compactor) compactChunkWithLLM(ctx context.Context, chatID uint64, prevMem *model.MemoryVersion, chunk []model.Message, startFloor int, anchorMsgID uint64) error {
-	doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, anchorMsgID, "compaction", prevMem, chunk, startFloor)
+func (c *Compactor) compactChunkWithLLM(ctx context.Context, chatID uint64, prevMem *model.MemoryVersion, chunk []model.Message, startFloor int, anchorMsgID uint64, expectedMsgs []store.MessageSnapshot, expectedPrevCommittedID *uint64) (bool, error) {
+	doc, err := c.foldChunkWithSplitting(ctx, chatID, prevMem, chunk, startFloor, anchorMsgID)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	mv := &model.MemoryVersion{
@@ -299,16 +627,136 @@ func (c *Compactor) compactChunkWithLLM(ctx context.Context, chatID uint64, prev
 		Pending:         false,
 	}
 	WriteDocument(mv, doc)
-	if err := c.store.SaveMemoryVersion(ctx, mv); err != nil {
-		return fmt.Errorf("save memory version: %w", err)
+	committed, err := c.store.SaveAndLinkMemoryVersion(ctx, mv, store.MemoryCommitCheck{
+		AnchorMsgID:               anchorMsgID,
+		ExpectedMsgs:              expectedMsgs,
+		VerifyPrevCommitted:       true,
+		ExpectedPrevCommittedMVID: expectedPrevCommittedID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("save memory version: %w", err)
 	}
-	if err := c.store.UpdateMessageMemoryVersion(ctx, anchorMsgID, &mv.ID); err != nil {
-		return fmt.Errorf("link memory version: %w", err)
+	if !committed {
+		c.log.Debug("discarded stale compaction result", "chat_id", chatID, "anchor_msg_id", anchorMsgID)
+		return false, nil
 	}
 	if c.OnCommitted != nil {
 		c.OnCommitted(ctx, chatID)
 	}
-	return nil
+	return true, nil
+}
+
+// foldChunkWithSplitting runs a single compaction call when chunk fits inside the compactor
+// model's input budget, or packs/splits oversized messages (E.4) into sequential fold calls
+// before committing the final Document on anchorMsgID.
+func (c *Compactor) foldChunkWithSplitting(ctx context.Context, chatID uint64, prevMem *model.MemoryVersion, chunk []model.Message, startFloor int, anchorMsgID uint64) (Document, error) {
+	bgBudget, err := c.InputBudget(prevMem)
+	if err != nil {
+		return Document{}, err
+	}
+	if bgBudget <= 0 || EstimateMessagesTokensWithOptions(chunk, c.EstimateOpts) <= bgBudget {
+		doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, anchorMsgID, "compaction", prevMem, chunk, startFloor)
+		return doc, err
+	}
+
+	// Build sequential sub-batches fitting bgBudget; split any single oversized message.
+	curMem := prevMem
+	var lastDoc Document
+	didRun := false
+	var batch []model.Message
+	batchStart := startFloor
+	batchTokens := 0
+
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, anchorMsgID, "compaction", curMem, batch, batchStart)
+		if err != nil {
+			return err
+		}
+		lastDoc = doc
+		didRun = true
+		next := &model.MemoryVersion{ChatID: chatID}
+		WriteDocument(next, doc)
+		curMem = next
+		batch = nil
+		batchTokens = 0
+		return nil
+	}
+
+	for i, m := range chunk {
+		if m.IsHidden {
+			continue
+		}
+		mTok := EstimateMessageTokensWithOptions(m, c.EstimateOpts)
+		curBudget, bErr := c.InputBudget(curMem)
+		if bErr != nil {
+			return Document{}, bErr
+		}
+		if curBudget <= 0 {
+			curBudget = bgBudget
+		}
+
+		if mTok > curBudget {
+			if err := flushBatch(); err != nil {
+				return Document{}, err
+			}
+			// Recompute budget after flushing prior batch.
+			curBudget, bErr = c.InputBudget(curMem)
+			if bErr != nil {
+				return Document{}, bErr
+			}
+			parts := SplitTextForBudget(string(m.Content), max(128, curBudget))
+			for _, part := range parts {
+				if err := ctx.Err(); err != nil {
+					return Document{}, err
+				}
+				sliceMsg := m
+				sliceMsg.Content = model.LongText(part)
+				sliceMsg.ToolEvents = ""
+				doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, anchorMsgID, "compaction", curMem, []model.Message{sliceMsg}, startFloor+i)
+				if err != nil {
+					return Document{}, err
+				}
+				lastDoc = doc
+				didRun = true
+				next := &model.MemoryVersion{ChatID: chatID}
+				WriteDocument(next, doc)
+				curMem = next
+			}
+			continue
+		}
+
+		if len(batch) > 0 && batchTokens+mTok > curBudget {
+			if err := flushBatch(); err != nil {
+				return Document{}, err
+			}
+		}
+		if len(batch) == 0 {
+			batchStart = startFloor + i
+		}
+		batch = append(batch, m)
+		batchTokens += mTok
+	}
+	if err := flushBatch(); err != nil {
+		return Document{}, err
+	}
+	if !didRun {
+		return ParseDocument(curMem), nil
+	}
+	return lastDoc, nil
+}
+
+func formatPrevMemoryJSON(prev *model.MemoryVersion) string {
+	if prev == nil {
+		return `{"abstract":"","profiles":[],"relationships":[],"timeline":[],"items":[]}`
+	}
+	raw, _ := json.Marshal(ParseDocument(prev))
+	return string(raw)
 }
 
 func (c *Compactor) runStructuredMemoryLLM(
@@ -331,11 +779,13 @@ func (c *Compactor) runStructuredMemoryLLM(
 
 	skipItems := c.hasInventoryState(ctx, chatID)
 
+	start := time.Now()
 	run := &model.AgentRun{
 		ChatID:    chatID,
 		MessageID: &anchorMsgID,
 		Kind:      runKind,
 		Status:    "running",
+		Model:     target.Model,
 	}
 	if err := c.store.CreateAgentRun(ctx, run); err != nil {
 		return Document{}, model.TokenUsage{}, fmt.Errorf("create %s run: %w", runKind, err)
@@ -355,13 +805,18 @@ func (c *Compactor) runStructuredMemoryLLM(
 
 	secrets := target.SecretValues()
 	var totalUsage model.TokenUsage
+	var stepCosts []llm.StepCost
+	var lastDoneCost *float64
 	attempts := 0
 	for attempt := 0; attempt < 2; attempt++ {
 		attempts++
-		reply, usage, callErr := c.invokeOnce(ctx, target, req)
+		reply, usage, callSteps, doneCost, callErr := c.invokeOnce(ctx, target, req)
 		totalUsage = addTokenUsage(totalUsage, usage)
+		stepCosts = append(stepCosts, callSteps...)
+		lastDoneCost = doneCost
 		if callErr != nil {
-			c.finishFailedRun(run.ID, secrets, attempts, callErr)
+			costUSD, costSource := llm.ComputeRunCost(stepCosts, totalUsage, lastDoneCost, target.Pricing)
+			c.finishFailedRun(run.ID, secrets, attempts, totalUsage, time.Since(start).Milliseconds(), costUSD, costSource, callErr)
 			return Document{}, totalUsage, llm.SanitizeError(callErr, secrets...)
 		}
 
@@ -373,7 +828,12 @@ func (c *Compactor) runStructuredMemoryLLM(
 			stepsJSON, _ := json.Marshal(struct {
 				Attempts int `json:"attempts"`
 			}{Attempts: attempts})
-			if err := c.store.FinishAgentRun(ctx, run.ID, "done", "", model.LongText(stepsJSON), totalUsage); err != nil {
+			costUSD, costSource := llm.ComputeRunCost(stepCosts, totalUsage, lastDoneCost, target.Pricing)
+			if err := c.store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsJSON), totalUsage, store.AgentRunMetrics{
+				DurationMs: time.Since(start).Milliseconds(),
+				CostUSD:    costUSD,
+				CostSource: costSource,
+			}); err != nil {
 				c.log.Warn("finish memory agent run failed", "run_id", run.ID, "err", err)
 			}
 			return doc, totalUsage, nil
@@ -387,43 +847,52 @@ func (c *Compactor) runStructuredMemoryLLM(
 			continue
 		}
 
-		c.finishFailedRun(run.ID, secrets, attempts, parseErr)
+		costUSD, costSource := llm.ComputeRunCost(stepCosts, totalUsage, lastDoneCost, target.Pricing)
+		c.finishFailedRun(run.ID, secrets, attempts, totalUsage, time.Since(start).Milliseconds(), costUSD, costSource, parseErr)
 		return Document{}, totalUsage, parseErr
 	}
 
 	return Document{}, totalUsage, errors.New("unreachable")
 }
 
-func (c *Compactor) invokeOnce(ctx context.Context, target *llm.Target, req llm.Request) (string, model.TokenUsage, error) {
+func (c *Compactor) invokeOnce(ctx context.Context, target *llm.Target, req llm.Request) (string, model.TokenUsage, []llm.StepCost, *float64, error) {
 	callCtx, cancel := context.WithTimeout(ctx, compactTimeout)
 	defer cancel()
 
 	ch, err := c.run(callCtx, target, req, nil, 1, "none")
 	if err != nil {
-		return "", model.TokenUsage{}, err
+		return "", model.TokenUsage{}, nil, nil, err
 	}
 
 	var text strings.Builder
 	var usage model.TokenUsage
+	var stepCosts []llm.StepCost
+	var doneCost *float64
 	gotDone := false
 	for ev := range ch {
 		switch ev.Kind {
 		case llm.EventText:
 			text.WriteString(ev.Text)
+		case llm.EventStepEnd:
+			stepCosts = append(stepCosts, llm.StepCost{
+				Usage:           ev.Usage,
+				UpstreamCostUSD: ev.CostUSD,
+			})
 		case llm.EventDone:
 			usage = ev.Usage
+			doneCost = ev.CostUSD
 			gotDone = true
 		case llm.EventError:
-			return text.String(), usage, ev.Err
+			return text.String(), usage, stepCosts, doneCost, ev.Err
 		}
 	}
 	if !gotDone {
-		return text.String(), usage, errors.New("memory llm stream ended without done event")
+		return text.String(), usage, stepCosts, doneCost, errors.New("memory llm stream ended without done event")
 	}
-	return text.String(), usage, nil
+	return text.String(), usage, stepCosts, doneCost, nil
 }
 
-func (c *Compactor) finishFailedRun(runID uint64, secrets []string, attempts int, err error) {
+func (c *Compactor) finishFailedRun(runID uint64, secrets []string, attempts int, usage model.TokenUsage, durationMs int64, costUSD *float64, costSource string, err error) {
 	stepsJSON, _ := json.Marshal(struct {
 		Attempts int `json:"attempts"`
 	}{Attempts: attempts})
@@ -433,13 +902,20 @@ func (c *Compactor) finishFailedRun(runID uint64, secrets []string, attempts int
 	}
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if dbErr := c.store.FinishAgentRun(dbCtx, runID, "error", fmt.Sprintf("%T: %s", err, msg), model.LongText(stepsJSON), model.TokenUsage{}); dbErr != nil {
+	if dbErr := c.store.FinishAgentRunWithMetrics(dbCtx, runID, "error", fmt.Sprintf("%T: %s", err, msg), model.LongText(stepsJSON), usage, store.AgentRunMetrics{
+		DurationMs: durationMs,
+		CostUSD:    costUSD,
+		CostSource: costSource,
+	}); dbErr != nil {
 		c.log.Warn("finish failed memory run error", "run_id", runID, "err", dbErr)
 	}
 }
 
 func (c *Compactor) latestCommittedMemory(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {
 	mv, err := c.store.LatestMemoryOnBranch(ctx, leafID)
+	if errors.Is(err, store.ErrMessageNotFound) {
+		return nil, err
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -462,16 +938,22 @@ func (c *Compactor) loadMemoryMode(ctx context.Context) string {
 }
 
 func (c *Compactor) loadTarget(ctx context.Context) (*llm.Target, error) {
-	if bgStr, err := c.store.GetSetting(ctx, store.SettingBackgroundProfile); err == nil && strings.TrimSpace(bgStr) != "" {
-		if id, parseErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); parseErr == nil && id > 0 {
-			if target, err := c.loadProfileTarget(ctx, id); err == nil {
-				return target, nil
+	provStr, _ := c.store.GetSetting(ctx, store.SettingBackgroundProviderID)
+	modelStr, _ := c.store.GetSetting(ctx, store.SettingBackgroundModel)
+	provStr = strings.TrimSpace(provStr)
+	modelStr = strings.TrimSpace(modelStr)
+	if provStr != "" && modelStr != "" {
+		if provID, parseErr := strconv.ParseUint(provStr, 10, 64); parseErr == nil && provID > 0 {
+			if prov, err := c.store.ProviderWithKey(ctx, provID); err == nil {
+				pm, _ := c.store.GetProviderModel(ctx, prov.ID, modelStr)
+				prof := &model.ModelProfile{ProviderID: prov.ID, ModelID: modelStr}
+				return llm.ResolveModel(prov, prof, nil, pm), nil
 			}
 		}
 	}
 	mainStr, err := c.store.GetSetting(ctx, store.SettingDefaultProfile)
 	if err != nil || strings.TrimSpace(mainStr) == "" {
-		return nil, errors.New("memory: no default or background profile configured")
+		return nil, errors.New("memory: no default profile or background model configured")
 	}
 	id, err := strconv.ParseUint(strings.TrimSpace(mainStr), 10, 64)
 	if err != nil || id == 0 {
@@ -521,13 +1003,7 @@ func schemaHasInventoryKey(n *state.Node) bool {
 func buildMemoryUserPrompt(prev *model.MemoryVersion, msgs []model.Message, startFloor int, skipItems bool) string {
 	var b strings.Builder
 	b.WriteString("【上一版记忆（JSON）】\n")
-	if prev != nil {
-		doc := ParseDocument(prev)
-		raw, _ := json.Marshal(doc)
-		b.Write(raw)
-	} else {
-		b.WriteString(`{"abstract":"","profiles":[],"relationships":[],"timeline":[],"items":[]}`)
-	}
+	b.WriteString(formatPrevMemoryJSON(prev))
 
 	if skipItems {
 		b.WriteString("\n\n【状态道具提示】\n状态中已有道具/背包类字段，输出 JSON 的 items 字段请保持为空数组 []")

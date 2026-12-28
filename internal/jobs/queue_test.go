@@ -130,6 +130,72 @@ func TestQueueSubscribeAndStatus(t *testing.T) {
 	}
 }
 
+func TestQueueSeparateLanesRunConcurrently(t *testing.T) {
+	q := NewQueue(nil)
+
+	compStarted := make(chan struct{})
+	compRelease := make(chan struct{})
+	extractDone := make(chan struct{})
+
+	q.SubmitInLane(7, LaneCompaction, "memory_compaction", func(ctx context.Context) error {
+		close(compStarted)
+		<-compRelease
+		return nil
+	})
+	<-compStarted
+
+	ch, unsub := q.Subscribe(7)
+	defer unsub()
+
+	// Submit state_extract on LaneDefault while LaneCompaction is blocked.
+	q.Submit(7, "state_extract", func(ctx context.Context) error {
+		close(extractDone)
+		return nil
+	})
+
+	// state_extract must complete without waiting for compaction.
+	select {
+	case <-extractDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("state_extract on LaneDefault was blocked by LaneCompaction")
+	}
+
+	// WaitLane(LaneDefault) must return promptly while compaction is still running.
+	waitDefaultCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if err := q.WaitLane(waitDefaultCtx, 7, LaneDefault); err != nil {
+		t.Fatalf("WaitLane(LaneDefault) failed while compaction blocked: %v", err)
+	}
+
+	// Status must still show the running compaction job.
+	status := q.Status(7)
+	if len(status) != 1 || status[0].Name != "memory_compaction" || status[0].State != "running" {
+		t.Fatalf("unexpected status while compaction blocked: %+v", status)
+	}
+
+	// Wait (and WaitAll) must block until compaction also finishes.
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelShort()
+	if err := q.Wait(shortCtx, 7); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected Wait to block on running compaction, got %v", err)
+	}
+
+	close(compRelease)
+	waitAllCtx, cancelAll := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelAll()
+	if err := q.WaitAll(waitAllCtx); err != nil {
+		t.Fatalf("WaitAll failed: %v", err)
+	}
+
+	// Subscriber must eventually receive an empty snapshot once both lanes finish.
+	for {
+		snap := recvJobSnap(t, ch)
+		if len(snap) == 0 {
+			break
+		}
+	}
+}
+
 func recvJobSnap(t *testing.T, ch <-chan []JobInfo) []JobInfo {
 	t.Helper()
 	select {

@@ -551,8 +551,11 @@ func TestCompatV4BootstrapFilteringBudgetAndRedaction(t *testing.T) {
 	if err := env.store.CreateProfile(ctx, bgProf); err != nil {
 		t.Fatalf("CreateProfile bg: %v", err)
 	}
-	if err := env.store.PutSetting(ctx, store.SettingBackgroundProfile, strconv.FormatUint(bgProf.ID, 10)); err != nil {
-		t.Fatalf("PutSetting bg: %v", err)
+	if err := env.store.PutSetting(ctx, store.SettingBackgroundProviderID, strconv.FormatUint(prov.ID, 10)); err != nil {
+		t.Fatalf("PutSetting bg provider: %v", err)
+	}
+	if err := env.store.PutSetting(ctx, store.SettingBackgroundModel, "m2"); err != nil {
+		t.Fatalf("PutSetting bg model: %v", err)
 	}
 	if err := env.store.UpdateChat(ctx, chatID, store.ChatPatch{ProfileID: &writeProf.ID}); err != nil {
 		t.Fatalf("UpdateChat profile: %v", err)
@@ -600,8 +603,8 @@ func TestCompatV4BootstrapFilteringBudgetAndRedaction(t *testing.T) {
 	if boot.InUsePresetID == nil || *boot.InUsePresetID != smallPreset.ID {
 		t.Fatalf("expected in_use_preset_id=%d, got %v", smallPreset.ID, boot.InUsePresetID)
 	}
-	if boot.BackgroundProfile != "BgProfile" {
-		t.Fatalf("expected background_profile=BgProfile, got %q", boot.BackgroundProfile)
+	if boot.BackgroundProfile != "" {
+		t.Fatalf("expected background_profile=\"\" (deprecated), got %q", boot.BackgroundProfile)
 	}
 	if endpoint, _ := boot.InUsePresetRaw["endpoint"].(string); endpoint != "https://example.com/v1?ok=1" {
 		t.Fatalf("expected sanitized endpoint URL, got %q", endpoint)

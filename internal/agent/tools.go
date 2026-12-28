@@ -57,10 +57,74 @@ type Toolbox struct {
 	Draft         *string
 	Committed     bool
 	OnEdit        func(oldText, newText string)
-	Phase         Phase
-	CanPatchState bool
-	mu            sync.Mutex
-	randIntN      func(n int) int // optional test hook; defaults to rand.IntN
+	Phase               Phase
+	CanPatchState       bool
+	HasVerbatimBoundary bool
+	VerbatimStartFloor  int
+	mu                  sync.Mutex
+	randIntN            func(n int) int // optional test hook; defaults to rand.IntN
+}
+
+// SetVerbatimBoundary updates the verbatim-context floor boundary under tb.mu.
+func (tb *Toolbox) SetVerbatimBoundary(has bool, startFloor int) {
+	tb.mu.Lock()
+	tb.HasVerbatimBoundary = has
+	tb.VerbatimStartFloor = startFloor
+	tb.mu.Unlock()
+}
+
+func (tb *Toolbox) verbatimBoundary() (bool, int) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	return tb.HasVerbatimBoundary, tb.VerbatimStartFloor
+}
+
+// verbatimStartFloor returns the first 0-based branch floor that is still verbatim in context
+// (0 when mem is nil or not found on branch; anchorFloor+1 when mem is anchored on branch).
+func verbatimStartFloor(branch []model.Message, mem *model.MemoryVersion) int {
+	if mem == nil || mem.AnchorMessageID == 0 {
+		return 0
+	}
+	for i, m := range branch {
+		if m.ID == mem.AnchorMessageID {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func formatFloorList(floors []int) string {
+	parts := make([]string, len(floors))
+	for i, f := range floors {
+		parts[i] = fmt.Sprintf("#%d", f)
+	}
+	return strings.Join(parts, "、")
+}
+
+func formatFloorRanges(floors []int) string {
+	if len(floors) == 0 {
+		return ""
+	}
+	var ranges []string
+	start := floors[0]
+	end := floors[0]
+	flush := func() {
+		if start == end {
+			ranges = append(ranges, fmt.Sprintf("#%d", start))
+		} else {
+			ranges = append(ranges, fmt.Sprintf("#%d–#%d", start, end))
+		}
+	}
+	for _, f := range floors[1:] {
+		if f == end+1 {
+			end = f
+			continue
+		}
+		flush()
+		start, end = f, f
+	}
+	flush()
+	return strings.Join(ranges, "、")
 }
 
 // SetPhase updates the active execution phase under tb.mu.
@@ -379,9 +443,14 @@ func (tb *Toolbox) historySearchTool() llm.Tool {
 			if q == "" {
 				return "", errors.New("参数 query 不能为空")
 			}
+			hasBoundary, startFloor := tb.verbatimBoundary()
+			if hasBoundary && startFloor <= 0 {
+				return "全部原文已在上文，不需要搜索历史。", nil
+			}
 			lowerQ := strings.ToLower(q)
 
 			var results []string
+			var verbatimHits []int
 			for floor, m := range tb.Branch {
 				if m.IsHidden {
 					continue
@@ -392,16 +461,26 @@ func (tb *Toolbox) historySearchTool() llm.Tool {
 				if byteIdx < 0 {
 					continue
 				}
-				snippet := snippetAround(content, byteIdx, len(q), 60)
-				results = append(results, fmt.Sprintf("#%d %s：%s", floor, m.Role, snippet))
-				if len(results) >= maxHistorySearchResults {
-					break
+				if hasBoundary && floor >= startFloor {
+					verbatimHits = append(verbatimHits, floor)
+					continue
+				}
+				if len(results) < maxHistorySearchResults {
+					snippet := snippetAround(content, byteIdx, len(q), 60)
+					results = append(results, fmt.Sprintf("#%d %s：%s", floor, m.Role, snippet))
 				}
 			}
-			if len(results) == 0 {
+			if len(results) == 0 && len(verbatimHits) == 0 {
 				return "没有匹配的历史消息", nil
 			}
-			return strings.Join(results, "\n"), nil
+			var parts []string
+			if len(results) > 0 {
+				parts = append(parts, strings.Join(results, "\n"))
+			}
+			if len(verbatimHits) > 0 {
+				parts = append(parts, fmt.Sprintf("以下匹配楼层已在上文原文中，请直接查看上文：%s", formatFloorList(verbatimHits)))
+			}
+			return strings.Join(parts, "\n\n"), nil
 		},
 	}
 }
@@ -422,6 +501,10 @@ func (tb *Toolbox) historyReadTool() llm.Tool {
 			if len(tb.Branch) == 0 {
 				return "当前分支没有历史消息", nil
 			}
+			hasBoundary, startFloor := tb.verbatimBoundary()
+			if hasBoundary && startFloor <= 0 {
+				return "全部原文已在上文，不需要读取历史。", nil
+			}
 			from, to := args.From, args.To
 			if from < 0 {
 				from = 0
@@ -434,10 +517,15 @@ func (tb *Toolbox) historyReadTool() llm.Tool {
 			}
 
 			var parts []string
+			var verbatimFloors []int
 			totalRunes := 0
 			nextFloor := -1
 			for floor := from; floor <= to; floor++ {
 				if tb.Branch[floor].IsHidden {
+					continue
+				}
+				if hasBoundary && floor >= startFloor {
+					verbatimFloors = append(verbatimFloors, floor)
 					continue
 				}
 				if len(parts) >= maxHistoryReadCount {
@@ -460,9 +548,20 @@ func (tb *Toolbox) historyReadTool() llm.Tool {
 				totalRunes += rLen
 			}
 
+			if len(parts) == 0 && len(verbatimFloors) > 0 {
+				return fmt.Sprintf("%s 已在上文原文中，无需重复读取，请直接查看上文。", formatFloorRanges(verbatimFloors)), nil
+			}
 			out := strings.Join(parts, "\n\n")
 			if nextFloor >= 0 && nextFloor <= to {
 				out += fmt.Sprintf("\n\n（已截断，请从 #%d 继续读取）", nextFloor)
+			}
+			if len(verbatimFloors) > 0 {
+				note := fmt.Sprintf("（%s 已在上文原文中，无需重复读取，请直接查看上文。）", formatFloorRanges(verbatimFloors))
+				if out == "" {
+					out = note
+				} else {
+					out += "\n\n" + note
+				}
 			}
 			return out, nil
 		},

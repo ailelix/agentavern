@@ -19,6 +19,8 @@
 		CatalogStatus,
 		ModelProfile,
 		Persona,
+		Provider,
+		ProviderModelItem,
 		RegexScript,
 		WallpaperItem
 	} from '../lib/types.ts';
@@ -41,6 +43,8 @@
 
 	let personas = $state<Persona[]>([]);
 	let profiles = $state<ModelProfile[]>([]);
+	let providers = $state<Provider[]>([]);
+	let bgProviderModels = $state<ProviderModelItem[]>([]);
 	let globalRegex = $state<RegexScript[]>([]);
 	let catalogStatus = $state<CatalogStatus>({ updated_at: null, count: 0 });
 	let authStatus = $state<AuthStatus>({ enabled: false, authenticated: true });
@@ -49,7 +53,8 @@
 
 	// Agent & Memory form state
 	let defaultProfileId = $state<string>('');
-	let backgroundProfileId = $state<string>('');
+	let backgroundProviderId = $state<string>('');
+	let backgroundModel = $state<string>('');
 	let memoryUpdateMode = $state<'compaction' | 'every_reply'>('compaction');
 	let renderDepth = $state(5);
 	let compactRatio = $state(60);
@@ -57,7 +62,6 @@
 	let userProfileEnabled = $state(false);
 	let userProfileBatch = $state(20);
 	let userProfileModalOpen = $state(false);
-	let presetKinds = $state<Record<number, string>>({});
 	let refreshingCatalog = $state(false);
 
 	// Persona create / edit state
@@ -96,7 +100,8 @@
 	function syncSettingsFields() {
 		const s = settingsStore.data;
 		defaultProfileId = s.default_profile_id ? String(s.default_profile_id) : '';
-		backgroundProfileId = s.background_profile_id ? String(s.background_profile_id) : '';
+		backgroundProviderId = s.background_provider_id ? String(s.background_provider_id) : '';
+		backgroundModel = s.background_model || '';
 		memoryUpdateMode = s.memory_update_mode;
 		compactRatio = s.memory_compact_ratio;
 		keepRatio = s.memory_keep_ratio;
@@ -105,25 +110,89 @@
 		userProfileBatch = s.user_profile_batch;
 	}
 
+	async function loadBgProviderModels(providerIdStr: string) {
+		const pid = Number(providerIdStr);
+		if (!pid || pid <= 0) {
+			bgProviderModels = [];
+			return;
+		}
+		try {
+			const res = await api.listProviderModels(pid);
+			if (Number(backgroundProviderId) === pid) {
+				bgProviderModels = res ?? [];
+			}
+		} catch {
+			if (Number(backgroundProviderId) === pid) {
+				bgProviderModels = [];
+			}
+		}
+	}
+
+	async function onBgProviderChange() {
+		if (!backgroundProviderId) {
+			backgroundModel = '';
+			bgProviderModels = [];
+			await putSettings({ background_provider_id: null, background_model: '' });
+			return;
+		}
+		await loadBgProviderModels(backgroundProviderId);
+		const firstModel = bgProviderModels[0]?.id ?? '';
+		if (bgProviderModels.length === 0) {
+			if (Number(backgroundProviderId) !== settingsStore.data.background_provider_id) {
+				backgroundModel = '';
+			}
+		} else if (!bgProviderModels.some((m) => m.id === backgroundModel)) {
+			backgroundModel = firstModel;
+		}
+		if (backgroundModel.trim()) {
+			await putSettings({
+				background_provider_id: Number(backgroundProviderId),
+				background_model: backgroundModel.trim()
+			});
+		}
+	}
+
+	function commitBgModel() {
+		if (!backgroundProviderId) return;
+		const trimmed = backgroundModel.trim();
+		if (!trimmed) {
+			syncSettingsFields();
+			return;
+		}
+		if (
+			Number(backgroundProviderId) === settingsStore.data.background_provider_id &&
+			trimmed === settingsStore.data.background_model
+		) {
+			return;
+		}
+		void putSettings({
+			background_provider_id: Number(backgroundProviderId),
+			background_model: trimmed
+		});
+	}
+
 	async function loadAll() {
 		loading = true;
 		try {
-			const [, ps, profs, rx, cat, auth, presetList] = await Promise.all([
+			const [, ps, profs, provs, rx, cat, auth] = await Promise.all([
 				loadSettings(),
 				api.listPersonas(),
 				api.listProfiles(),
+				api.listProviders(),
 				api.listRegex('global', 0),
 				api.getCatalogStatus(),
-				api.authStatus(),
-				api.listPresets()
+				api.authStatus()
 			]);
 			personas = ps;
 			profiles = profs;
-			presetKinds = Object.fromEntries(presetList.map((p) => [p.id, p.kind]));
+			providers = provs;
 			globalRegex = rx;
 			catalogStatus = cat;
 			authStatus = auth;
 			syncSettingsFields();
+			if (backgroundProviderId) {
+				void loadBgProviderModels(backgroundProviderId);
+			}
 		} catch (err) {
 			toast('error', err instanceof ApiError ? err.message : t('common.loadFailed'));
 		} finally {
@@ -171,11 +240,6 @@
 			toast('error', err instanceof Error ? err.message : t('common.saveFailed'));
 		}
 	}
-
-	let usesBgPreset = (p: ModelProfile) =>
-		p.preset_id !== null && presetKinds[p.preset_id] === 'background';
-	let writingProfiles = $derived(profiles.filter((p) => !usesBgPreset(p)));
-	let backgroundProfiles = $derived(profiles.filter(usesBgPreset));
 
 	// Every setting saves as soon as it changes; on failure the form snaps back to the server value.
 	async function putSettings(patch: Partial<AppSettings>) {
@@ -668,26 +732,39 @@
 								})}
 						>
 							<option value="">{t('common.none')}</option>
-							{#each writingProfiles as prof (prof.id)}
+							{#each profiles as prof (prof.id)}
 								<option value={String(prof.id)}>{prof.name}</option>
 							{/each}
 						</select>
 					</Field>
-					<Field label={t('settings.backgroundProfile')}>
-						<select
-							bind:value={backgroundProfileId}
-							onchange={() =>
-								putSettings({
-									background_profile_id: backgroundProfileId ? Number(backgroundProfileId) : null
-								})}
-						>
-							<option value="">{t('settings.noBackgroundProfile')}</option>
-							{#each backgroundProfiles as prof (prof.id)}
-								<option value={String(prof.id)}>{prof.name}</option>
+					<Field label={t('settings.backgroundProvider')} hint={t('settings.backgroundModelHint')}>
+						<select bind:value={backgroundProviderId} onchange={onBgProviderChange}>
+							<option value="">{t('settings.backgroundFollowChat')}</option>
+							{#each providers as prov (prov.id)}
+								<option value={String(prov.id)}>{prov.name}</option>
 							{/each}
 						</select>
 					</Field>
 				</div>
+				{#if backgroundProviderId}
+					<div class="grid-two">
+						<Field label={t('settings.backgroundModel')}>
+							<input
+								type="text"
+								list="bg-provider-models"
+								placeholder={t('settings.backgroundModelPlaceholder')}
+								bind:value={backgroundModel}
+								onchange={commitBgModel}
+								onblur={commitBgModel}
+							/>
+							<datalist id="bg-provider-models">
+								{#each bgProviderModels as m (m.id)}
+									<option value={m.id}></option>
+								{/each}
+							</datalist>
+						</Field>
+					</div>
+				{/if}
 
 				<div class="grid-two">
 					<Field label={t('settings.memoryMode')}>

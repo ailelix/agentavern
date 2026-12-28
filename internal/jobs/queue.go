@@ -4,8 +4,16 @@ package jobs
 import (
 	"context"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
+)
+
+const (
+	// LaneDefault runs turn-blocking background jobs such as state extraction and global user profile updates.
+	LaneDefault = "default"
+	// LaneCompaction runs memory compaction and every_reply memory updates independently of state extraction.
+	LaneCompaction = "compaction"
 )
 
 // JobInfo describes a queued or currently running background job.
@@ -26,16 +34,21 @@ type jobSub struct {
 	closed bool
 }
 
-type chatQueue struct {
-	mu      sync.Mutex
+type laneState struct {
 	current *JobInfo
 	pending []queuedJob
 	running bool
 	idleCh  chan struct{}
-	subs    map[*jobSub]struct{}
 }
 
-// Queue runs submitted background tasks per chat in strict FIFO order.
+type chatQueue struct {
+	mu    sync.Mutex
+	lanes map[string]*laneState
+	subs  map[*jobSub]struct{}
+}
+
+// Queue runs submitted background tasks per chat in strict FIFO order within each lane.
+// Different lanes for the same chat execute concurrently.
 type Queue struct {
 	log   *slog.Logger
 	mu    sync.Mutex
@@ -59,7 +72,8 @@ func (q *Queue) getOrCreate(chatID uint64) *chatQueue {
 	cq, ok := q.chats[chatID]
 	if !ok {
 		cq = &chatQueue{
-			subs: make(map[*jobSub]struct{}),
+			lanes: make(map[string]*laneState),
+			subs:  make(map[*jobSub]struct{}),
 		}
 		q.chats[chatID] = cq
 	}
@@ -72,7 +86,47 @@ func (q *Queue) get(chatID uint64) *chatQueue {
 	return q.chats[chatID]
 }
 
-// Status returns the currently running and queued jobs for chatID.
+func (cq *chatQueue) laneLocked(lane string) *laneState {
+	if lane == "" {
+		lane = LaneDefault
+	}
+	if cq.lanes == nil {
+		cq.lanes = make(map[string]*laneState)
+	}
+	ls, ok := cq.lanes[lane]
+	if !ok {
+		ls = &laneState{}
+		cq.lanes[lane] = ls
+	}
+	return ls
+}
+
+func (cq *chatQueue) laneNamesLocked() []string {
+	names := make([]string, 0, len(cq.lanes))
+	for k := range cq.lanes {
+		names = append(names, k)
+	}
+	rank := func(l string) int {
+		switch l {
+		case LaneDefault:
+			return 0
+		case LaneCompaction:
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		ri, rj := rank(names[i]), rank(names[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return names[i] < names[j]
+	})
+	return names
+}
+
+// Status returns the currently running and queued jobs for chatID across all lanes.
 func (q *Queue) Status(chatID uint64) []JobInfo {
 	cq := q.get(chatID)
 	if cq == nil {
@@ -83,7 +137,7 @@ func (q *Queue) Status(chatID uint64) []JobInfo {
 	return cq.statusLocked()
 }
 
-// Subscribe registers a listener for job state transitions on chatID.
+// Subscribe registers a listener for job state transitions on chatID across all lanes.
 // The returned channel has capacity 1; newer snapshots overwrite unread ones so
 // the queue is never blocked. Call the returned function to unsubscribe.
 func (q *Queue) Subscribe(chatID uint64) (<-chan []JobInfo, func()) {
@@ -112,20 +166,28 @@ func (q *Queue) Subscribe(chatID uint64) (<-chan []JobInfo, func()) {
 }
 
 func (cq *chatQueue) statusLocked() []JobInfo {
-	total := len(cq.pending)
-	if cq.current != nil {
-		total++
+	total := 0
+	names := cq.laneNamesLocked()
+	for _, lane := range names {
+		ls := cq.lanes[lane]
+		total += len(ls.pending)
+		if ls.current != nil {
+			total++
+		}
 	}
 	out := make([]JobInfo, 0, total)
-	if cq.current != nil {
-		out = append(out, *cq.current)
-	}
-	for _, j := range cq.pending {
-		out = append(out, JobInfo{
-			Name:  j.name,
-			State: "queued",
-			Since: j.since,
-		})
+	for _, lane := range names {
+		ls := cq.lanes[lane]
+		if ls.current != nil {
+			out = append(out, *ls.current)
+		}
+		for _, j := range ls.pending {
+			out = append(out, JobInfo{
+				Name:  j.name,
+				State: "queued",
+				Since: j.since,
+			})
+		}
 	}
 	return out
 }
@@ -156,40 +218,54 @@ func (cq *chatQueue) notifyLocked() {
 	}
 }
 
-// Submit enqueues a background job onto chatID's FIFO queue.
+// Submit enqueues a background job onto chatID's default FIFO lane.
 func (q *Queue) Submit(chatID uint64, name string, fn func(ctx context.Context) error) {
+	q.SubmitInLane(chatID, LaneDefault, name, fn)
+}
+
+// SubmitInLane enqueues a background job onto the named FIFO lane for chatID.
+// Jobs in distinct lanes run concurrently; jobs in the same lane run strictly FIFO.
+func (q *Queue) SubmitInLane(chatID uint64, lane, name string, fn func(ctx context.Context) error) {
 	if fn == nil {
 		return
 	}
+	if lane == "" {
+		lane = LaneDefault
+	}
 	cq := q.getOrCreate(chatID)
 	cq.mu.Lock()
-	cq.pending = append(cq.pending, queuedJob{
+	ls := cq.laneLocked(lane)
+	ls.pending = append(ls.pending, queuedJob{
 		name:  name,
 		fn:    fn,
 		since: time.Now(),
 	})
 	cq.notifyLocked()
-	if !cq.running {
-		cq.running = true
-		cq.idleCh = make(chan struct{})
-		go q.runWorker(chatID, cq)
+	if !ls.running {
+		ls.running = true
+		ls.idleCh = make(chan struct{})
+		go q.runWorker(chatID, lane, cq, ls)
 	}
 	cq.mu.Unlock()
 }
 
-// Wait blocks until all currently running and queued jobs for chatID finish or ctx is canceled.
-func (q *Queue) Wait(ctx context.Context, chatID uint64) error {
+// WaitLane blocks until all currently running and queued jobs in lane for chatID finish or ctx is canceled.
+func (q *Queue) WaitLane(ctx context.Context, chatID uint64, lane string) error {
+	if lane == "" {
+		lane = LaneDefault
+	}
 	cq := q.get(chatID)
 	if cq == nil {
 		return nil
 	}
 	for {
 		cq.mu.Lock()
-		if !cq.running && len(cq.pending) == 0 {
+		ls := cq.lanes[lane]
+		if ls == nil || (!ls.running && len(ls.pending) == 0) {
 			cq.mu.Unlock()
 			return nil
 		}
-		ch := cq.idleCh
+		ch := ls.idleCh
 		cq.mu.Unlock()
 
 		select {
@@ -200,7 +276,35 @@ func (q *Queue) Wait(ctx context.Context, chatID uint64) error {
 	}
 }
 
-// WaitAll blocks until all known chat queues drain or ctx is canceled.
+// Wait blocks until all currently running and queued jobs across all lanes for chatID finish or ctx is canceled.
+func (q *Queue) Wait(ctx context.Context, chatID uint64) error {
+	cq := q.get(chatID)
+	if cq == nil {
+		return nil
+	}
+	for {
+		cq.mu.Lock()
+		var ch chan struct{}
+		for _, ls := range cq.lanes {
+			if ls.running || len(ls.pending) > 0 {
+				ch = ls.idleCh
+				break
+			}
+		}
+		cq.mu.Unlock()
+		if ch == nil {
+			return nil
+		}
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// WaitAll blocks until all lanes of all known chat queues drain or ctx is canceled.
 func (q *Queue) WaitAll(ctx context.Context) error {
 	q.mu.Lock()
 	ids := make([]uint64, 0, len(q.chats))
@@ -217,23 +321,23 @@ func (q *Queue) WaitAll(ctx context.Context) error {
 	return nil
 }
 
-func (q *Queue) runWorker(chatID uint64, cq *chatQueue) {
+func (q *Queue) runWorker(chatID uint64, lane string, cq *chatQueue, ls *laneState) {
 	for {
 		cq.mu.Lock()
-		if len(cq.pending) == 0 {
-			cq.current = nil
-			cq.running = false
-			if cq.idleCh != nil {
-				close(cq.idleCh)
-				cq.idleCh = nil
+		if len(ls.pending) == 0 {
+			ls.current = nil
+			ls.running = false
+			if ls.idleCh != nil {
+				close(ls.idleCh)
+				ls.idleCh = nil
 			}
 			cq.notifyLocked()
 			cq.mu.Unlock()
 			return
 		}
-		job := cq.pending[0]
-		cq.pending = cq.pending[1:]
-		cq.current = &JobInfo{
+		job := ls.pending[0]
+		ls.pending = ls.pending[1:]
+		ls.current = &JobInfo{
 			Name:  job.name,
 			State: "running",
 			Since: time.Now(),
@@ -241,17 +345,17 @@ func (q *Queue) runWorker(chatID uint64, cq *chatQueue) {
 		cq.notifyLocked()
 		cq.mu.Unlock()
 
-		q.execOne(chatID, job)
+		q.execOne(chatID, lane, job)
 	}
 }
 
-func (q *Queue) execOne(chatID uint64, job queuedJob) {
+func (q *Queue) execOne(chatID uint64, lane string, job queuedJob) {
 	defer func() {
 		if r := recover(); r != nil {
-			q.log.Error("background job panicked", "chat_id", chatID, "job", job.name, "panic", r)
+			q.log.Error("background job panicked", "chat_id", chatID, "lane", lane, "job", job.name, "panic", r)
 		}
 	}()
 	if err := job.fn(context.Background()); err != nil {
-		q.log.Warn("background job failed", "chat_id", chatID, "job", job.name, "err", err)
+		q.log.Warn("background job failed", "chat_id", chatID, "lane", lane, "job", job.name, "err", err)
 	}
 }

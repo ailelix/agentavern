@@ -242,8 +242,8 @@ func TestBuildMarkerPlacement(t *testing.T) {
 	if strings.Contains(built.Prefix, "ENTRY_C") {
 		t.Fatalf("ENTRY_C leaked into Prefix")
 	}
-	if built.Tail != "ENTRY_C" {
-		t.Fatalf("Tail = %q, want ENTRY_C", built.Tail)
+	if !strings.HasPrefix(built.Tail, "ENTRY_C\n\n") || !strings.Contains(built.Tail, "不需要搜索历史") {
+		t.Fatalf("Tail = %q, want ENTRY_C followed by history range note", built.Tail)
 	}
 }
 
@@ -765,7 +765,7 @@ func TestPTTier3ExactAndFlattenedInjectAndActivateRegex(t *testing.T) {
 	if lastMsg.Parts[0].Text != "EXACT_BEFORE" || lastMsg.Parts[0].CacheBreak {
 		t.Fatalf("unexpected part[0]: %+v", lastMsg.Parts[0])
 	}
-	if lastMsg.Parts[1].Text != "LATEST_USER" || !lastMsg.Parts[1].CacheBreak {
+	if lastMsg.Parts[1].Text != "[上一条回复 #0，本条 #1]\nLATEST_USER" || !lastMsg.Parts[1].CacheBreak {
 		t.Fatalf("expected CacheBreak=true only on user正文 part[1], got %+v", lastMsg.Parts[1])
 	}
 	if lastMsg.Parts[2].Text != "EXACT_AFTER" || lastMsg.Parts[2].CacheBreak {

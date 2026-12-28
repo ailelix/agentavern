@@ -20,6 +20,12 @@ export function formatCostUSD(n: number): string {
 	return `$${safe.toFixed(2)}`;
 }
 
+// Formats a USD cost, prefixing "约" when the cost is estimated/mixed (or legacy empty source).
+export function formatCostWithSource(n: number, source?: string): string {
+	const formatted = formatCostUSD(n);
+	return source === 'upstream' ? formatted : `约 ${formatted}`;
+}
+
 export function cacheRate(u: TokenUsage): number | null {
 	const denom = u.input + u.cache_read + u.cache_write;
 	if (denom <= 0) return null;

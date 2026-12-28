@@ -76,8 +76,14 @@ type Input struct {
 	Renderer      *ejs.Renderer
 	PT            *PTRuntime
 	MacroEnv      *macro.Env
-	ScriptInjects []ScriptInject
-	Skills        []model.Skill
+	// FloorByMsgID maps message IDs to their 0-based floor index on the full branch
+	// (matching history_read). When nil, floors are derived sequentially from Branch.
+	FloorByMsgID map[uint64]int
+	// StatePatchPruneAnchorID, when > 0, omits state_patch calls and results in pairs
+	// for all messages at or before the anchored message on the full branch.
+	StatePatchPruneAnchorID uint64
+	ScriptInjects           []ScriptInject
+	Skills                  []model.Skill
 }
 
 type dynamicSegment struct {
@@ -235,7 +241,9 @@ func Build(in Input) (Built, error) {
 		}
 	}
 
-	convMsgs, err := buildHistory(in.Branch, in.Regex, macros, eng, sections)
+	floorOf := makeFloorLookup(in)
+	pruneFloor := resolvePruneFloor(in)
+	convMsgs, err := buildHistory(in.Branch, in.Regex, macros, eng, sections, floorOf, pruneFloor)
 	if err != nil {
 		return Built{}, err
 	}
@@ -262,6 +270,14 @@ func Build(in Input) (Built, error) {
 			tail = tail + "\n\n" + sk
 		}
 		sections.add("system", sk)
+	}
+	if rangeNote := formatHistoryRangeNote(in, floorOf); rangeNote != "" {
+		if tail == "" {
+			tail = rangeNote
+		} else {
+			tail = tail + "\n\n" + rangeNote
+		}
+		sections.add("system", rangeNote)
 	}
 	syncLocalVars()
 
@@ -975,16 +991,115 @@ func formatMemory(m *model.MemoryVersion) string {
 	return memory.Format(m)
 }
 
-func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Macros, eng *macro.Engine, sections Sections) ([]llm.Message, error) {
-	var candidates []model.Message
-	for _, m := range branch {
+// FloorMap builds a 0-based messageID -> floor index map along branch (matching history_read).
+func FloorMap(branch []model.Message) map[uint64]int {
+	if len(branch) == 0 {
+		return nil
+	}
+	m := make(map[uint64]int, len(branch))
+	for i, msg := range branch {
+		if msg.ID > 0 {
+			m[msg.ID] = i
+		}
+	}
+	return m
+}
+
+func makeFloorLookup(in Input) func(m model.Message, branchIdx int) (int, bool) {
+	if in.FloorByMsgID != nil {
+		return func(m model.Message, _ int) (int, bool) {
+			if m.ID == 0 {
+				return 0, false
+			}
+			f, ok := in.FloorByMsgID[m.ID]
+			return f, ok
+		}
+	}
+	return func(m model.Message, branchIdx int) (int, bool) {
+		if branchIdx < 0 {
+			return 0, false
+		}
+		return branchIdx, true
+	}
+}
+
+func resolvePruneFloor(in Input) int {
+	if in.StatePatchPruneAnchorID == 0 {
+		return -1
+	}
+	if in.FloorByMsgID != nil {
+		if f, ok := in.FloorByMsgID[in.StatePatchPruneAnchorID]; ok {
+			return f
+		}
+		return -1
+	}
+	for i, m := range in.Branch {
+		if m.ID == in.StatePatchPruneAnchorID {
+			return i
+		}
+	}
+	return -1
+}
+
+func formatHistoryRangeNote(in Input, floorOf func(m model.Message, branchIdx int) (int, bool)) string {
+	// Find the trailing real user message floor on Branch.
+	currentFloor := -1
+	for i := len(in.Branch) - 1; i >= 0; i-- {
+		m := in.Branch[i]
+		if m.Role != "user" {
+			continue
+		}
+		if f, ok := floorOf(m, i); ok {
+			currentFloor = f
+			break
+		}
+	}
+	if currentFloor < 0 {
+		return ""
+	}
+	if in.Memory == nil || in.Memory.AnchorMessageID == 0 {
+		if currentFloor == 0 {
+			return "现在是第 0 楼。前面没有更早的内容，不需要搜索历史。"
+		}
+		return fmt.Sprintf("现在是第 %d 楼。#0–#%d 的原文都在上文，没有更早的内容，不需要搜索历史。", currentFloor, currentFloor-1)
+	}
+	anchorFloor := -1
+	if in.FloorByMsgID != nil {
+		if f, ok := in.FloorByMsgID[in.Memory.AnchorMessageID]; ok {
+			anchorFloor = f
+		}
+	} else {
+		for i, m := range in.Branch {
+			if m.ID == in.Memory.AnchorMessageID {
+				anchorFloor = i
+				break
+			}
+		}
+	}
+	if anchorFloor < 0 {
+		if currentFloor == 0 {
+			return "现在是第 0 楼。前面没有更早的内容，不需要搜索历史。"
+		}
+		return fmt.Sprintf("现在是第 %d 楼。#0–#%d 的原文都在上文，没有更早的内容，不需要搜索历史。", currentFloor, currentFloor-1)
+	}
+	return fmt.Sprintf("现在是第 %d 楼。#0–#%d 已整理成摘要，#%d 起原文在上文。只有需要 #%d 及以前的细节时才用 history_search / history_read。",
+		currentFloor, anchorFloor, anchorFloor+1, anchorFloor)
+}
+
+func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Macros, eng *macro.Engine, sections Sections, floorOf func(m model.Message, branchIdx int) (int, bool), pruneFloor int) ([]llm.Message, error) {
+	type indexedMsg struct {
+		msg       model.Message
+		branchIdx int
+	}
+	var candidates []indexedMsg
+	for idx, m := range branch {
 		if m.Role == "system" {
 			continue
 		}
 		if m.Role != "user" && m.Role != "assistant" {
 			continue
 		}
-		candidates = append(candidates, m)
+		candidates = append(candidates, indexedMsg{msg: m, branchIdx: idx})
 	}
 	if len(candidates) == 0 {
 		return nil, errors.New("prompt: branch has no user or assistant messages")
@@ -992,27 +1107,27 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 
 	// Never skip the trailing message (or the user message right before a trailing kw placeholder).
 	keepFrom := len(candidates) - 1
-	lastCand := candidates[len(candidates)-1]
+	lastCand := candidates[len(candidates)-1].msg
 	if lastCand.Role == "assistant" && lastCand.Content == "" && lastCand.ToolEvents != "" && len(candidates) >= 2 {
 		keepFrom = len(candidates) - 2
 	}
-	turns := make([]model.Message, 0, len(candidates))
-	for i, m := range candidates {
-		if m.IsHidden && i < keepFrom {
+	turns := make([]indexedMsg, 0, len(candidates))
+	for i, c := range candidates {
+		if c.msg.IsHidden && i < keepFrom {
 			continue
 		}
-		turns = append(turns, m)
+		turns = append(turns, c)
 	}
 	if len(turns) == 0 {
 		return nil, errors.New("prompt: branch has no user or assistant messages")
 	}
 
-	lastTurn := turns[len(turns)-1]
+	lastTurn := turns[len(turns)-1].msg
 	hasTrailingPlaceholder := lastTurn.Role == "assistant" && lastTurn.Content == "" && lastTurn.ToolEvents != ""
 	if lastTurn.Role != "user" && !hasTrailingPlaceholder {
 		return nil, errors.New("prompt: last message in branch must be user")
 	}
-	if hasTrailingPlaceholder && (len(turns) < 2 || turns[len(turns)-2].Role != "user") {
+	if hasTrailingPlaceholder && (len(turns) < 2 || turns[len(turns)-2].msg.Role != "user") {
 		return nil, errors.New("prompt: placeholder assistant must follow a user message")
 	}
 
@@ -1020,7 +1135,7 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 	assistantScripts := Select(regexes, 2, true)
 
 	out := make([]llm.Message, 0, len(turns)+1)
-	if turns[0].Role == "assistant" {
+	if turns[0].msg.Role == "assistant" {
 		out = append(out, llm.Message{
 			Role:  "user",
 			Parts: []llm.Part{{Text: StartNewChatPrompt}},
@@ -1034,14 +1149,18 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 		realCount--
 	}
 
-	for i, m := range turns {
+	prevVisibleAssistantFloor := -1
+	for i, item := range turns {
+		m := item.msg
+		curFloor, hasFloor := floorOf(m, item.branchIdx)
 		depth := (realCount - 1) - i
 		if depth < 0 {
 			depth = 0
 		}
 
+		pruneStatePatch := pruneFloor >= 0 && hasFloor && m.ID > 0 && curFloor <= pruneFloor
 		if m.Role == "assistant" && m.ToolEvents != "" {
-			out = appendToolEventsReplay(out, string(m.ToolEvents), sections)
+			out = appendToolEventsReplay(out, string(m.ToolEvents), sections, pruneStatePatch)
 			if m.Content == "" {
 				continue
 			}
@@ -1050,12 +1169,24 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 		text := string(m.Content)
 		if m.Role == "user" {
 			text = ApplyScripts(userScripts, text, depth, macros)
+			text = eng.Eval(text, macro.EvalOptions{StaticOnly: true}).Text
+			if hasFloor {
+				if prevVisibleAssistantFloor >= 0 {
+					text = fmt.Sprintf("[上一条回复 #%d，本条 #%d]\n%s", prevVisibleAssistantFloor, curFloor, text)
+				} else {
+					text = fmt.Sprintf("[本条 #%d]\n%s", curFloor, text)
+				}
+			}
+			prevVisibleAssistantFloor = -1
 		} else {
 			text, _ = llm.StripThinking(text)
 			text = stripEJSTagsOutsideCode(text)
 			text = ApplyScripts(assistantScripts, text, depth, macros)
+			text = eng.Eval(text, macro.EvalOptions{StaticOnly: true}).Text
+			if hasFloor {
+				prevVisibleAssistantFloor = curFloor
+			}
 		}
-		text = eng.Eval(text, macro.EvalOptions{StaticOnly: true}).Text
 		out = append(out, llm.Message{
 			Role:  m.Role,
 			Parts: []llm.Part{{Text: text}},
@@ -1065,7 +1196,7 @@ func buildHistory(branch []model.Message, regexes []model.RegexScript, macros Ma
 	return out, nil
 }
 
-func appendToolEventsReplay(out []llm.Message, raw string, sections Sections) []llm.Message {
+func appendToolEventsReplay(out []llm.Message, raw string, sections Sections, pruneStatePatch bool) []llm.Message {
 	var te llm.ToolEvents
 	if err := json.Unmarshal([]byte(raw), &te); err != nil {
 		slog.Warn("invalid ToolEvents JSON, skipping replay", "err", err)
@@ -1078,10 +1209,14 @@ func appendToolEventsReplay(out []llm.Message, raw string, sections Sections) []
 		return "history"
 	}
 	for _, step := range te.Steps {
-		if len(step.Calls) > 0 {
-			parts := make([]llm.Part, len(step.Calls))
-			for i := range step.Calls {
-				c := step.Calls[i]
+		filtered := memory.FilterToolStepForReplay(step, pruneStatePatch)
+		if filtered == nil {
+			continue
+		}
+		if len(filtered.Calls) > 0 {
+			parts := make([]llm.Part, len(filtered.Calls))
+			for i := range filtered.Calls {
+				c := filtered.Calls[i]
 				parts[i] = llm.Part{ToolCall: &c}
 				sections.add(toolEventCat(c.Name), c.Name+string(c.Input))
 			}
@@ -1090,10 +1225,10 @@ func appendToolEventsReplay(out []llm.Message, raw string, sections Sections) []
 				Parts: parts,
 			})
 		}
-		if len(step.Results) > 0 {
-			parts := make([]llm.Part, len(step.Results))
-			for i := range step.Results {
-				r := step.Results[i]
+		if len(filtered.Results) > 0 {
+			parts := make([]llm.Part, len(filtered.Results))
+			for i := range filtered.Results {
+				r := filtered.Results[i]
 				parts[i] = llm.Part{ToolResult: &r}
 				sections.add(toolEventCat(r.Name), r.Output)
 			}

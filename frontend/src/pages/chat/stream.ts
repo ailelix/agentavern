@@ -16,6 +16,7 @@ export interface StreamHandlers {
 	onToolCall: (step: number, name: string, summary: string) => void;
 	onToolResult: (step: number, name: string, summary: string) => void;
 	onDraftEdit: (oldText: string, newText: string) => void;
+	onCompacting?: (chunk: number, total: number) => void;
 	onDone: (saved: ChatMessage | undefined) => Promise<void> | void;
 	onError: (msg: string, receivedAnyEvent: boolean, status?: number, code?: string) => Promise<void> | void;
 	onDisconnect: (receivedAnyEvent: boolean) => Promise<void> | void;
@@ -145,6 +146,12 @@ export async function consumeChatSSE(
 					const oldStr = typeof data.old === 'string' ? data.old : '';
 					const newStr = typeof data.new === 'string' ? data.new : '';
 					if (oldStr) handlers.onDraftEdit(oldStr, newStr);
+					break;
+				}
+				case 'compacting': {
+					const chunk = typeof data.chunk === 'number' && data.chunk > 0 ? data.chunk : 1;
+					const total = typeof data.total === 'number' && data.total > 0 ? data.total : 0;
+					handlers.onCompacting?.(chunk, total);
 					break;
 				}
 				case 'done': {

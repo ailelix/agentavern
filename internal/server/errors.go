@@ -42,7 +42,7 @@ func writeErr(c *gin.Context, status int, code, msg string) {
 
 func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, gorm.ErrRecordNotFound):
+	case errors.Is(err, gorm.ErrRecordNotFound), errors.Is(err, store.ErrMessageNotFound):
 		writeErr(c, http.StatusNotFound, CodeNotFound, "请求的资源不存在")
 	case errors.Is(err, chat.ErrBusy):
 		writeErr(c, http.StatusConflict, CodeBusy, "当前聊天正在生成回复，请稍候")
@@ -52,14 +52,12 @@ func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "修改端点地址或切换来源/站点/认证方式时必须重新填写凭据")
 	case errors.Is(err, store.ErrProviderInUse):
 		writeErr(c, http.StatusConflict, CodeConflict, "仍有模型方案在使用该供应商，无法删除")
-	case errors.Is(err, store.ErrBranchConflict):
+	case errors.Is(err, store.ErrBranchConflict), errors.Is(err, store.ErrMemoryStale):
 		writeErr(c, http.StatusConflict, CodeConflict, "聊天分支已发生变化，请刷新后重试")
 	case errors.Is(err, store.ErrConflict):
 		writeErr(c, http.StatusConflict, CodeConflict, "资源状态冲突，请刷新后重试")
 	case errors.Is(err, store.ErrDeleteBuiltinPreset):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "内置预设不能删除")
-	case errors.Is(err, store.ErrNotBackgroundPreset):
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "只能重置后台预设")
 	case errors.Is(err, chat.ErrCannotRegenerate):
 		writeErr(c, http.StatusBadRequest, CodeRegenerateNeedsAssistant, "开场白不能重新生成，请切换 Swipe 选择其他开场白")
 	case errors.Is(err, chat.ErrCannotPolish):

@@ -141,7 +141,6 @@
 			<div class="list">
 				{#each profiles as prof (prof.id)}
 					{@const isDef = settingsStore.data.default_profile_id === prof.id}
-					{@const isBg = settingsStore.data.background_profile_id === prof.id}
 					<button
 						type="button"
 						class="list-row"
@@ -155,9 +154,6 @@
 								<span class="name">{prof.name}</span>
 								{#if isDef}
 									<span class="badge accent">{t('models.badgeDefault')}</span>
-								{/if}
-								{#if isBg}
-									<span class="badge">{t('models.badgeBackground')}</span>
 								{/if}
 							</div>
 							<div class="row-sub muted">

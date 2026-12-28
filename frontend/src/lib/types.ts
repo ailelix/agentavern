@@ -491,7 +491,8 @@ export interface WikiSite {
 
 export interface Settings {
 	default_profile_id: number | null;
-	background_profile_id: number | null;
+	background_provider_id: number | null;
+	background_model: string;
 	memory_update_mode: 'compaction' | 'every_reply';
 	/** Whole percents of the chat model's context window. */
 	memory_compact_ratio: number;
@@ -512,6 +513,7 @@ export interface UserProfileLastRun {
 	error: string;
 	model: string;
 	cost_usd: number | null;
+	cost_source?: string;
 }
 
 export interface UserProfileResponse {
@@ -595,6 +597,7 @@ export interface MessageMetrics {
 	tps: number | null;
 	duration_ms: number;
 	cost_usd: number | null;
+	cost_source?: string;
 	usage: TokenUsage;
 	context: ContextBreakdown | null;
 }
@@ -613,6 +616,7 @@ export interface UsageTotals {
 	runs: number;
 	usage: TokenUsage;
 	cost_usd: number | null;
+	cost_source?: string;
 	unpriced_runs: number;
 	cache_hit_rate: number | null;
 }
@@ -623,6 +627,7 @@ export interface ModelUsage {
 	runs: number;
 	usage: TokenUsage;
 	cost_usd: number | null;
+	cost_source?: string;
 }
 
 export interface KindUsage {
@@ -630,6 +635,7 @@ export interface KindUsage {
 	runs: number;
 	usage: TokenUsage;
 	cost_usd: number | null;
+	cost_source?: string;
 }
 
 export interface ChatUsage {
@@ -638,6 +644,16 @@ export interface ChatUsage {
 	by_model: ModelUsage[];
 	by_kind: KindUsage[];
 	review_usage: TokenUsage;
+}
+
+export interface ContextPreview {
+	current_tokens: number;
+	available_tokens: number;
+	fixed_min_tokens: number;
+	context_window: number;
+	status: 'ok' | 'needs_compaction' | 'too_small';
+	estimated_chunks: number;
+	model: string;
 }
 
 export interface ChatMessageSwipe {

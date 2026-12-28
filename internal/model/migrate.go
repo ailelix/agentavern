@@ -17,7 +17,7 @@ import (
 )
 
 // CurrentSchemaVersion is the database schema version expected by this binary.
-const CurrentSchemaVersion = 6
+const CurrentSchemaVersion = 7
 
 // ErrNewerSchema indicates the database was created or migrated by a newer version of AgenTavern.
 var ErrNewerSchema = errors.New("database schema version is newer than supported")
@@ -33,6 +33,7 @@ var migrations = []schemaMigration{
 	{version: 4, run: migrateV3ToV4},
 	{version: 5, run: migrateV4ToV5},
 	{version: 6, run: migrateV5ToV6},
+	{version: 7, run: migrateV6ToV7},
 }
 
 var allModels = []any{
@@ -1599,4 +1600,97 @@ func oldImporterForcedDisabled(e LoreEntry, newRole string) bool {
 	return e.MVURole == "rule" ||
 		e.MVURole == "initvar" ||
 		(e.MVURole == "output_format" && (newRole == "output_format" || reMVUTagMention.MatchString(e.Content)))
+}
+
+// migrateV6ToV7 performs:
+//  1. Orphan memory_versions cleanup (Section F): delete versions unreferenced by any message.
+//  2. Migrate background_profile_id -> background_provider_id + background_model (Section G).
+//  3. Delete all background presets (kind = 'background'), their entries, and preset regexes,
+//     while unlinking model_profiles.preset_id (keeping profiles intact for historical agent_runs).
+func migrateV6ToV7(tx *gorm.DB) error {
+	// 1. Delete orphan memory_versions not referenced by any message.
+	if err := tx.Exec(
+		`DELETE FROM memory_versions WHERE id NOT IN (SELECT memory_version_id FROM messages WHERE memory_version_id IS NOT NULL)`,
+	).Error; err != nil {
+		return fmt.Errorf("delete orphan memory_versions: %w", err)
+	}
+
+	// 2. Migrate background_profile_id -> background_provider_id + background_model.
+	var bgSetting Setting
+	err := tx.Where("key = ?", "background_profile_id").First(&bgSetting).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("read background_profile_id setting: %w", err)
+	}
+	if err == nil {
+		if rawID := strings.TrimSpace(bgSetting.Value); rawID != "" {
+			if profID, parseErr := strconv.ParseUint(rawID, 10, 64); parseErr == nil && profID > 0 {
+				hasExplicit := func(key string) (bool, error) {
+					var s Setting
+					gErr := tx.Where("key = ?", key).First(&s).Error
+					if errors.Is(gErr, gorm.ErrRecordNotFound) {
+						return false, nil
+					}
+					if gErr != nil {
+						return false, gErr
+					}
+					return strings.TrimSpace(s.Value) != "", nil
+				}
+				hasProv, pErr := hasExplicit("background_provider_id")
+				if pErr != nil {
+					return fmt.Errorf("check background_provider_id: %w", pErr)
+				}
+				hasModel, mErr := hasExplicit("background_model")
+				if mErr != nil {
+					return fmt.Errorf("check background_model: %w", mErr)
+				}
+				if !hasProv && !hasModel {
+					var prof ModelProfile
+					gErr := tx.First(&prof, profID).Error
+					if gErr != nil && !errors.Is(gErr, gorm.ErrRecordNotFound) {
+						return fmt.Errorf("load background profile %d: %w", profID, gErr)
+					}
+					modelID := strings.TrimSpace(prof.ModelID)
+					if gErr == nil && prof.ProviderID > 0 && modelID != "" {
+						upsertSetting := func(k, v string) error {
+							st := Setting{Key: k, Value: v}
+							return tx.Clauses(clause.OnConflict{
+								Columns:   []clause.Column{{Name: "key"}},
+								DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+							}).Create(&st).Error
+						}
+						if err := upsertSetting("background_provider_id", strconv.FormatUint(prof.ProviderID, 10)); err != nil {
+							return fmt.Errorf("set background_provider_id: %w", err)
+						}
+						if err := upsertSetting("background_model", modelID); err != nil {
+							return fmt.Errorf("set background_model: %w", err)
+						}
+					}
+				}
+			}
+		}
+		if err := tx.Where("key = ?", "background_profile_id").Delete(&Setting{}).Error; err != nil {
+			return fmt.Errorf("delete legacy background_profile_id setting: %w", err)
+		}
+	}
+
+	// 3. Delete all background presets (kind = 'background') and unlink profile references.
+	var bgPresetIDs []uint64
+	if err := tx.Model(&Preset{}).Where("kind = ?", "background").Pluck("id", &bgPresetIDs).Error; err != nil {
+		return fmt.Errorf("find background presets: %w", err)
+	}
+	if len(bgPresetIDs) > 0 {
+		if err := tx.Model(&ModelProfile{}).Where("preset_id IN ?", bgPresetIDs).Update("preset_id", nil).Error; err != nil {
+			return fmt.Errorf("unlink background preset from profiles: %w", err)
+		}
+		if err := tx.Where("preset_id IN ?", bgPresetIDs).Delete(&PresetEntry{}).Error; err != nil {
+			return fmt.Errorf("delete background preset entries: %w", err)
+		}
+		if err := tx.Where("scope = ? AND owner_id IN ?", "preset", bgPresetIDs).Delete(&RegexScript{}).Error; err != nil {
+			return fmt.Errorf("delete background preset regex scripts: %w", err)
+		}
+		if err := tx.Where("id IN ?", bgPresetIDs).Delete(&Preset{}).Error; err != nil {
+			return fmt.Errorf("delete background presets: %w", err)
+		}
+	}
+	return nil
 }

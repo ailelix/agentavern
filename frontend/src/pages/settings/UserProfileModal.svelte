@@ -1,6 +1,6 @@
 <script lang="ts">
 	import Modal from '../../components/Modal.svelte';
-	import { formatCostUSD } from '../../format.ts';
+	import { formatCostWithSource } from '../../format.ts';
 	import { formatDateTime, t } from '../../i18n/index.ts';
 	import { api, ApiError } from '../../lib/api.ts';
 	import type { UserProfileResponse } from '../../lib/types.ts';
@@ -127,7 +127,7 @@
 									model: profile.last_run.model || '—',
 									cost:
 										profile.last_run.cost_usd !== null
-											? formatCostUSD(profile.last_run.cost_usd)
+											? formatCostWithSource(profile.last_run.cost_usd, profile.last_run.cost_source)
 											: '—'
 								})}
 							</span>

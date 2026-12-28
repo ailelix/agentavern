@@ -20,6 +20,7 @@ function makeHandlers() {
 		onToolResult: (step, name, summary) =>
 			calls.push({ name: 'tool_result', args: [step, name, summary] }),
 		onDraftEdit: (oldText, newText) => calls.push({ name: 'draft_edit', args: [oldText, newText] }),
+		onCompacting: (chunk, total) => calls.push({ name: 'compacting', args: [chunk, total] }),
 		onDone: (saved) => {
 			calls.push({ name: 'done', args: [saved] });
 		},
@@ -140,6 +141,24 @@ describe('consumeChatSSE', () => {
 		);
 
 		assert.deepEqual(calls, [{ name: 'abort', args: [false] }]);
+	});
+
+	it('forwards compacting progress events', async () => {
+		const { calls, handlers } = makeHandlers();
+		const ctrl = new AbortController();
+
+		await consumeChatSSE(
+			yieldEvents([
+				{ event: 'compacting', data: { chunk: 2, total: 3 } },
+				{ event: 'done', data: { message: { id: 9, role: 'assistant', content: 'ok' } } }
+			]),
+			ctrl.signal,
+			handlers
+		);
+
+		assert.equal(calls.length, 2);
+		assert.deepEqual(calls[0], { name: 'compacting', args: [2, 3] });
+		assert.equal(calls[1].name, 'done');
 	});
 
 	it('waits patiently with no events during prep without calling onDisconnect', async () => {

@@ -13,7 +13,6 @@ import (
 
 	"gorm.io/gorm"
 
-	"github.com/ailelix/AgenTavern/internal/agent"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/store"
@@ -139,6 +138,8 @@ func RunAgent(ctx context.Context, in AgentInput) (int, error) {
 
 	var (
 		usage        model.TokenUsage
+		stepCosts    []llm.StepCost
+		doneCost     *float64
 		reasoningBuf strings.Builder
 		calls        []agentCallSummary
 	)
@@ -155,11 +156,13 @@ func RunAgent(ctx context.Context, in AgentInput) (int, error) {
 			Calls:     calls,
 			Reasoning: reasoningBuf.String(),
 		})
+		costUSD, costSource := llm.ComputeRunCost(stepCosts, usage, doneCost, pricing)
 		dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer dbCancel()
 		if dbErr := in.Store.FinishAgentRunWithMetrics(dbCtx, runRec.ID, status, errMsg, model.LongText(stepsBytes), usage, store.AgentRunMetrics{
 			DurationMs: time.Since(start).Milliseconds(),
-			CostUSD:    agent.ComputeCostUSD(usage, pricing),
+			CostUSD:    costUSD,
+			CostSource: costSource,
 		}); dbErr != nil {
 			log.Warn("finish failed user_profile run error", "run_id", runRec.ID, "err", dbErr)
 		}
@@ -187,8 +190,14 @@ func RunAgent(ctx context.Context, in AgentInput) (int, error) {
 			if ev.ToolResult != nil && len(calls) > 0 {
 				calls[len(calls)-1].Output = truncateRunes(strings.TrimSpace(ev.ToolResult.Output), 500)
 			}
+		case llm.EventStepEnd:
+			stepCosts = append(stepCosts, llm.StepCost{
+				Usage:           ev.Usage,
+				UpstreamCostUSD: ev.CostUSD,
+			})
 		case llm.EventDone:
 			usage = ev.Usage
+			doneCost = ev.CostUSD
 			gotDone = true
 		case llm.EventError:
 			return finishErr(ev.Err)
@@ -213,9 +222,11 @@ func RunAgent(ctx context.Context, in AgentInput) (int, error) {
 		Calls:     calls,
 		Reasoning: reasoningBuf.String(),
 	})
+	costUSD, costSource := llm.ComputeRunCost(stepCosts, usage, doneCost, pricing)
 	if err := in.Store.FinishAgentRunWithMetrics(ctx, runRec.ID, "done", "", model.LongText(stepsBytes), usage, store.AgentRunMetrics{
 		DurationMs: time.Since(start).Milliseconds(),
-		CostUSD:    agent.ComputeCostUSD(usage, pricing),
+		CostUSD:    costUSD,
+		CostSource: costSource,
 	}); err != nil {
 		log.Warn("finish user_profile agent run failed", "run_id", runRec.ID, "err", err)
 	}

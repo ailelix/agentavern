@@ -16,6 +16,7 @@ import type {
 	ChatMemoryResponse,
 	ChatMessage,
 	ChatUsage,
+	ContextPreview,
 	CompatBootstrapData,
 	CompatFileUploadResponse,
 	CompatGenerateRequest,
@@ -474,8 +475,6 @@ export const api = {
 		}),
 	deletePreset: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
-	resetPreset: (id: number) =>
-		apiFetch<{ ok: boolean }>(`/api/presets/${id}/reset`, { method: 'POST' }),
 	copyPreset: (id: number) => apiFetch<PresetItem>(`/api/presets/${id}/copy`, { method: 'POST' }),
 
 	listRegex: (scope?: string, owner?: number) => {
@@ -655,6 +654,12 @@ export const api = {
 	deleteChat: (chatId: number) =>
 		apiFetch<{ ok: boolean }>(`/api/chats/${chatId}`, { method: 'DELETE' }),
 	getChatMemory: (chatId: number) => apiFetch<ChatMemoryResponse>(`/api/chats/${chatId}/memory`),
+	getChatContextPreview: (chatId: number, profileId?: number | null) =>
+		apiFetch<ContextPreview>(
+			`/api/chats/${chatId}/context-preview${
+				profileId !== undefined ? `?profile_id=${profileId ?? 0}` : ''
+			}`
+		),
 	getChatUsage: (chatId: number) => apiFetch<ChatUsage>(`/api/chats/${chatId}/usage`),
 	getChatLorebooks: (chatId: number) => apiFetch<ChatLorebook[]>(`/api/chats/${chatId}/lorebooks`),
 	setChatLorebooks: (chatId: number, ids: number[]) =>
