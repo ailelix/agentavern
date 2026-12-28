@@ -265,6 +265,71 @@ func TestCompactToTargetInterruptAndResume(t *testing.T) {
 	assertNoOrphanMemoryVersions(t, db, chatObj.ID)
 }
 
+func TestCompactBranchToTargetForceAtLeastOne(t *testing.T) {
+	ctx := context.Background()
+	st, db, chatObj := setupMemoryTest(t)
+	seedCompactionChain(t, st, db, chatObj, 4)
+
+	var calls atomic.Int32
+	c := memory.NewCompactor(st, discardLogger(), func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		n := calls.Add(1)
+		return streamTextOnce(fixedMemoryJSON(fmt.Sprintf("forced-%d", n), 0, 1))
+	})
+	c.Target = &llm.Target{Model: "fake-bg"}
+	c.ChatModel = "fake-chat"
+	// Huge window so estimated T is far below keepTarget.
+	c.ContextWindow = 100000
+	c.Ratios = memory.Ratios{Compact: 0.65, Keep: 0.35}
+	c.FixedTokens = 100
+
+	// Without forceAtLeastOne, 0 chunks are compacted.
+	chunks0, err := c.CompactBranchToTarget(ctx, chatObj.ID, 0, 35000, false)
+	if err != nil {
+		t.Fatalf("CompactBranchToTarget(false): %v", err)
+	}
+	if chunks0 != 0 || calls.Load() != 0 {
+		t.Fatalf("expected 0 chunks without force, got chunks=%d calls=%d", chunks0, calls.Load())
+	}
+
+	// With forceAtLeastOne, exactly 1 chunk is compacted despite T <= target.
+	chunks1, err := c.CompactBranchToTarget(ctx, chatObj.ID, 0, 35000, true)
+	if err != nil {
+		t.Fatalf("CompactBranchToTarget(true): %v", err)
+	}
+	if chunks1 != 1 || calls.Load() != 1 {
+		t.Fatalf("expected 1 chunk with force, got chunks=%d calls=%d", chunks1, calls.Load())
+	}
+	assertNoOrphanMemoryVersions(t, db, chatObj.ID)
+
+	// Single complete turn only (no greeting): forceAtLeastOne must keep it verbatim and compact 0.
+	st2, db2, _ := setupMemoryTest(t)
+	char2 := &model.Character{Name: "NoGreet"}
+	_ = db2.Create(char2).Error
+	chat2 := &model.Chat{CharacterID: char2.ID, Title: "no-greet"}
+	_ = st2.CreateChat(ctx, chat2)
+	u := &model.Message{ChatID: chat2.ID, Role: "user", Content: "only u", Status: "committed"}
+	_ = st2.AppendMessage(ctx, u)
+	a := &model.Message{ChatID: chat2.ID, ParentID: &u.ID, Role: "assistant", Content: "only a", Status: "committed"}
+	_ = st2.AppendMessage(ctx, a)
+
+	var calls2 atomic.Int32
+	c2 := memory.NewCompactor(st2, discardLogger(), func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		calls2.Add(1)
+		return streamTextOnce(fixedMemoryJSON("should-not-run", 0, 1))
+	})
+	c2.Target = &llm.Target{Model: "fake-bg"}
+	c2.ChatModel = "fake-chat"
+	c2.ContextWindow = 100000
+	c2.Ratios = memory.Ratios{Compact: 0.65, Keep: 0.35}
+	chunksSingle, err := c2.CompactBranchToTarget(ctx, chat2.ID, 0, 35000, true)
+	if err != nil {
+		t.Fatalf("CompactBranchToTarget single turn: %v", err)
+	}
+	if chunksSingle != 0 || calls2.Load() != 0 {
+		t.Fatalf("expected 0 chunks with only 1 complete turn, got chunks=%d calls=%d", chunksSingle, calls2.Load())
+	}
+}
+
 func mustGetLeaf(t *testing.T, st storeReader, chatID uint64) *uint64 {
 	t.Helper()
 	ch, err := st.GetChat(context.Background(), chatID)

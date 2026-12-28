@@ -1359,7 +1359,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 		return sel, cal, nil
 	}
 
-	runSyncCompaction := func(compCtx context.Context, targetTokens int, onChunk func(chunk, estTotal int)) (int, error) {
+	runSyncCompaction := func(compCtx context.Context, targetTokens int, forceAtLeastOne bool, onChunk func(chunk, estTotal int)) (int, error) {
 		runFn := s.resolveRunFunc()
 		compPrompt, _ := s.store.BackgroundPrompts(compCtx, tc.bgPresetID)
 		bgTarget := tc.bgTarget
@@ -1377,7 +1377,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 		compactor.SystemPrompt = compPrompt
 		compactor.OnCommitted = s.onCompactionCommitted
 		compactor.OnChunkStart = onChunk
-		return compactor.CompactToTarget(compCtx, tc.chat.ID, targetTokens)
+		return compactor.CompactBranchToTarget(compCtx, tc.chat.ID, parentMsgID, targetTokens, forceAtLeastOne)
 	}
 
 	sub := live.run(s, mu, cancel, func(out chan<- Event) {
@@ -1400,7 +1400,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 			}
 
 			targetTokens := min(sel.KeepTarget, available)
-			if _, compErr := runSyncCompaction(ctx, targetTokens, func(chunk, estTotal int) {
+			if _, compErr := runSyncCompaction(ctx, targetTokens, false, func(chunk, estTotal int) {
 				forwardAgentEvent(ctx, out, agent.Event{Kind: "compacting", Step: chunk, Total: estTotal})
 			}); compErr != nil {
 				out <- Event{Kind: "error", Err: compErr}
@@ -1465,7 +1465,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 			Skills:           tc.skills,
 			OnOverflowCompact: func(ovCtx context.Context, emit func(agent.Event)) (*model.MemoryVersion, []model.Message, bool, error) {
 				targetTokens := min(sel.KeepTarget, available)
-				chunks, compErr := runSyncCompaction(ovCtx, targetTokens, func(chunk, estTotal int) {
+				chunks, compErr := runSyncCompaction(ovCtx, targetTokens, true, func(chunk, estTotal int) {
 					emit(agent.Event{Kind: "compacting", Step: chunk, Total: estTotal})
 				})
 				if compErr != nil {

@@ -187,7 +187,7 @@ func (c *Compactor) ProcessAfterTurn(ctx context.Context, chatID uint64, assista
 // Each iteration reloads the chat's current leaf and branch so concurrent deletions, edits, or
 // swipe switches cannot trap compaction in a loop or persist stale summaries.
 func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
-	_, err := c.compactLoop(ctx, chatID, false, 0)
+	_, err := c.compactLoop(ctx, chatID, 0, false, 0, false)
 	return err
 }
 
@@ -195,7 +195,15 @@ func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
 // least the last complete turn verbatim), saving each chunk immediately so interrupted runs
 // resume cleanly. Returns the number of chunks committed.
 func (c *Compactor) CompactToTarget(ctx context.Context, chatID uint64, targetTokens int) (int, error) {
-	return c.compactLoop(ctx, chatID, true, targetTokens)
+	return c.CompactBranchToTarget(ctx, chatID, 0, targetTokens, false)
+}
+
+// CompactBranchToTarget synchronously compacts chatID along leafID (or chat.CurrentLeafID when
+// leafID == 0) until T <= targetTokens (always keeping at least the last complete turn verbatim).
+// When forceAtLeastOne is true, it compacts at least 1 chunk on the first iteration even if the
+// estimated T is already <= targetTokens (e.g. after upstream reported a context overflow).
+func (c *Compactor) CompactBranchToTarget(ctx context.Context, chatID uint64, leafID uint64, targetTokens int, forceAtLeastOne bool) (int, error) {
+	return c.compactLoop(ctx, chatID, leafID, true, targetTokens, forceAtLeastOne)
 }
 
 func (c *Compactor) sysPromptText() string {
@@ -224,7 +232,7 @@ func (c *Compactor) InputBudget(prevMem *model.MemoryVersion) (int, error) {
 	return budget, nil
 }
 
-func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, forceTarget bool, explicitTarget int) (int, error) {
+func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, targetLeafID uint64, forceTarget bool, explicitTarget int, forceAtLeastOne bool) (int, error) {
 	useTotalMode := c.ContextWindow > 0
 	keepTarget, chunkTokens := c.KeepTokens, c.ChunkTokens
 	compactTrigger := keepTarget + chunkTokens
@@ -259,8 +267,12 @@ func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, forceTarget 
 		if ch.CurrentLeafID == nil {
 			return chunks, nil
 		}
+		leafID := *ch.CurrentLeafID
+		if targetLeafID > 0 {
+			leafID = targetLeafID
+		}
 
-		branch, err := c.store.Branch(ctx, *ch.CurrentLeafID)
+		branch, err := c.store.Branch(ctx, leafID)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return chunks, nil
 		}
@@ -305,16 +317,20 @@ func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, forceTarget 
 				AnchorRun:     anchorRun,
 				AnchorUserIdx: anchorUserIdx,
 			})
+			mustCompactOne := forceAtLeastOne && chunks == 0
 			if !forceTarget && chunks == 0 && totalRes.Total <= compactTrigger {
 				return chunks, nil
 			}
-			if (forceTarget || chunks > 0) && totalRes.Total <= stopTarget {
+			if (forceTarget || chunks > 0) && totalRes.Total <= stopTarget && !mustCompactOne {
 				return chunks, nil
 			}
 			if EstimateMessagesTokensWithOptions(raw, c.EstimateOpts) <= 0 {
 				return chunks, nil
 			}
 			desired := totalRes.Total - stopTarget
+			if mustCompactOne && desired <= 0 {
+				desired = 1
+			}
 			if chunkTokens > 0 && desired > chunkTokens {
 				desired = chunkTokens
 			}
@@ -327,12 +343,23 @@ func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, forceTarget 
 			} else if chunkTokens > 0 {
 				estTotal = chunks + EstimateCompactionChunks(totalRes.Total-stopTarget, chunkTokens)
 			}
+			if mustCompactOne && estTotal < 1 {
+				estTotal = 1
+			}
 			end, ok = selectChunkForTargetWithBudget(raw, desired, bgBudget, c.EstimateOpts)
 		} else {
-			if EstimateMessagesTokensWithOptions(raw, c.EstimateOpts) <= compactTrigger {
+			mustCompactOne := forceAtLeastOne && chunks == 0
+			if EstimateMessagesTokensWithOptions(raw, c.EstimateOpts) <= compactTrigger && !mustCompactOne {
 				return chunks, nil
 			}
-			end, ok = SelectChunkWithOptions(raw, chunkTokens, c.EstimateOpts)
+			targetChunk := chunkTokens
+			if mustCompactOne && targetChunk <= 0 {
+				targetChunk = 1
+			}
+			end, ok = SelectChunkWithOptions(raw, targetChunk, c.EstimateOpts)
+			if (!ok || end <= 0) && mustCompactOne {
+				end, ok = selectChunkForTargetWithBudget(raw, 1, 0, c.EstimateOpts)
+			}
 		}
 		if !ok || end <= 0 {
 			return chunks, nil

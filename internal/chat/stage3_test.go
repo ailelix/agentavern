@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -152,5 +153,149 @@ func TestSmallModelPreflightThreeOutcomes(t *testing.T) {
 	}
 	if !sawCompacting || !sawDone {
 		t.Fatalf("med send: sawCompacting=%v sawDone=%v, want both true", sawCompacting, sawDone)
+	}
+}
+
+func TestOnOverflowCompactWhenEstimatedBelowTarget(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	profs, _ := st.ListProfiles(ctx)
+	seedModelOverride(t, st, profs[0].ProviderID, profs[0].ModelID, 200_000, 4_000)
+
+	// Append 2 complete turns; estimated T is tiny (far below keepTarget = 70k).
+	parent := chatObj.CurrentLeafID
+	for i := 0; i < 2; i++ {
+		u := &model.Message{ChatID: chatObj.ID, ParentID: parent, Role: "user", Content: model.LongText("short user"), Status: "committed"}
+		_ = st.AppendMessage(ctx, u)
+		a := &model.Message{ChatID: chatObj.ID, ParentID: &u.ID, Role: "assistant", Content: model.LongText("short reply"), Status: "committed"}
+		_ = st.AppendMessage(ctx, a)
+		parent = &a.ID
+	}
+
+	var mainCalls, compactCalls atomic.Int32
+	svc.SetRunFunc(func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 2)
+		if len(tools) == 0 {
+			compactCalls.Add(1)
+			doc, _ := json.Marshal(memory.Document{Abstract: "overflow-forced-summary"})
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: string(doc)}
+			out <- llm.Event{Kind: llm.EventDone}
+		} else if mainCalls.Add(1) == 1 {
+			out <- llm.Event{Kind: llm.EventError, Err: errors.New("prompt is too long: maximum context length exceeded")}
+		} else {
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Retried reply ok"}
+			out <- llm.Event{Kind: llm.EventDone}
+		}
+		close(out)
+		return out, nil
+	})
+
+	sub, err := svc.Send(ctx, chatObj.ID, "Trigger overflow")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	sawCompacting, sawDone := false, false
+	for ev := range sub.C {
+		if ev.Kind == "compacting" {
+			sawCompacting = true
+		}
+		if ev.Kind == "done" {
+			sawDone = true
+		}
+		if ev.Kind == "error" {
+			t.Fatalf("unexpected error: %v", ev.Err)
+		}
+	}
+	if !sawCompacting || !sawDone {
+		t.Fatalf("sawCompacting=%v sawDone=%v, want both true", sawCompacting, sawDone)
+	}
+	if compactCalls.Load() != 1 {
+		t.Fatalf("compactCalls = %d, want 1", compactCalls.Load())
+	}
+	if mainCalls.Load() != 2 {
+		t.Fatalf("mainCalls = %d, want 2", mainCalls.Load())
+	}
+	chAfter, _ := st.GetChat(ctx, chatObj.ID)
+	mv, err := st.LatestMemoryOnBranch(ctx, *chAfter.CurrentLeafID)
+	if err != nil || mv.Abstract != "overflow-forced-summary" {
+		t.Fatalf("LatestMemoryOnBranch = (%v, %v), want overflow-forced-summary", mv, err)
+	}
+}
+
+func TestRegeneratePreSendCompactionUsesParentBranch(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, charID := setupChatTest(t)
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+	profs, _ := st.ListProfiles(ctx)
+	seedModelOverride(t, st, profs[0].ProviderID, profs[0].ModelID, 25_000, 4_000)
+
+	// History along parent branch: ~20k tokens (exceeds Med available 18.5k).
+	parent := chatObj.CurrentLeafID
+	for i := 0; i < 5; i++ {
+		u := &model.Message{ChatID: chatObj.ID, ParentID: parent, Role: "user", Content: model.LongText(strings.Repeat("问", 2000)), Status: "committed"}
+		_ = st.AppendMessage(ctx, u)
+		a := &model.Message{ChatID: chatObj.ID, ParentID: &u.ID, Role: "assistant", Content: model.LongText(strings.Repeat("答", 2000)), Status: "committed"}
+		_ = st.AppendMessage(ctx, a)
+		parent = &a.ID
+	}
+	lastUser := &model.Message{ChatID: chatObj.ID, ParentID: parent, Role: "user", Content: "Regen prompt", Status: "committed"}
+	_ = st.AppendMessage(ctx, lastUser)
+	// Old swipe being replaced contains a unique sentinel that must NEVER be seen by compaction.
+	oldSwipe := &model.Message{ChatID: chatObj.ID, ParentID: &lastUser.ID, Role: "assistant", Content: model.LongText("OLD_SWIPE_SENTINEL_" + strings.Repeat("旧", 5000)), Status: "committed"}
+	_ = st.AppendMessage(ctx, oldSwipe)
+
+	var sawSentinel atomic.Bool
+	var compactCalls atomic.Int32
+	svc.SetRunFunc(func(_ context.Context, _ *llm.Target, req llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		out := make(chan llm.Event, 2)
+		if len(tools) == 0 {
+			compactCalls.Add(1)
+			for _, m := range req.Messages {
+				for _, p := range m.Parts {
+					if strings.Contains(p.Text, "OLD_SWIPE_SENTINEL_") {
+						sawSentinel.Store(true)
+					}
+				}
+			}
+			doc, _ := json.Marshal(memory.Document{Abstract: "regen-parent-summary"})
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: string(doc)}
+		} else {
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "New swipe reply"}
+		}
+		out <- llm.Event{Kind: llm.EventDone}
+		close(out)
+		return out, nil
+	})
+
+	sub, err := svc.Regenerate(ctx, chatObj.ID)
+	if err != nil {
+		t.Fatalf("Regenerate: %v", err)
+	}
+	sawDone := false
+	for ev := range sub.C {
+		if ev.Kind == "done" {
+			sawDone = true
+		}
+		if ev.Kind == "error" {
+			t.Fatalf("unexpected error on regenerate: %v", ev.Err)
+		}
+	}
+	if !sawDone {
+		t.Fatalf("regenerate did not emit done")
+	}
+	if compactCalls.Load() < 1 {
+		t.Fatalf("expected pre-send compaction during regenerate, got %d calls", compactCalls.Load())
+	}
+	if sawSentinel.Load() {
+		t.Fatalf("compaction during regenerate included the old assistant swipe being replaced")
 	}
 }
