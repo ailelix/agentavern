@@ -704,5 +704,10 @@ export const zhCN: Record<string, string> = {
 	'usage.kind.state_extract': '状态提取',
 	'usage.kind.user_profile': '用户画像',
 	'usage.emptyChat': '当前聊天暂无用量记录',
-	'usage.noContext': '当前分支暂无上下文构成数据'
+	'usage.noContext': '当前分支暂无上下文构成数据',
+	'chat.compactingChunk': '正在整理记忆（第 {chunk} 段）',
+	'panel.previewNeedsCompaction':
+		'当前约 {current} token，此模型可用约 {available}，下次发送前要先整理约 {chunks} 段',
+	'panel.previewTooSmall':
+		'当前固定内容就需要约 {fixed} token，此模型最多能用约 {available}，请换上下文更大的模型'
 };

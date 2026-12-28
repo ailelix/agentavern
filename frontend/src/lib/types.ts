@@ -645,6 +645,16 @@ export interface ChatUsage {
 	review_usage: TokenUsage;
 }
 
+export interface ContextPreview {
+	current_tokens: number;
+	available_tokens: number;
+	fixed_min_tokens: number;
+	context_window: number;
+	status: 'ok' | 'needs_compaction' | 'too_small';
+	estimated_chunks: number;
+	model: string;
+}
+
 export interface ChatMessageSwipe {
 	id: number;
 	content: string;

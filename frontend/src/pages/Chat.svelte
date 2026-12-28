@@ -147,6 +147,7 @@
 	let streamScratches = $state<string[]>([]);
 	let streamTools = $state<string[]>([]);
 	let activityTool = $state<string | null>(null);
+	let compactingChunk = $state<number | null>(null);
 	let completedToolSteps = $state(0);
 	let streamError = $state('');
 	let polishDraftText = $state('');
@@ -968,6 +969,7 @@
 		streamScratches = [];
 		streamTools = [];
 		activityTool = null;
+		compactingChunk = null;
 		completedToolSteps = 0;
 		streamError = '';
 		polishDraftText = '';
@@ -1291,6 +1293,7 @@
 				await consumeChatSSE(source, signal, {
 					onDelta: (step, txt) => {
 						activityTool = null;
+						compactingChunk = null;
 						if (!stepOrder.includes(step)) {
 							stepOrder = [...stepOrder, step];
 						}
@@ -1312,6 +1315,7 @@
 					},
 					onToolCall: (_step, name, summary) => {
 						activityTool = name;
+						compactingChunk = null;
 						if (streamMode === 'polish' && isDraftTool(name)) return;
 						streamTools = [...streamTools, formatToolEventLine(name, summary)];
 					},
@@ -1320,6 +1324,9 @@
 					},
 					onDraftEdit: (oldStr, newStr) => {
 						editPlayer.enqueue(oldStr, newStr);
+					},
+					onCompacting: (chunk) => {
+						compactingChunk = chunk;
 					},
 					onDone: async (saved) => {
 						doneProcessing = true;
@@ -1706,7 +1713,11 @@
 						bind:value={inputText}
 						bind:menuButton={menuAnchorEl}
 						{generating}
-						activity={resuming ? t('chat.resumingGeneration') : activityLabel(activityTool)}
+						activity={compactingChunk !== null
+							? t('chat.compactingChunk', { chunk: compactingChunk })
+							: resuming
+								? t('chat.resumingGeneration')
+								: activityLabel(activityTool)}
 						{noProfile}
 						onsend={handleSend}
 						oninput={(text) => {
