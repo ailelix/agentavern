@@ -126,6 +126,157 @@ func SelectChunkWithOptions(raw []model.Message, chunkTokens int, opts EstimateO
 	return 0, false
 }
 
+// EstimateCompactionChunks estimates how many sequential compaction chunks are needed
+// to trim excessTokens given per-chunk token budget.
+func EstimateCompactionChunks(excessTokens, chunkBudget int) int {
+	if excessTokens <= 0 {
+		return 0
+	}
+	if chunkBudget <= 0 {
+		return 1
+	}
+	return (excessTokens + chunkBudget - 1) / chunkBudget
+}
+
+// SplitTextForBudget splits s into UTF-8 safe slices each estimating at most budgetTokens tokens
+// (when possible), preferring paragraph (\n\n), line (\n), and whitespace boundaries.
+func SplitTextForBudget(s string, budgetTokens int) []string {
+	if s == "" {
+		return nil
+	}
+	if budgetTokens <= 0 || EstimateTokens(s) <= budgetTokens {
+		return []string{s}
+	}
+
+	var out []string
+	rest := s
+	for len(rest) > 0 {
+		if EstimateTokens(rest) <= budgetTokens {
+			out = append(out, rest)
+			break
+		}
+		// Binary search the longest UTF-8 byte prefix whose EstimateTokens <= budgetTokens.
+		runes := []rune(rest)
+		lo, hi := 1, len(runes)
+		best := 1
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			if EstimateTokens(string(runes[:mid])) <= budgetTokens {
+				best = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+
+		// Prefer natural boundaries in the second half of the fitting slice so chunks stay balanced.
+		minCut := best / 2
+		if minCut < 1 {
+			minCut = 1
+		}
+		cut := best
+		prefix := string(runes[:best])
+		if idx := lastBoundaryRuneIndex(prefix, "\n\n", minCut); idx > 0 {
+			cut = idx
+		} else if idx := lastBoundaryRuneIndex(prefix, "\n", minCut); idx > 0 {
+			cut = idx
+		} else if idx := lastBoundaryRuneIndex(prefix, " ", minCut); idx > 0 {
+			cut = idx
+		}
+
+		part := string(runes[:cut])
+		if part != "" {
+			out = append(out, part)
+		}
+		rest = string(runes[cut:])
+		if len(rest) > 0 && (cut == best) {
+			// Ensure strict progress even for tiny budgets.
+			if len(part) == 0 {
+				out = append(out, string(runes[0]))
+				rest = string(runes[1:])
+			}
+		}
+	}
+	return out
+}
+
+func lastBoundaryRuneIndex(s, sep string, minRune int) int {
+	byteIdx := len(s)
+	for byteIdx > 0 {
+		pos := lastIndexString(s[:byteIdx], sep)
+		if pos < 0 {
+			return -1
+		}
+		endByte := pos + len(sep)
+		rCount := 0
+		for range s[:endByte] {
+			rCount++
+		}
+		if rCount >= minRune {
+			return rCount
+		}
+		return -1
+	}
+	return -1
+}
+
+func lastIndexString(s, sep string) int {
+	if len(sep) == 0 || len(sep) > len(s) {
+		return -1
+	}
+	for i := len(s) - len(sep); i >= 0; i-- {
+		if s[i:i+len(sep)] == sep {
+			return i
+		}
+	}
+	return -1
+}
+
+// selectChunkForTargetWithBudget chooses a prefix ending on an assistant message while leaving
+// at least one complete turn verbatim. When bgBudget > 0, it avoids exceeding bgBudget when
+// possible; if even the first compactable turn exceeds bgBudget, it returns that single turn so
+// oversized messages inside it can be split and folded sequentially (E.4).
+func selectChunkForTargetWithBudget(raw []model.Message, desiredTokens, bgBudget int, opts EstimateOptions) (end int, ok bool) {
+	if desiredTokens <= 0 || len(raw) == 0 {
+		return 0, false
+	}
+	effectiveTarget := desiredTokens
+	if bgBudget > 0 && effectiveTarget > bgBudget {
+		effectiveTarget = bgBudget
+	}
+	acc := 0
+	lastFitEnd := 0
+	firstValidEnd := 0
+	for i, m := range raw {
+		acc += EstimateMessageTokensWithOptions(m, opts)
+		if m.Role == "assistant" {
+			candidateEnd := i + 1
+			if hasCompleteTurn(raw[candidateEnd:]) {
+				if firstValidEnd == 0 {
+					firstValidEnd = candidateEnd
+				}
+				if bgBudget > 0 && acc > bgBudget {
+					if lastFitEnd > 0 {
+						return lastFitEnd, true
+					}
+					return firstValidEnd, true
+				}
+				lastFitEnd = candidateEnd
+				if acc >= effectiveTarget {
+					return candidateEnd, true
+				}
+			}
+		}
+	}
+	if lastFitEnd > 0 {
+		return lastFitEnd, true
+	}
+	if firstValidEnd > 0 {
+		return firstValidEnd, true
+	}
+	return 0, false
+}
+
 // selectChunkForTarget chooses a prefix ending on an assistant message that reaches desiredTokens
 // while leaving at least one complete turn verbatim. If the entire compactable prefix is smaller
 // than desiredTokens (e.g. when fixed tokens exceed the keep line), it returns the largest valid

@@ -211,6 +211,7 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.POST("/chats/:id/generate", s.generateChatText)
 	api.GET("/chats/:id/compat-bootstrap", s.getCompatBootstrap)
 	api.GET("/chats/:id/memory", s.getChatMemory)
+	api.GET("/chats/:id/context-preview", s.getChatContextPreview)
 	api.GET("/chats/:id/usage", s.getChatUsage)
 	api.GET("/chats/:id/lorebooks", s.getChatLorebooks)
 	api.PUT("/chats/:id/lorebooks", s.putChatLorebooks)

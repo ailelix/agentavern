@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"math"
@@ -99,65 +100,146 @@ func TestTurnRecordsFirstPromptTokensMemoryIDAndCostSource(t *testing.T) {
 	}
 }
 
-func TestTurnTruncationIgnoresSignaturesOnOpenRouter(t *testing.T) {
+func TestTurnDoesNotSilentlyDropHistory(t *testing.T) {
 	ctx := context.Background()
-	st, _, ch, lore, chat, _ := setupTurnTest(t)
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
 
-	hugeSig := strings.Repeat("Z", 8000) // ~2000 tokens if counted
-	te, _ := json.Marshal(llm.ToolEvents{
-		Steps: []llm.ToolStep{{
-			Calls:   []llm.ToolCall{{ID: "c1", Name: "state_patch", Input: json.RawMessage(`{}`), ThoughtSignature: hugeSig}},
-			Results: []llm.ToolResult{{CallID: "c1", Name: "state_patch", Output: "ok"}},
-		}},
-	})
-	u1 := &model.Message{ChatID: chat.ID, Role: "user", Content: "Turn 1 marker", Status: "committed"}
+	u1 := &model.Message{ChatID: chat.ID, Role: "user", Content: "Turn 1 preserved marker", Status: "committed"}
 	_ = st.AppendMessage(ctx, u1)
-	a1 := &model.Message{ChatID: chat.ID, ParentID: &u1.ID, Role: "assistant", Content: "Reply 1", ToolEvents: model.LongText(te), Status: "committed"}
+	a1 := &model.Message{ChatID: chat.ID, ParentID: &u1.ID, Role: "assistant", Content: model.LongText(strings.Repeat("字", 800)), Status: "committed"}
 	_ = st.AppendMessage(ctx, a1)
 	u2 := &model.Message{ChatID: chat.ID, ParentID: &a1.ID, Role: "user", Content: "Turn 2", Status: "committed"}
 	_ = st.AppendMessage(ctx, u2)
 	branch, _ := st.Branch(ctx, u2.ID)
 
-	capture := func(target *llm.Target) bool {
-		var sawTurn1 bool
-		fakeRun := func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
-			for _, m := range req.Messages {
-				for _, p := range m.Parts {
-					if strings.Contains(p.Text, "Turn 1 marker") {
-						sawTurn1 = true
-					}
+	var sawTurn1 bool
+	fakeRun := func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		for _, m := range req.Messages {
+			for _, p := range m.Parts {
+				if strings.Contains(p.Text, "Turn 1 preserved marker") {
+					sawTurn1 = true
 				}
 			}
-			out := make(chan llm.Event, 2)
-			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "ok"}
-			out <- llm.Event{Kind: llm.EventDone}
+		}
+		out := make(chan llm.Event, 2)
+		out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "ok"}
+		out <- llm.Event{Kind: llm.EventDone}
+		close(out)
+		return out, nil
+	}
+	RunTurn(ctx, TurnInput{
+		Store:            st,
+		Log:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:            fakeRun,
+		Chat:             chat,
+		Character:        ch,
+		Lore:             lore,
+		Branch:           branch,
+		Target:           conn,
+		Model:            conn.Model,
+		ParentMsgID:      u2.ID,
+		MaxContextTokens: 100, // intentionally tiny; silent truncation must NOT happen
+	}, func(Event) {})
+
+	if !sawTurn1 {
+		t.Fatalf("RunTurn silently dropped Turn 1 despite ADR-0003")
+	}
+}
+
+func TestTurnOverflowCompactsAndRetriesOnce(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	u1 := &model.Message{ChatID: chat.ID, Role: "user", Content: "Old message", Status: "committed"}
+	_ = st.AppendMessage(ctx, u1)
+	a1 := &model.Message{ChatID: chat.ID, ParentID: &u1.ID, Role: "assistant", Content: "Old reply", Status: "committed"}
+	_ = st.AppendMessage(ctx, a1)
+	u2 := &model.Message{ChatID: chat.ID, ParentID: &a1.ID, Role: "user", Content: "New message", Status: "committed"}
+	_ = st.AppendMessage(ctx, u2)
+	branch, _ := st.Branch(ctx, u2.ID)
+
+	// Case 1: overflow once -> compact -> retry succeeds.
+	var calls, compacts int
+	var events []Event
+	fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		calls++
+		out := make(chan llm.Event, 2)
+		if calls == 1 {
+			out <- llm.Event{Kind: llm.EventError, Err: errors.New("context_length_exceeded")}
 			close(out)
 			return out, nil
 		}
-		RunTurn(ctx, TurnInput{
-			Store:            st,
-			Log:              slog.New(slog.NewTextHandler(io.Discard, nil)),
-			RunFn:            fakeRun,
-			Chat:             chat,
-			Character:        ch,
-			Lore:             lore,
-			Branch:           branch,
-			Target:           target,
-			Model:            target.Model,
-			ParentMsgID:      u2.ID,
-			MaxContextTokens: 1200, // fits without signature, overflows WITH signature
-		}, func(Event) {})
-		return sawTurn1
+		out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "Recovered reply"}
+		out <- llm.Event{Kind: llm.EventDone}
+		close(out)
+		return out, nil
+	}
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       fakeRun,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      branch,
+		Target:      conn,
+		Model:       conn.Model,
+		ParentMsgID: u2.ID,
+		OnOverflowCompact: func(_ context.Context, emit func(Event)) (*model.MemoryVersion, []model.Message, bool, error) {
+			compacts++
+			emit(Event{Kind: "compacting", Step: 1, Total: 1})
+			return &model.MemoryVersion{ID: 99, AnchorMessageID: a1.ID, Abstract: "compact"}, branch[2:], true, nil
+		},
+	}, func(ev Event) { events = append(events, ev) })
+
+	if calls != 2 || compacts != 1 {
+		t.Fatalf("expected calls=2 compacts=1, got calls=%d compacts=%d", calls, compacts)
+	}
+	sawDone, sawCompact := false, false
+	for _, ev := range events {
+		if ev.Kind == "done" {
+			sawDone = true
+		}
+		if ev.Kind == "compacting" && ev.Step == 1 {
+			sawCompact = true
+		}
+	}
+	if !sawDone || !sawCompact {
+		t.Fatalf("sawDone=%v sawCompact=%v, want both true", sawDone, sawCompact)
 	}
 
-	orTarget := &llm.Target{Source: model.SourceOpenRouter, Model: "google/gemini-2.5-pro"}
-	gemTarget := &llm.Target{Source: model.SourceCustomGemini, Model: "gemini-2.5-pro"}
-
-	if !capture(orTarget) {
-		t.Fatalf("OpenRouter path dropped Turn 1 because of unsent thought_signature")
+	// Case 2: retry still overflows -> must NOT loop past 2 attempts.
+	calls, compacts = 0, 0
+	var sawErr bool
+	alwaysOverflow := func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		calls++
+		out := make(chan llm.Event, 1)
+		out <- llm.Event{Kind: llm.EventError, Err: errors.New("maximum context length exceeded")}
+		close(out)
+		return out, nil
 	}
-	if capture(gemTarget) {
-		t.Fatalf("native Google path should count sent thought_signature and truncate Turn 1")
+	RunTurn(ctx, TurnInput{
+		Store:       st,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RunFn:       alwaysOverflow,
+		Chat:        chat,
+		Character:   ch,
+		Lore:        lore,
+		Branch:      branch,
+		Target:      conn,
+		Model:       conn.Model,
+		ParentMsgID: u2.ID,
+		OnOverflowCompact: func(_ context.Context, _ func(Event)) (*model.MemoryVersion, []model.Message, bool, error) {
+			compacts++
+			return &model.MemoryVersion{ID: 100, AnchorMessageID: a1.ID, Abstract: "compact2"}, branch[2:], true, nil
+		},
+	}, func(ev Event) {
+		if ev.Kind == "error" {
+			sawErr = true
+		}
+	})
+	if calls != 2 || compacts != 1 || !sawErr {
+		t.Fatalf("double overflow: calls=%d compacts=%d sawErr=%v, want 2/1/true", calls, compacts, sawErr)
 	}
 }
 

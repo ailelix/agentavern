@@ -56,8 +56,9 @@ var (
 
 // Event is emitted on the channel returned by Send, Regenerate, and Polish.
 type Event struct {
-	Kind    string // "delta" | "reasoning" | "scratch" | "tool_call" | "tool_result" | "draft_edit" | "done" | "error"
+	Kind    string // "delta" | "reasoning" | "scratch" | "tool_call" | "tool_result" | "draft_edit" | "compacting" | "done" | "error"
 	Step    int
+	Total   int
 	Text    string
 	Name    string
 	Summary string
@@ -160,6 +161,8 @@ func (s *Service) ScheduleCompaction(chatID uint64) {
 			}
 			if err == nil && bg != nil {
 				compactor.Target = bg.Target
+				compactor.CompactorContextWindow = bg.contextTokens()
+				compactor.CompactorMaxOutputTokens = bg.maxOutputTokens()
 				var bgPresetID *uint64
 				if bg.Profile != nil {
 					bgPresetID = bg.Profile.PresetID
@@ -992,12 +995,15 @@ type turnContext struct {
 	regexes            []model.RegexScript
 	target             *llm.Target
 	bgTarget           *llm.Target
+	bgContextWindow    int
+	bgMaxOutputTokens  int
 	bgPresetID         *uint64
 	profileID          *uint64
 	profileName        string
 	macros             prompt.Macros
 	maxSteps           int
 	maxContextTokens   int
+	maxOutputTokens    int
 	reviewEnabled      bool
 	extractorEnabled   bool
 	stateSchema        *state.Schema
@@ -1135,12 +1141,15 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		regexes:            allRegex,
 		target:             mainProf.Target,
 		bgTarget:           bgProf.Target,
+		bgContextWindow:    bgProf.contextTokens(),
+		bgMaxOutputTokens:  bgProf.maxOutputTokens(),
 		bgPresetID:         bgPresetID,
 		profileID:          profID,
 		profileName:        profName,
 		macros:             prompt.Macros{Char: char.Name, User: userName},
 		maxSteps:           maxSteps,
 		maxContextTokens:   maxContextTokens,
+		maxOutputTokens:    mainProf.maxOutputTokens(),
 		reviewEnabled:      mainProf.Profile.ReviewEnabled,
 		extractorEnabled:   mainProf.Profile.StateExtractorEnabled,
 		stateSchema:        stateSchema,
@@ -1289,12 +1298,6 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 		return nil, fmt.Errorf("load branch: %w", err)
 	}
 
-	activeMem, err := s.loadActiveMemory(ctx, parentMsgID)
-	if err != nil {
-		return nil, err
-	}
-	rawWindow := memory.RawWindow(branch, activeMem)
-
 	ws, err := s.loadWorkingState(ctx, tc.char.ID, tc.stateSchema, branch)
 	if err != nil {
 		return nil, err
@@ -1316,8 +1319,117 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 	stateView := agent.FormatStatePromptWithRules(ws, stateRules)
 
 	webTools := s.activeWebTools(ctx)
+	hasState := ws != nil && ws.HasState()
+	ratios := memory.LoadRatios(ctx, s.store)
+	available := memory.AvailableTokens(tc.maxContextTokens, tc.maxOutputTokens)
+	estOpts := memory.EstimateOptions{
+		IncludeThoughtSignature: llm.SendsThoughtSignature(tc.target),
+	}
+	// Use nil renderFn/ptRT here so sizing never double-executes EJS/PT variable side effects.
+	baseFixed := s.estimateBaseFixedTokens(
+		ctx, tc.chat, tc.char, tc.persona, tc.preset, tc.lore, tc.lorebooks, tc.regexes, tc.skills,
+		stateView, hasState, tc.userProfile, tc.target.Model, branch, s.resolveBuildFunc(), nil, nil, tc.scriptInjects,
+	)
+	fixedFor := func(mem *model.MemoryVersion) int {
+		return baseFixed + memory.EstimateTokens(memory.Format(mem))
+	}
+	fixedForCtx := func(_ context.Context, _ []model.Message, mem *model.MemoryVersion) int {
+		return fixedFor(mem)
+	}
+
+	selectActive := func(curCtx context.Context, curBranch []model.Message) (memory.SelectVersionResult, float64, error) {
+		committed, cErr := s.store.ListCommittedMemoriesOnBranch(curCtx, curBranch)
+		if cErr != nil {
+			return memory.SelectVersionResult{}, 1.0, fmt.Errorf("list committed memories: %w", cErr)
+		}
+		anchorRun, anchorUserIdx, _ := s.store.LatestTurnRunOnBranch(curCtx, tc.chat.ID, curBranch)
+		cal := s.calibrationForModel(curCtx, tc.chat.ID, tc.target.Model)
+		sel := memory.SelectMemoryVersion(memory.SelectVersionInput{
+			Branch:         curBranch,
+			Committed:      committed,
+			Model:          tc.target.Model,
+			ContextWindow:  tc.maxContextTokens,
+			Ratios:         ratios,
+			Calibration:    cal,
+			EstimateOpts:   estOpts,
+			AnchorRun:      anchorRun,
+			AnchorUserIdx:  anchorUserIdx,
+			FixedTokensFor: fixedFor,
+		})
+		return sel, cal, nil
+	}
+
+	runSyncCompaction := func(compCtx context.Context, targetTokens int, onChunk func(chunk, estTotal int)) (int, error) {
+		runFn := s.resolveRunFunc()
+		compPrompt, _ := s.store.BackgroundPrompts(compCtx, tc.bgPresetID)
+		bgTarget := tc.bgTarget
+		if bgTarget == nil {
+			bgTarget = tc.target
+		}
+		compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
+		compactor.SetContextWindow(tc.maxContextTokens, ratios)
+		compactor.CompactorContextWindow = tc.bgContextWindow
+		compactor.CompactorMaxOutputTokens = tc.bgMaxOutputTokens
+		compactor.ChatModel = tc.target.Model
+		compactor.EstimateOpts = estOpts
+		compactor.FixedTokensFn = fixedForCtx
+		compactor.Target = bgTarget
+		compactor.SystemPrompt = compPrompt
+		compactor.OnCommitted = s.onCompactionCommitted
+		compactor.OnChunkStart = onChunk
+		return compactor.CompactToTarget(compCtx, tc.chat.ID, targetTokens)
+	}
 
 	sub := live.run(s, mu, cancel, func(out chan<- Event) {
+		sel, cal, sErr := selectActive(ctx, branch)
+		if sErr != nil {
+			out <- Event{Kind: "error", Err: sErr}
+			return
+		}
+		activeMem := sel.Memory
+
+		// Section E: pre-send check. If T <= U, send immediately without waiting for background compaction.
+		if sel.Total.Total > available {
+			curMemTok := memory.EstimateTokens(memory.Format(activeMem))
+			memMinTok := max(curMemTok, minMemoryReserveForPreflight)
+			fixedMin := memory.ScaleTokens(baseFixed+memMinTok, cal)
+			lastTurnTok := memory.ScaleTokens(minUncompactableTurnTokens(branch, estOpts), cal)
+			if fixedMin+lastTurnTok > available {
+				out <- Event{Kind: "error", Err: unfittableFixedError(fixedMin, available)}
+				return
+			}
+
+			targetTokens := min(sel.KeepTarget, available)
+			if _, compErr := runSyncCompaction(ctx, targetTokens, func(chunk, estTotal int) {
+				forwardAgentEvent(ctx, out, agent.Event{Kind: "compacting", Step: chunk, Total: estTotal})
+			}); compErr != nil {
+				out <- Event{Kind: "error", Err: compErr}
+				return
+			}
+
+			reloadedBranch, bErr := s.store.Branch(ctx, parentMsgID)
+			if bErr != nil {
+				out <- Event{Kind: "error", Err: fmt.Errorf("reload branch after compaction: %w", bErr)}
+				return
+			}
+			branch = reloadedBranch
+			sel, cal, sErr = selectActive(ctx, branch)
+			if sErr != nil {
+				out <- Event{Kind: "error", Err: sErr}
+				return
+			}
+			activeMem = sel.Memory
+			if sel.Total.Total > available {
+				curMemTok = memory.EstimateTokens(memory.Format(activeMem))
+				memMinTok = max(curMemTok, minMemoryReserveForPreflight)
+				fixedMin = memory.ScaleTokens(baseFixed+memMinTok, cal)
+				out <- Event{Kind: "error", Err: unfittableFixedError(fixedMin, available)}
+				return
+			}
+		}
+
+		rawWindow := memory.RawWindow(branch, activeMem)
+
 		agent.RunTurn(ctx, agent.TurnInput{
 			Store:            s.store,
 			Log:              s.log,
@@ -1351,6 +1463,27 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 			ChatVars:         chatVars,
 			ScriptInjects:    tc.scriptInjects,
 			Skills:           tc.skills,
+			OnOverflowCompact: func(ovCtx context.Context, emit func(agent.Event)) (*model.MemoryVersion, []model.Message, bool, error) {
+				targetTokens := min(sel.KeepTarget, available)
+				chunks, compErr := runSyncCompaction(ovCtx, targetTokens, func(chunk, estTotal int) {
+					emit(agent.Event{Kind: "compacting", Step: chunk, Total: estTotal})
+				})
+				if compErr != nil {
+					return nil, nil, false, compErr
+				}
+				if chunks == 0 {
+					return activeMem, rawWindow, false, nil
+				}
+				nextBranch, bErr := s.store.Branch(ovCtx, parentMsgID)
+				if bErr != nil {
+					return nil, nil, false, bErr
+				}
+				nextMem, mErr := s.loadActiveMemory(ovCtx, parentMsgID)
+				if mErr != nil {
+					return nil, nil, false, mErr
+				}
+				return nextMem, memory.RawWindow(nextBranch, nextMem), true, nil
+			},
 			OnCommitted: func(c agent.TurnCommit) {
 				metaCtx, cancelMeta := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 				defer cancelMeta()
@@ -1454,9 +1587,12 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 					s.jobs.SubmitInLane(tc.chat.ID, jobs.LaneCompaction, jobName, func(jobCtx context.Context) error {
 						compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
 						compactor.SetContextWindow(tc.maxContextTokens, memory.LoadRatios(jobCtx, s.store))
+						compactor.CompactorContextWindow = tc.bgContextWindow
+						compactor.CompactorMaxOutputTokens = tc.bgMaxOutputTokens
 						compactor.ChatModel = chatModel
 						compactor.EstimateOpts = estOpts
 						compactor.FixedTokens = fixedTokens
+						compactor.FixedTokensFn = fixedForCtx
 						compactor.Target = bgTarget
 						compactor.SystemPrompt = compPrompt
 						compactor.OnCommitted = s.onCompactionCommitted
@@ -1832,6 +1968,7 @@ func forwardAgentEvent(ctx context.Context, out chan<- Event, ev agent.Event) {
 	ce := Event{
 		Kind:    ev.Kind,
 		Step:    ev.Step,
+		Total:   ev.Total,
 		Text:    ev.Text,
 		Name:    ev.Name,
 		Summary: ev.Summary,

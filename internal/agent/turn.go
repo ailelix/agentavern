@@ -40,8 +40,9 @@ type BuildFunc func(in prompt.Input) (prompt.Built, error)
 
 // Event represents a streaming update emitted by RunTurn and RunPolish.
 type Event struct {
-	Kind    string // "delta" | "reasoning" | "scratch" | "tool_call" | "tool_result" | "draft_edit" | "done" | "error"
+	Kind    string // "delta" | "reasoning" | "scratch" | "tool_call" | "tool_result" | "draft_edit" | "compacting" | "done" | "error"
 	Step    int
+	Total   int
 	Text    string
 	Name    string
 	Summary string
@@ -65,40 +66,61 @@ type TurnCommit struct {
 
 // TurnInput supplies all context required to execute one Agent narrative turn.
 type TurnInput struct {
-	Store            *store.Store
-	Log              *slog.Logger
-	RunFn            RunFunc
-	BuildFn          BuildFunc
-	Chat             *model.Chat
-	Character        *model.Character
-	Persona          *model.Persona
-	Preset           []model.PresetEntry
-	Lore             []model.LoreEntry
-	Lorebooks        map[uint64]string
-	Regex            []model.RegexScript
-	Branch           []model.Message // full branch from root to parent (used for history_* tools)
-	PromptBranch     []model.Message // raw window slice for ③ context; defaults to Branch when nil
-	Memory           *model.MemoryVersion
-	UserProfile      string
-	Target           *llm.Target
-	ParentMsgID      uint64
-	MaxSteps         int
-	MaxContextTokens int
-	ReviewEnabled    bool
-	Macros           prompt.Macros
-	ProfileID        *uint64
-	ProfileName      string
-	Model            string
-	State            *WorkingState
-	StateView        string
-	Web              WebTools
-	Render           func(tpl string) (string, error)
-	Renderer         *ejs.Renderer
-	ChatVars         map[string]any
-	ScriptInjects    []prompt.ScriptInject
-	Skills           []model.Skill
-	OnCommitted      func(TurnCommit)
+	Store             *store.Store
+	Log               *slog.Logger
+	RunFn             RunFunc
+	BuildFn           BuildFunc
+	Chat              *model.Chat
+	Character         *model.Character
+	Persona           *model.Persona
+	Preset            []model.PresetEntry
+	Lore              []model.LoreEntry
+	Lorebooks         map[uint64]string
+	Regex             []model.RegexScript
+	Branch            []model.Message // full branch from root to parent (used for history_* tools)
+	PromptBranch      []model.Message // raw window slice for ③ context; defaults to Branch when nil
+	Memory            *model.MemoryVersion
+	UserProfile       string
+	Target            *llm.Target
+	ParentMsgID       uint64
+	MaxSteps          int
+	MaxContextTokens  int
+	ReviewEnabled     bool
+	Macros            prompt.Macros
+	ProfileID         *uint64
+	ProfileName       string
+	Model             string
+	State             *WorkingState
+	StateView         string
+	Web               WebTools
+	Render            func(tpl string) (string, error)
+	Renderer          *ejs.Renderer
+	ChatVars          map[string]any
+	ScriptInjects     []prompt.ScriptInject
+	Skills            []model.Skill
+	OnCommitted       func(TurnCommit)
+	OnOverflowCompact func(ctx context.Context, emit func(Event)) (*model.MemoryVersion, []model.Message, bool, error)
 }
+
+// EstimateTurnToolsTokens estimates the token size of the unified tool list declared for a main turn.
+func EstimateTurnToolsTokens(hasState bool, hasWeb bool) int {
+	var ws *WorkingState
+	if hasState {
+		ws = &WorkingState{Schema: state.Schema{Root: &state.Node{Type: "object"}}}
+	}
+	var web WebTools
+	if hasWeb {
+		web = dummyWebTools{}
+	}
+	tb := &Toolbox{State: ws, Web: web, Phase: PhaseMain}
+	return memory.EstimateToolsTokens(tb.Tools())
+}
+
+type dummyWebTools struct{}
+
+func (dummyWebTools) WikiSearch(context.Context, string) (string, error)    { return "", nil }
+func (dummyWebTools) WebSearch(context.Context, string) (string, error)     { return "", nil }
+func (dummyWebTools) WebFetch(context.Context, string, int) (string, error) { return "", nil }
 
 type callSummary struct {
 	Name    string `json:"name"`
@@ -248,59 +270,8 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		return
 	}
 
-	estOpts := memory.EstimateOptions{
-		IncludeThoughtSignature: llm.SendsThoughtSignature(in.Target),
-	}
 	effectiveWindow := rawWindow
-	if in.MaxContextTokens > 0 {
-		fixedTokens := memory.EstimateTokens(built.Prefix) +
-			memory.EstimateTokens(in.UserProfile) +
-			memory.EstimateTokens(memory.Format(in.Memory)) +
-			memory.EstimateTokens(built.Tail)
-		if fixedTokens+memory.EstimateMessagesTokensWithOptions(rawWindow, estOpts) > in.MaxContextTokens {
-			dropped := 0
-			trimmed := slices.Clone(rawWindow)
-			for fixedTokens+memory.EstimateMessagesTokensWithOptions(trimmed, estOpts) > in.MaxContextTokens {
-				next, ok := dropOldestTurn(trimmed)
-				if !ok {
-					break
-				}
-				trimmed = next
-				dropped++
-			}
-			if dropped > 0 {
-				log.Warn("raw window truncated due to max_context_tokens overflow",
-					"chat_id", in.Chat.ID,
-					"dropped_turns", dropped,
-					"max_context_tokens", in.MaxContextTokens,
-					"remaining_messages", len(trimmed),
-				)
-				built, err = buildFn(prompt.Input{
-					Character:     in.Character,
-					Persona:       in.Persona,
-					Preset:        in.Preset,
-					Lore:          in.Lore,
-					Lorebooks:     in.Lorebooks,
-					Regex:         in.Regex,
-					Branch:        makeBuildBranch(trimmed),
-					Memory:        in.Memory,
-					UserProfile:   in.UserProfile,
-					StateView:     stateView,
-					Model:         in.Model,
-					Render:        renderFn,
-					Renderer:      in.Renderer,
-					PT:            ptRT,
-					ScriptInjects: in.ScriptInjects,
-					Skills:        in.Skills,
-				})
-				if err != nil {
-					emit(Event{Kind: "error", Err: fmt.Errorf("rebuild truncated prompt: %w", err)})
-					return
-				}
-				effectiveWindow = trimmed
-			}
-		}
-	}
+	activeMem := in.Memory
 
 	run := &model.AgentRun{
 		ChatID:      in.Chat.ID,
@@ -339,15 +310,10 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		stepSummaries = append(stepSummaries, *kwSummary)
 	}
 
-	// Step 2: Main Agent loop.
-	rec := newMetricsRecorder(time.Now)
-	evCh, err := runFn(streamCtx, in.Target, built.Request, tools, maxSteps, "auto")
-	if err != nil {
-		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, "", err, emit)
-		return
-	}
-
+	// Step 2: Main Agent loop (with single context-overflow compact-and-retry per section C).
 	var (
+		rec               *metricsRecorder
+		res               consumeResult
 		totalUsage        model.TokenUsage
 		draftUsage        model.TokenUsage
 		reviewUsage       model.TokenUsage
@@ -361,17 +327,68 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		draft             string
 		draftStep         int
 		lastStepHadTools  bool
+		retriedOverflow   bool
 	)
 
-	res, err := consumeLoopEvents(evCh, emit, consumeOpts{
-		forwardText: true,
-		forwardTool: true,
-		lore:        loreNames,
-		onEvent:     rec.onEvent,
-	})
-	if err != nil {
-		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, res.summaries...), res.reasoning, err, emit)
-		return
+	for {
+		rec = newMetricsRecorder(time.Now)
+		evCh, startErr := runFn(streamCtx, in.Target, built.Request, tools, maxSteps, "auto")
+		var loopErr error
+		if startErr != nil {
+			loopErr = startErr
+		} else {
+			res, loopErr = consumeLoopEvents(evCh, emit, consumeOpts{
+				forwardText: true,
+				forwardTool: true,
+				lore:        loreNames,
+				onEvent:     rec.onEvent,
+			})
+		}
+		if loopErr != nil {
+			// If the upstream rejected the initial prompt as overflowing context, compact once and retry.
+			if !retriedOverflow && in.OnOverflowCompact != nil && ctx.Err() == nil && llm.IsContextOverflowError(loopErr) {
+				retriedOverflow = true
+				log.Warn("upstream context overflow; compacting once and retrying", "chat_id", in.Chat.ID, "err", loopErr)
+				newMem, newWindow, progressed, compErr := in.OnOverflowCompact(streamCtx, emit)
+				if compErr == nil && progressed {
+					activeMem = newMem
+					if newWindow != nil {
+						effectiveWindow = newWindow
+					}
+					rebuilt, bErr := buildFn(prompt.Input{
+						Character:     in.Character,
+						Persona:       in.Persona,
+						Preset:        in.Preset,
+						Lore:          in.Lore,
+						Lorebooks:     in.Lorebooks,
+						Regex:         in.Regex,
+						Branch:        makeBuildBranch(effectiveWindow),
+						Memory:        activeMem,
+						UserProfile:   in.UserProfile,
+						StateView:     stateView,
+						Model:         in.Model,
+						Render:        renderFn,
+						Renderer:      in.Renderer,
+						PT:            ptRT,
+						ScriptInjects: in.ScriptInjects,
+						Skills:        in.Skills,
+					})
+					if bErr != nil {
+						finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, res.summaries...), res.reasoning, fmt.Errorf("rebuild prompt after overflow compaction: %w", bErr), emit)
+						return
+					}
+					built = rebuilt
+					tb.InContext = collectInContextLoreIDs(effectiveWindow, kwStep, in.Lore, ptRT, renderFn)
+					continue
+				}
+				if compErr != nil {
+					loopErr = compErr
+				}
+			}
+			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, res.summaries...), res.reasoning, loopErr, emit)
+			return
+		}
+		break
 	}
 	runCalls++
 	totalUsage = addUsage(totalUsage, res.usage)
@@ -558,8 +575,8 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		metrics.CostUSD = costUSD
 	}
 	var memVerID *uint64
-	if in.Memory != nil && in.Memory.ID > 0 {
-		id := in.Memory.ID
+	if activeMem != nil && activeMem.ID > 0 {
+		id := activeMem.ID
 		memVerID = &id
 	}
 	breakdownJSON := buildContextBreakdownJSON(built.Sections, tools, loopTranscript, draftUsage, stepSummaries, reviewUsage)
@@ -602,7 +619,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		if ptRT != nil {
 			sticky = ptRT.NextStickyInjects()
 		}
-		fixedTokens := memory.EstimateFixedTokens(tools, built.Prefix, in.UserProfile, in.Memory, built.Tail)
+		fixedTokens := memory.EstimateFixedTokens(tools, built.Prefix, in.UserProfile, activeMem, built.Tail)
 		in.OnCommitted(TurnCommit{
 			AssistantMsg:     assistantMsg,
 			UserText:         userText,
@@ -947,23 +964,6 @@ func shortError(err error, secrets []string) string {
 		msg = msg[:200]
 	}
 	return fmt.Sprintf("%T: %s", err, msg)
-}
-
-func dropOldestTurn(w []model.Message) ([]model.Message, bool) {
-	if len(w) <= 1 {
-		return w, false
-	}
-	if w[0].Role != "user" {
-		return w[1:], true
-	}
-	i := 1
-	for i < len(w)-1 && w[i].Role != "user" {
-		i++
-	}
-	if i == len(w)-1 && w[i].Role != "user" {
-		return w, false
-	}
-	return w[i:], true
 }
 
 func collectInContextLoreIDs(rawWindow []model.Message, kwStep *llm.ToolStep, lore []model.LoreEntry, ptRT *prompt.PTRuntime, render func(string) (string, error)) map[uint64]bool {

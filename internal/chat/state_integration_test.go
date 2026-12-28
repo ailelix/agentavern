@@ -447,11 +447,9 @@ func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {
 		}
 	}
 
-	var capturedMsgs []llm.Message
-	svc.run = func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
-		if len(capturedMsgs) == 0 {
-			capturedMsgs = req.Messages
-		}
+	var calls int
+	svc.run = func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+		calls++
 		ch := make(chan llm.Event, 2)
 		go func() {
 			defer close(ch)
@@ -465,24 +463,29 @@ func TestFallbackTruncationDoesNotModifyDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	msg := drainDoneMessage(t, evCh)
-	_ = svc.WaitJobs(ctx, chatObj.ID)
-
-	for _, m := range capturedMsgs {
-		for _, p := range m.Parts {
-			if strings.Contains(p.Text, "古古古") || strings.Contains(p.Text, "早早早") {
-				t.Fatalf("expected oldest turn temporarily dropped from ③ request, still saw %q", p.Text)
-			}
+	var gotErr error
+	for ev := range evCh.C {
+		if ev.Kind == "error" {
+			gotErr = ev.Err
 		}
 	}
+	_ = svc.WaitJobs(ctx, chatObj.ID)
 
-	// Database still holds every turn intact.
-	branch, err := st.Branch(ctx, msg.ID)
+	if calls != 0 {
+		t.Fatalf("expected 0 LLM calls when fixed portion exceeds window, got %d", calls)
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "请换上下文更大的模型") {
+		t.Fatalf("expected unfittable-fixed Chinese error, got %v", gotErr)
+	}
+
+	// Database still holds every turn intact (including the preserved user message).
+	chAfter, _ := st.GetChat(ctx, chatObj.ID)
+	branch, err := st.Branch(ctx, *chAfter.CurrentLeafID)
 	if err != nil {
 		t.Fatalf("Branch: %v", err)
 	}
-	if len(branch) != 5 {
-		t.Fatalf("expected all 5 messages preserved in DB branch, got %d", len(branch))
+	if len(branch) != 4 {
+		t.Fatalf("expected all 4 messages preserved in DB branch, got %d", len(branch))
 	}
 }
 

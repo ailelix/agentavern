@@ -779,6 +779,11 @@ func (s *Server) streamChatEvents(c *gin.Context, chatID uint64, sub *chat.Subsc
 					"old": ev.Old,
 					"new": ev.New,
 				}
+			case "compacting":
+				payload = gin.H{
+					"chunk": ev.Step,
+					"total": ev.Total,
+				}
 			case "done":
 				var msgDTO *messageDTO
 				if ev.Message != nil {
@@ -981,6 +986,33 @@ func toMemoryVersionDTO(mv *model.MemoryVersion) *memoryVersionDTO {
 		Document:        memory.ParseDocument(mv),
 		Formatted:       memory.Format(&mvCopy),
 	}
+}
+
+func (s *Server) getChatContextPreview(c *gin.Context) {
+	chatID, ok := parseUintParam(c, "id")
+	if !ok {
+		return
+	}
+	var profileID *uint64
+	if raw := strings.TrimSpace(c.Query("profile_id")); raw != "" {
+		if raw == "0" || raw == "null" {
+			z := uint64(0)
+			profileID = &z
+		} else {
+			id, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				writeErr(c, http.StatusBadRequest, CodeBadRequest, "profile_id 格式错误")
+				return
+			}
+			profileID = &id
+		}
+	}
+	preview, err := s.chat.PreviewContext(c.Request.Context(), chatID, profileID)
+	if err != nil {
+		s.mapAndWriteErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, preview)
 }
 
 func (s *Server) getChatMemory(c *gin.Context) {

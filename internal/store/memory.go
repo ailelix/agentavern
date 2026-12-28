@@ -201,6 +201,58 @@ func equalOptUint64(a, b *uint64) bool {
 	return *a == *b
 }
 
+// ListCommittedMemoriesOnBranch returns all non-Pending MemoryVersions anchored on messages
+// along branch, ordered oldest -> newest (matching anchor order).
+func (s *Store) ListCommittedMemoriesOnBranch(ctx context.Context, branch []model.Message) ([]*model.MemoryVersion, error) {
+	if len(branch) == 0 {
+		return nil, nil
+	}
+	ids := make([]uint64, 0, len(branch))
+	seen := make(map[uint64]struct{}, len(branch))
+	for _, m := range branch {
+		if m.MemoryVersionID == nil || *m.MemoryVersionID == 0 {
+			continue
+		}
+		id := *m.MemoryVersionID
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	var rows []model.MemoryVersion
+	if err := s.db.WithContext(ctx).
+		Where("id IN ? AND pending = ?", ids, false).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	byID := make(map[uint64]*model.MemoryVersion, len(rows))
+	for i := range rows {
+		r := rows[i]
+		byID[r.ID] = &r
+	}
+	out := make([]*model.MemoryVersion, 0, len(byID))
+	emitted := make(map[uint64]struct{}, len(byID))
+	for _, m := range branch {
+		if m.MemoryVersionID == nil {
+			continue
+		}
+		id := *m.MemoryVersionID
+		if _, done := emitted[id]; done {
+			continue
+		}
+		if mv, ok := byID[id]; ok {
+			emitted[id] = struct{}{}
+			out = append(out, mv)
+		}
+	}
+	return out, nil
+}
+
 // LatestMemoryOnBranch walks backwards from leafID along ParentID until it finds a non-Pending MemoryVersion.
 // Returns ErrMessageNotFound if leafID or any ancestor message does not exist, and gorm.ErrRecordNotFound
 // when the full branch exists but has no committed MemoryVersion.
