@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 
+	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 )
 
@@ -101,6 +102,32 @@ type TotalTokensResult struct {
 	Calibration float64
 	FixedTokens int
 	RawTokens   int
+}
+
+// EstimateToolsTokens estimates token count for the declared tool list.
+func EstimateToolsTokens(tools []llm.Tool) int {
+	total := 0
+	for _, t := range tools {
+		total += EstimateTokens(t.Name + t.Description + string(t.Schema))
+	}
+	return total
+}
+
+// EstimateFixedTokens estimates the non-history portion F (excluding pending user text):
+// tools + ① Prefix + ② (UserProfile + formatted MemoryVersion) + ④ Tail.
+// Using the rendered Prefix/Tail strings avoids double-counting historical lore_* tool events
+// that prompt.Build's Sections["lore"] includes alongside history.
+func EstimateFixedTokens(tools []llm.Tool, prefix, userProfile string, mem *model.MemoryVersion, tail string) int {
+	return EstimateToolsTokens(tools) +
+		EstimateTokens(prefix) +
+		EstimateTokens(userProfile) +
+		EstimateTokens(Format(mem)) +
+		EstimateTokens(tail)
+}
+
+// ScaleTokens multiplies est by a clamped calibration factor.
+func ScaleTokens(est int, cal float64) int {
+	return scaleTokens(est, ClampCalibrationFactor(cal))
 }
 
 func scaleTokens(est int, cal float64) int {

@@ -602,15 +602,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		if ptRT != nil {
 			sticky = ptRT.NextStickyInjects()
 		}
-		fixedTokens := estimateToolsUnits(tools, nil)
-		for _, k := range prompt.SectionKeys {
-			if k == "history" {
-				continue
-			}
-			if u := built.Sections[k]; u > 0 {
-				fixedTokens += u
-			}
-		}
+		fixedTokens := memory.EstimateFixedTokens(tools, built.Prefix, in.UserProfile, in.Memory, built.Tail)
 		in.OnCommitted(TurnCommit{
 			AssistantMsg:     assistantMsg,
 			UserText:         userText,

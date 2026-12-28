@@ -191,19 +191,34 @@ func (s *Store) LatestTurnRunOnBranch(ctx context.Context, chatID uint64, branch
 }
 
 // RecentTurnRunsForModel returns up to limit recent completed turn runs with FirstPromptTokens > 0
-// for the given chat and model, newest first.
+// for the given model, preferring runs from chatID when available and falling back to all chats
+// so per-model calibration works immediately after switching a chat to a known model.
 func (s *Store) RecentTurnRunsForModel(ctx context.Context, chatID uint64, modelID string, limit int) ([]model.AgentRun, error) {
 	if modelID == "" || limit <= 0 {
 		return nil, nil
 	}
-	var runs []model.AgentRun
+	if chatID > 0 {
+		var local []model.AgentRun
+		if err := s.db.WithContext(ctx).
+			Where("chat_id = ? AND kind = ? AND status = ? AND model = ? AND first_prompt_tokens > 0 AND context_breakdown LIKE ?",
+				chatID, "turn", "done", modelID, "%estimated_prompt_tokens%").
+			Order("id desc").
+			Limit(limit).
+			Find(&local).Error; err != nil {
+			return nil, err
+		}
+		if len(local) > 0 {
+			return local, nil
+		}
+	}
+	var global []model.AgentRun
 	err := s.db.WithContext(ctx).
-		Where("chat_id = ? AND kind = ? AND status = ? AND model = ? AND first_prompt_tokens > 0",
-			chatID, "turn", "done", modelID).
+		Where("kind = ? AND status = ? AND model = ? AND first_prompt_tokens > 0 AND context_breakdown LIKE ?",
+			"turn", "done", modelID, "%estimated_prompt_tokens%").
 		Order("id desc").
 		Limit(limit).
-		Find(&runs).Error
-	return runs, err
+		Find(&global).Error
+	return global, err
 }
 
 // GetSetting reads a setting value by key.

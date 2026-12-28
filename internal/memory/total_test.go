@@ -285,3 +285,53 @@ func TestCompactionRecordsModelCostSourceAndDuration(t *testing.T) {
 		t.Fatalf("CostSource = %q, want %q", run.CostSource, llm.CostSourceEstimated)
 	}
 }
+
+func TestPerModelCalibrationFallsBackAcrossChats(t *testing.T) {
+	ctx := context.Background()
+	st, db, chat1 := setupMemoryTest(t)
+
+	chat2 := &model.Chat{CharacterID: chat1.CharacterID, Title: "other chat"}
+	if err := st.CreateChat(ctx, chat2); err != nil {
+		t.Fatalf("CreateChat chat2: %v", err)
+	}
+
+	// Chat 1 has a calibrated run for model-z with ratio 1.25 (1250 / 1000).
+	if err := db.Create(&model.AgentRun{
+		ChatID:            chat1.ID,
+		Kind:              "turn",
+		Status:            "done",
+		Model:             "model-z",
+		FirstPromptTokens: 1250,
+		ContextBreakdown:  `{"estimated_prompt_tokens":1000}`,
+	}).Error; err != nil {
+		t.Fatalf("create chat1 run: %v", err)
+	}
+
+	// Chat 2 has no runs yet, so it falls back to model-z's global calibration.
+	runs, err := st.RecentTurnRunsForModel(ctx, chat2.ID, "model-z", 5)
+	if err != nil {
+		t.Fatalf("RecentTurnRunsForModel chat2: %v", err)
+	}
+	if cal := memory.CalibrationFactorFromRuns(runs); math.Abs(cal-1.25) > 1e-9 {
+		t.Fatalf("chat2 fallback calibration = %v, want 1.25", cal)
+	}
+
+	// Once chat 2 has its own calibrated run for model-z (ratio 0.8), it prefers chat 2's run.
+	if err := db.Create(&model.AgentRun{
+		ChatID:            chat2.ID,
+		Kind:              "turn",
+		Status:            "done",
+		Model:             "model-z",
+		FirstPromptTokens: 800,
+		ContextBreakdown:  `{"estimated_prompt_tokens":1000}`,
+	}).Error; err != nil {
+		t.Fatalf("create chat2 run: %v", err)
+	}
+	runs2, err := st.RecentTurnRunsForModel(ctx, chat2.ID, "model-z", 5)
+	if err != nil {
+		t.Fatalf("RecentTurnRunsForModel chat2 local: %v", err)
+	}
+	if cal := memory.CalibrationFactorFromRuns(runs2); math.Abs(cal-0.8) > 1e-9 {
+		t.Fatalf("chat2 local calibration = %v, want 0.8", cal)
+	}
+}

@@ -260,7 +260,7 @@ func (b *jsonCostBody) parseOnce() {
 // extractOpenRouterCost parses usage.cost (plus BYOK usage.cost_details.upstream_inference_cost)
 // from a JSON payload. Returns (cost, true) only when at least one cost field is present.
 func extractOpenRouterCost(payload []byte) (float64, bool) {
-	if !bytes.Contains(payload, []byte(`"usage"`)) || !bytes.Contains(payload, []byte(`"cost"`)) {
+	if !bytes.Contains(payload, []byte(`"usage"`)) || !bytes.Contains(payload, []byte(`"cost`)) {
 		return 0, false
 	}
 	var doc struct {

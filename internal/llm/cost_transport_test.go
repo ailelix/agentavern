@@ -257,3 +257,11 @@ func TestComputeRunCostVariants(t *testing.T) {
 		t.Fatalf("unpriced: cost=%v src=%q", cost, src)
 	}
 }
+
+func TestExtractOpenRouterCostBYOKWithoutTopLevelCost(t *testing.T) {
+	payload := []byte(`{"usage":{"prompt_tokens":100,"completion_tokens":20,"cost_details":{"upstream_inference_cost":0.0125}}}`)
+	got, ok := extractOpenRouterCost(payload)
+	if !ok || math.Abs(got-0.0125) > 1e-12 {
+		t.Fatalf("extractOpenRouterCost = (%v, %v), want (0.0125, true)", got, ok)
+	}
+}

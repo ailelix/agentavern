@@ -244,3 +244,68 @@ func TestPolishFixAndExtractRecordModelAndCost(t *testing.T) {
 		t.Fatalf("unexpected state_extract run: model=%q cost=%v src=%q", eRun.Model, eRun.CostUSD, eRun.CostSource)
 	}
 }
+
+func TestFixedTokensExcludesHistoricalLoreToolEvents(t *testing.T) {
+	ctx := context.Background()
+	st, _, ch, lore, chat, conn := setupTurnTest(t)
+
+	runOne := func(withLoreHistory bool) int {
+		localChat := &model.Chat{CharacterID: ch.ID, Title: "fix-tok"}
+		if err := st.CreateChat(ctx, localChat); err != nil {
+			t.Fatalf("CreateChat: %v", err)
+		}
+		u1 := &model.Message{ChatID: localChat.ID, Role: "user", Content: "Turn 1", Status: "committed"}
+		_ = st.AppendMessage(ctx, u1)
+		var teStr model.LongText
+		if withLoreHistory {
+			te, _ := json.Marshal(llm.ToolEvents{
+				Steps: []llm.ToolStep{{
+					Calls:   []llm.ToolCall{{ID: "l1", Name: "lore_read", Input: json.RawMessage(`{"id":1}`)}},
+					Results: []llm.ToolResult{{CallID: "l1", Name: "lore_read", Output: strings.Repeat("世界书历史内容", 300)}},
+				}},
+			})
+			teStr = model.LongText(te)
+		}
+		a1 := &model.Message{ChatID: localChat.ID, ParentID: &u1.ID, Role: "assistant", Content: "Reply 1", ToolEvents: teStr, Status: "committed"}
+		_ = st.AppendMessage(ctx, a1)
+		u2 := &model.Message{ChatID: localChat.ID, ParentID: &a1.ID, Role: "user", Content: "Turn 2", Status: "committed"}
+		_ = st.AppendMessage(ctx, u2)
+		branch, _ := st.Branch(ctx, u2.ID)
+
+		var gotFixed int
+		fakeRun := func(_ context.Context, _ *llm.Target, _ llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
+			out := make(chan llm.Event, 2)
+			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: "ok"}
+			out <- llm.Event{Kind: llm.EventDone}
+			close(out)
+			return out, nil
+		}
+		RunTurn(ctx, TurnInput{
+			Store:       st,
+			Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+			RunFn:       fakeRun,
+			Chat:        localChat,
+			Character:   ch,
+			Lore:        lore,
+			Branch:      branch,
+			Target:      conn,
+			Model:       conn.Model,
+			ParentMsgID: u2.ID,
+			MaxSteps:    2,
+			OnCommitted: func(c TurnCommit) {
+				gotFixed = c.FixedTokens
+			},
+		}, func(Event) {})
+		return gotFixed
+	}
+
+	_ = chat
+	baseFixed := runOne(false)
+	withLoreFixed := runOne(true)
+	if baseFixed <= 0 {
+		t.Fatalf("expected positive baseFixed, got %d", baseFixed)
+	}
+	if withLoreFixed != baseFixed {
+		t.Fatalf("historical lore_read polluted FixedTokens: base=%d withLore=%d", baseFixed, withLoreFixed)
+	}
+}
