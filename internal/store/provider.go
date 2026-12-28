@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -349,6 +350,15 @@ func (s *Store) DeleteProvider(ctx context.Context, id uint64) error {
 		}
 		if err := tx.Where("provider_id = ?", id).Delete(&model.ProviderModel{}).Error; err != nil {
 			return err
+		}
+		idStr := strconv.FormatUint(id, 10)
+		var bgProv model.Setting
+		if err := tx.Where("key = ?", SettingBackgroundProviderID).First(&bgProv).Error; err == nil && strings.TrimSpace(bgProv.Value) == idStr {
+			if err := tx.Model(&model.Setting{}).
+				Where("key IN ?", []string{SettingBackgroundProviderID, SettingBackgroundModel}).
+				Update("value", "").Error; err != nil {
+				return err
+			}
 		}
 		return tx.Delete(&model.Provider{}, id).Error
 	})

@@ -154,7 +154,6 @@ func (s *Server) registerRoutes(api *gin.RouterGroup) {
 	api.DELETE("/preset-entries/:id", s.deletePresetEntry)
 	api.PUT("/presets/:id/order", s.putPresetOrder)
 	api.DELETE("/presets/:id", s.deletePreset)
-	api.POST("/presets/:id/reset", s.resetPreset)
 	api.POST("/presets/:id/copy", s.copyPreset)
 
 	api.GET("/regex", s.listRegex)

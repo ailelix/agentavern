@@ -136,7 +136,7 @@ func (s *Server) runUserProfile(c *gin.Context) {
 		case errors.Is(err, chat.ErrNoSignals):
 			writeErr(c, http.StatusConflict, "no_signals", "当前没有待分析的新信号")
 		case errors.Is(err, chat.ErrNoBackgroundProfile):
-			writeErr(c, http.StatusConflict, "no_background_profile", "尚未配置后台模型方案，请先在设置中配置")
+			writeErr(c, http.StatusConflict, "no_background_profile", "尚未配置后台模型或默认方案，请先在设置中配置")
 		default:
 			s.mapAndWriteErr(c, err)
 		}

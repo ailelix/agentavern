@@ -533,14 +533,13 @@ func TestUserProfileSnapshotLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetProfile: %v", err)
 	}
-	// Use a dedicated background profile with a normal window while giving the chat model a tiny
+	// Use a dedicated background model while giving the chat model a tiny
 	// window so ScheduleCompaction triggers compaction against the background model's budget.
-	bgProf := &model.ModelProfile{Name: "BGComp", ProviderID: prof.ProviderID, ModelID: "bg-comp-model"}
-	if err := st.CreateProfile(ctx, bgProf); err != nil {
-		t.Fatalf("CreateProfile bg: %v", err)
+	if err := st.PutSetting(ctx, store.SettingBackgroundProviderID, strconv.FormatUint(prof.ProviderID, 10)); err != nil {
+		t.Fatalf("PutSetting bg provider: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingBackgroundProfile, strconv.FormatUint(bgProf.ID, 10)); err != nil {
-		t.Fatalf("PutSetting bg: %v", err)
+	if err := st.PutSetting(ctx, store.SettingBackgroundModel, "bg-comp-model"); err != nil {
+		t.Fatalf("PutSetting bg model: %v", err)
 	}
 	smallCtx := 20
 	if _, err := st.PatchProviderModel(ctx, prof.ProviderID, prof.ModelID, store.ProviderModelPatch{

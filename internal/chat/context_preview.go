@@ -13,6 +13,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/prompt"
 	"github.com/ailelix/AgenTavern/internal/state"
+	"github.com/ailelix/AgenTavern/internal/store"
 )
 
 const minMemoryReserveForPreflight = 8000
@@ -150,15 +151,10 @@ func (s *Service) computeBgChunkBudget(ctx context.Context, bg *resolvedProfile,
 	if bgWin <= 0 {
 		return 0
 	}
-	var bgPresetID *uint64
-	if bg.Profile != nil {
-		bgPresetID = bg.Profile.PresetID
-	}
-	compPrompt, _ := s.store.BackgroundPrompts(ctx, bgPresetID)
 	comp := memory.NewCompactor(s.store, s.log, nil)
 	comp.CompactorContextWindow = bgWin
 	comp.CompactorMaxOutputTokens = bg.maxOutputTokens()
-	comp.SystemPrompt = compPrompt
+	comp.SystemPrompt = store.DefaultCompactionSystemPrompt
 	budget, err := comp.InputBudget(prevMem)
 	if err != nil {
 		return 0

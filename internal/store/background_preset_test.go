@@ -2,77 +2,38 @@ package store
 
 import (
 	"context"
-	"errors"
+	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/ailelix/AgenTavern/internal/model"
 )
 
-func TestBackgroundPresetSeedAndReset(t *testing.T) {
+func TestBuiltinPromptsAndDeleteProviderClearsBackground(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestStore(t)
 
-	p1, err := s.EnsureBackgroundPreset(ctx)
-	if err != nil {
-		t.Fatalf("first EnsureBackgroundPreset: %v", err)
-	}
-	if !p1.Builtin || p1.Kind != "background" {
-		t.Fatalf("unexpected preset metadata: %+v", p1)
+	if strings.TrimSpace(DefaultCompactionSystemPrompt) == "" || strings.TrimSpace(DefaultExtractSystemPrompt) == "" {
+		t.Fatal("compiled default background prompts must be non-empty")
 	}
 
-	p2, err := s.EnsureBackgroundPreset(ctx)
-	if err != nil {
-		t.Fatalf("second EnsureBackgroundPreset: %v", err)
+	prov := &model.Provider{Name: "BGOnly", Source: model.SourceCustomOpenAIChat}
+	if err := s.CreateProvider(ctx, prov); err != nil {
+		t.Fatalf("CreateProvider: %v", err)
 	}
-	if p1.ID != p2.ID {
-		t.Fatalf("expected same preset ID on second call, got %d vs %d", p1.ID, p2.ID)
+	if err := s.PutSetting(ctx, SettingBackgroundProviderID, strconv.FormatUint(prov.ID, 10)); err != nil {
+		t.Fatalf("PutSetting bg provider: %v", err)
 	}
-
-	presets, err := s.ListPresets(ctx)
-	if err != nil {
-		t.Fatalf("ListPresets: %v", err)
-	}
-	if len(presets) != 1 {
-		t.Fatalf("expected 1 preset in DB, got %d", len(presets))
+	if err := s.PutSetting(ctx, SettingBackgroundModel, "fast-model"); err != nil {
+		t.Fatalf("PutSetting bg model: %v", err)
 	}
 
-	entries, err := s.ListPresetEntries(ctx, p1.ID)
-	if err != nil {
-		t.Fatalf("ListPresetEntries: %v", err)
+	if err := s.DeleteProvider(ctx, prov.ID); err != nil {
+		t.Fatalf("DeleteProvider: %v", err)
 	}
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 entries, got %d", len(entries))
-	}
-
-	// Modify compaction entry content.
-	var compEntryID uint64
-	for _, e := range entries {
-		if e.Identifier == BGEntryCompaction {
-			e.Content = "modified prompt"
-			compEntryID = e.ID
-			if err := s.UpdatePresetEntry(ctx, &e); err != nil {
-				t.Fatalf("UpdatePresetEntry: %v", err)
-			}
-		}
-	}
-	if compEntryID == 0 {
-		t.Fatal("missing BGEntryCompaction entry")
-	}
-
-	compPrompt, extPrompt := s.BackgroundPrompts(ctx, nil)
-	if compPrompt != "modified prompt" || extPrompt != DefaultExtractSystemPrompt {
-		t.Fatalf("unexpected BackgroundPrompts after edit: comp=%q ext=%q", compPrompt, extPrompt)
-	}
-
-	// Reset restores default content.
-	if err := s.ResetBackgroundPreset(ctx, p1.ID); err != nil {
-		t.Fatalf("ResetBackgroundPreset: %v", err)
-	}
-	compPrompt, extPrompt = s.BackgroundPrompts(ctx, nil)
-	if compPrompt != DefaultCompactionSystemPrompt || extPrompt != DefaultExtractSystemPrompt {
-		t.Fatalf("prompts not restored after reset: comp=%q ext=%q", compPrompt, extPrompt)
-	}
-
-	// Deleting built-in preset must fail.
-	if err := s.DeletePreset(ctx, p1.ID); !errors.Is(err, ErrDeleteBuiltinPreset) {
-		t.Fatalf("expected ErrDeleteBuiltinPreset, got %v", err)
+	pVal, _ := s.GetSetting(ctx, SettingBackgroundProviderID)
+	mVal, _ := s.GetSetting(ctx, SettingBackgroundModel)
+	if pVal != "" || mVal != "" {
+		t.Fatalf("expected background settings cleared after deleting provider, got prov=%q model=%q", pVal, mVal)
 	}
 }

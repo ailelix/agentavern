@@ -25,11 +25,8 @@ func TestProfileResolution(t *testing.T) {
 		_ = st.DeleteProfile(ctx, p.ID)
 	}
 	_ = st.PutSetting(ctx, store.SettingDefaultProfile, "")
-	_ = st.PutSetting(ctx, store.SettingBackgroundProfile, "")
-
-	if _, err := st.EnsureBackgroundPreset(ctx); err != nil {
-		t.Fatalf("EnsureBackgroundPreset: %v", err)
-	}
+	_ = st.PutSetting(ctx, store.SettingBackgroundProviderID, "")
+	_ = st.PutSetting(ctx, store.SettingBackgroundModel, "")
 
 	// 1. No profiles at all -> ErrNoProfile.
 	chatNoProf, err := svc.CreateChat(ctx, charID, nil, nil)
@@ -58,7 +55,7 @@ func TestProfileResolution(t *testing.T) {
 		t.Fatalf("CreateProfile chat: %v", err)
 	}
 
-	// 2. Chat with its own profile uses it; without background_profile_id, bg uses main model + builtin bg preset.
+	// 2. Chat with its own profile uses it; without background model configured, bg follows main model.
 	chatWithOwn, err := svc.CreateChat(ctx, charID, nil, &chatProf.ID)
 	if err != nil {
 		t.Fatalf("CreateChat with profile: %v", err)
@@ -73,9 +70,28 @@ func TestProfileResolution(t *testing.T) {
 	if bgRes.Target.Model != "gpt-chat" {
 		t.Fatalf("expected bg target model to match main (gpt-chat), got %q", bgRes.Target.Model)
 	}
-	if len(bgRes.Preset) == 0 {
-		t.Fatal("expected bg Preset entries from built-in background preset")
+	// User profile (not tied to a chat) follows default profile when bg model is unset.
+	upTarget, err := svc.resolveUserProfileTarget(ctx)
+	if err != nil || upTarget.Target.Model != "gpt-default" {
+		t.Fatalf("resolveUserProfileTarget follow-default = (%+v, %v), want gpt-default", upTarget, err)
 	}
+	// Configure explicit background provider+model -> both chat bg and user profile use it.
+	if err := st.PutSetting(ctx, store.SettingBackgroundProviderID, strconv.FormatUint(prov.ID, 10)); err != nil {
+		t.Fatalf("set bg provider: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingBackgroundModel, "gpt-bg-fast"); err != nil {
+		t.Fatalf("set bg model: %v", err)
+	}
+	_, bgResExplicit, err := svc.resolveProfiles(ctx, chatWithOwn)
+	if err != nil || bgResExplicit.Target.Model != "gpt-bg-fast" {
+		t.Fatalf("explicit bg target = (%+v, %v), want gpt-bg-fast", bgResExplicit, err)
+	}
+	upTargetExplicit, err := svc.resolveUserProfileTarget(ctx)
+	if err != nil || upTargetExplicit.Target.Model != "gpt-bg-fast" {
+		t.Fatalf("explicit user profile target = (%+v, %v), want gpt-bg-fast", upTargetExplicit, err)
+	}
+	_ = st.PutSetting(ctx, store.SettingBackgroundProviderID, "")
+	_ = st.PutSetting(ctx, store.SettingBackgroundModel, "")
 
 	// 3. Delete chat's profile -> falls back to default profile.
 	if err := st.DeleteProfile(ctx, chatProf.ID); err != nil {

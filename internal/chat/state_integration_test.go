@@ -201,8 +201,11 @@ func TestMVUStateLifecycleIntegration(t *testing.T) {
 	if err := st.UpdateProfile(ctx, mainProf.ID, store.ProfilePatch{StateExtractorEnabled: &enableExt}); err != nil {
 		t.Fatalf("enable extractor: %v", err)
 	}
-	if err := st.PutSetting(ctx, store.SettingBackgroundProfile, strconv.FormatUint(bgProf.ID, 10)); err != nil {
-		t.Fatalf("set bg prof: %v", err)
+	if err := st.PutSetting(ctx, store.SettingBackgroundProviderID, strconv.FormatUint(bgProf.ProviderID, 10)); err != nil {
+		t.Fatalf("set bg provider: %v", err)
+	}
+	if err := st.PutSetting(ctx, store.SettingBackgroundModel, bgProf.ModelID); err != nil {
+		t.Fatalf("set bg model: %v", err)
 	}
 
 	var extractorUsedBGConn bool

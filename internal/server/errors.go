@@ -58,8 +58,6 @@ func (s *Server) mapAndWriteErr(c *gin.Context, err error) {
 		writeErr(c, http.StatusConflict, CodeConflict, "资源状态冲突，请刷新后重试")
 	case errors.Is(err, store.ErrDeleteBuiltinPreset):
 		writeErr(c, http.StatusBadRequest, CodeBadRequest, "内置预设不能删除")
-	case errors.Is(err, store.ErrNotBackgroundPreset):
-		writeErr(c, http.StatusBadRequest, CodeBadRequest, "只能重置后台预设")
 	case errors.Is(err, chat.ErrCannotRegenerate):
 		writeErr(c, http.StatusBadRequest, CodeRegenerateNeedsAssistant, "开场白不能重新生成，请切换 Swipe 选择其他开场白")
 	case errors.Is(err, chat.ErrCannotPolish):

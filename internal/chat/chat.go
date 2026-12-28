@@ -163,12 +163,7 @@ func (s *Service) ScheduleCompaction(chatID uint64) {
 				compactor.Target = bg.Target
 				compactor.CompactorContextWindow = bg.contextTokens()
 				compactor.CompactorMaxOutputTokens = bg.maxOutputTokens()
-				var bgPresetID *uint64
-				if bg.Profile != nil {
-					bgPresetID = bg.Profile.PresetID
-				}
-				compPrompt, _ := s.store.BackgroundPrompts(jobCtx, bgPresetID)
-				compactor.SystemPrompt = compPrompt
+				compactor.SystemPrompt = store.DefaultCompactionSystemPrompt
 			}
 		}
 		compactor.OnCommitted = s.onCompactionCommitted
@@ -232,33 +227,68 @@ func (s *Service) userProfileBatchThreshold(ctx context.Context) int {
 	return n
 }
 
-func (s *Service) resolveUserProfileTarget(ctx context.Context) (*resolvedProfile, error) {
-	trySetting := func(key string) *resolvedProfile {
-		idStr, err := s.store.GetSetting(ctx, key)
-		if err != nil || strings.TrimSpace(idStr) == "" {
-			return nil
-		}
-		id, err := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
-		if err != nil || id == 0 {
-			return nil
-		}
-		r, err := s.resolveOneProfile(ctx, id)
-		if err != nil {
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				s.log.Warn("resolve user profile target failed", "setting", key, "profile_id", id, "err", err)
-			}
-			return nil
-		}
-		return r
+func (s *Service) resolveBackgroundTarget(ctx context.Context, fallback *resolvedProfile) (*resolvedProfile, bool) {
+	provStr, _ := s.store.GetSetting(ctx, store.SettingBackgroundProviderID)
+	modelStr, _ := s.store.GetSetting(ctx, store.SettingBackgroundModel)
+	provStr = strings.TrimSpace(provStr)
+	modelStr = strings.TrimSpace(modelStr)
+	if provStr == "" || modelStr == "" {
+		return fallback, false
 	}
+	provID, err := strconv.ParseUint(provStr, 10, 64)
+	if err != nil || provID == 0 {
+		return fallback, false
+	}
+	prov, err := s.store.ProviderWithKey(ctx, provID)
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			s.log.Warn("load background provider failed, falling back", "provider_id", provID, "err", err)
+		}
+		return fallback, false
+	}
+	var cm *model.CatalogModel
+	if s.catalog != nil {
+		if found, ok := s.catalog.Lookup(modelStr, prov.CatalogProviderID()); ok {
+			cm = found
+		}
+	}
+	pm, err := s.store.GetProviderModel(ctx, prov.ID, modelStr)
+	if err != nil {
+		s.log.Warn("load background provider model failed, falling back", "provider_id", provID, "model", modelStr, "err", err)
+		return fallback, false
+	}
+	prof := &model.ModelProfile{
+		Name:       modelStr,
+		ProviderID: prov.ID,
+		ModelID:    modelStr,
+	}
+	return &resolvedProfile{
+		Profile: prof,
+		Target:  llm.ResolveModel(prov, prof, cm, pm),
+		Catalog: pm.Effective(cm, modelStr),
+	}, true
+}
 
-	if r := trySetting(store.SettingBackgroundProfile); r != nil {
+func (s *Service) resolveUserProfileTarget(ctx context.Context) (*resolvedProfile, error) {
+	if r, ok := s.resolveBackgroundTarget(ctx, nil); ok && r != nil {
 		return r, nil
 	}
-	if r := trySetting(store.SettingDefaultProfile); r != nil {
-		return r, nil
+	idStr, err := s.store.GetSetting(ctx, store.SettingDefaultProfile)
+	if err != nil || strings.TrimSpace(idStr) == "" {
+		return nil, ErrNoBackgroundProfile
 	}
-	return nil, ErrNoBackgroundProfile
+	id, err := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64)
+	if err != nil || id == 0 {
+		return nil, ErrNoBackgroundProfile
+	}
+	r, err := s.resolveOneProfile(ctx, id)
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			s.log.Warn("resolve user profile default target failed", "profile_id", id, "err", err)
+		}
+		return nil, ErrNoBackgroundProfile
+	}
+	return r, nil
 }
 
 // UserProfileRunning reports whether a user profile job is running or queued on the global queue.
@@ -1002,7 +1032,6 @@ type turnContext struct {
 	bgTarget           *llm.Target
 	bgContextWindow    int
 	bgMaxOutputTokens  int
-	bgPresetID         *uint64
 	profileID          *uint64
 	profileName        string
 	macros             prompt.Macros
@@ -1099,11 +1128,6 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 
 	maxContextTokens := mainProf.contextTokens()
 
-	var bgPresetID *uint64
-	if bgProf.Profile != nil {
-		bgPresetID = bgProf.Profile.PresetID
-	}
-
 	var stateSchema *state.Schema
 	if ss, err := s.store.GetStateSchema(ctx, chat.ID); err == nil {
 		sc := ss.Schema.Clone()
@@ -1148,7 +1172,6 @@ func (s *Service) loadTurnContext(ctx context.Context, chatID uint64) (*turnCont
 		bgTarget:           bgProf.Target,
 		bgContextWindow:    bgProf.contextTokens(),
 		bgMaxOutputTokens:  bgProf.maxOutputTokens(),
-		bgPresetID:         bgPresetID,
 		profileID:          profID,
 		profileName:        profName,
 		macros:             prompt.Macros{Char: char.Name, User: userName},
@@ -1230,40 +1253,7 @@ func (s *Service) resolveProfiles(ctx context.Context, ch *model.Chat) (main *re
 		main = r
 	}
 
-	if bgStr, gErr := s.store.GetSetting(ctx, store.SettingBackgroundProfile); gErr == nil && strings.TrimSpace(bgStr) != "" {
-		if bgID, pErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); pErr == nil && bgID > 0 {
-			r, rErr := s.resolveOneProfile(ctx, bgID)
-			if rErr == nil {
-				if r.Profile.PresetID == nil {
-					if bp, bErr := s.store.EnsureBackgroundPreset(ctx); bErr == nil {
-						if entries, eErr := s.store.ListPresetEntries(ctx, bp.ID); eErr == nil {
-							r.Preset = entries
-						}
-					}
-				}
-				return main, r, nil
-			}
-			if !errors.Is(rErr, gorm.ErrRecordNotFound) {
-				s.log.Warn("load background profile failed, falling back to main", "profile_id", bgID, "err", rErr)
-			}
-		}
-	}
-
-	profCopy := *main.Profile
-	profCopy.PresetID = nil
-	var bgEntries []model.PresetEntry
-	if bp, bErr := s.store.EnsureBackgroundPreset(ctx); bErr == nil {
-		profCopy.PresetID = &bp.ID
-		if entries, eErr := s.store.ListPresetEntries(ctx, bp.ID); eErr == nil {
-			bgEntries = entries
-		}
-	}
-	bg = &resolvedProfile{
-		Profile: &profCopy,
-		Target:  main.Target,
-		Preset:  bgEntries,
-		Catalog: main.Catalog,
-	}
+	bg, _ = s.resolveBackgroundTarget(ctx, main)
 	return main, bg, nil
 }
 
@@ -1373,7 +1363,6 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 
 	runSyncCompaction := func(compCtx context.Context, targetTokens int, forceAtLeastOne bool, onChunk func(chunk, estTotal int)) (int, error) {
 		runFn := s.resolveRunFunc()
-		compPrompt, _ := s.store.BackgroundPrompts(compCtx, tc.bgPresetID)
 		bgTarget := tc.bgTarget
 		if bgTarget == nil {
 			bgTarget = tc.target
@@ -1386,7 +1375,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 		compactor.EstimateOpts = estOpts
 		compactor.FixedTokensFn = fixedForCtx
 		compactor.Target = bgTarget
-		compactor.SystemPrompt = compPrompt
+		compactor.SystemPrompt = store.DefaultCompactionSystemPrompt
 		compactor.OnCommitted = s.onCompactionCommitted
 		compactor.OnChunkStart = onChunk
 		return compactor.CompactBranchToTarget(compCtx, tc.chat.ID, parentMsgID, targetTokens, forceAtLeastOne)
@@ -1587,7 +1576,6 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 				}
 
 				runFn := s.resolveRunFunc()
-				compPrompt, extPrompt := s.store.BackgroundPrompts(ctx, tc.bgPresetID)
 				if !skipStateExtract && tc.extractorEnabled && tc.stateSchema != nil && s.jobs != nil {
 					bgTarget := tc.bgTarget
 					if bgTarget == nil {
@@ -1603,7 +1591,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 							AssistantMsgID:   c.AssistantMsg.ID,
 							ParentSnapshotID: c.BaseSnapshotID,
 							Target:           bgTarget,
-							SystemPrompt:     extPrompt,
+							SystemPrompt:     store.DefaultExtractSystemPrompt,
 							InitialStateView: c.InitialStateView,
 							StateRules:       rulesCopy,
 							MainPatches:      c.MainPatches,
@@ -1637,7 +1625,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 						compactor.FixedTokens = fixedTokens
 						compactor.FixedTokensFn = fixedForCtx
 						compactor.Target = bgTarget
-						compactor.SystemPrompt = compPrompt
+						compactor.SystemPrompt = store.DefaultCompactionSystemPrompt
 						compactor.OnCommitted = s.onCompactionCommitted
 						return compactor.ProcessAfterTurn(jobCtx, tc.chat.ID, msgID)
 					})

@@ -741,18 +741,6 @@ func (s *Server) deletePreset(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-func (s *Server) resetPreset(c *gin.Context) {
-	id, ok := parseUintParam(c, "id")
-	if !ok {
-		return
-	}
-	if err := s.store.ResetBackgroundPreset(c.Request.Context(), id); err != nil {
-		s.mapAndWriteErr(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
-}
-
 func (s *Server) copyPreset(c *gin.Context) {
 	id, ok := parseUintParam(c, "id")
 	if !ok {

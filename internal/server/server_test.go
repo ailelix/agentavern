@@ -374,10 +374,6 @@ func TestFirstProfileBecomesDefault(t *testing.T) {
 	env := setupTestServer(t, "")
 	ctx := context.Background()
 
-	bgPreset, err := env.store.EnsureBackgroundPreset(ctx)
-	if err != nil {
-		t.Fatalf("EnsureBackgroundPreset: %v", err)
-	}
 	writingPreset := &model.Preset{Name: "WritingPreset", Kind: "writing"}
 	if err := env.store.CreatePreset(ctx, writingPreset, nil, nil); err != nil {
 		t.Fatalf("CreatePreset writing: %v", err)
@@ -388,23 +384,7 @@ func TestFirstProfileBecomesDefault(t *testing.T) {
 		t.Fatalf("CreateProvider: %v", err)
 	}
 
-	// A profile with a background preset is allowed and fills the empty background slot,
-	// not the default (writing) slot.
-	code, bgRaw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
-		"name":        "BgProfile",
-		"provider_id": prov.ID,
-		"model_id":    "gpt-4o",
-		"preset_id":   bgPreset.ID,
-	})
-	if code != http.StatusCreated {
-		t.Fatalf("create profile with bg preset status = %d: %s", code, bgRaw)
-	}
-	var bgProf struct {
-		ID uint64 `json:"id"`
-	}
-	_ = json.Unmarshal(bgRaw, &bgProf)
-
-	// Create first valid profile -> default_profile_id automatically points to it.
+	// Create first profile -> default_profile_id automatically points to it.
 	code, p1Raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
 		"name":        "FirstProfile",
 		"provider_id": prov.ID,
@@ -424,55 +404,64 @@ func TestFirstProfileBecomesDefault(t *testing.T) {
 		t.Fatalf("GET /api/settings status = %d: %s", code, setRaw)
 	}
 	var settings struct {
-		DefaultProfileID    *uint64 `json:"default_profile_id"`
-		BackgroundProfileID *uint64 `json:"background_profile_id"`
+		DefaultProfileID     *uint64 `json:"default_profile_id"`
+		BackgroundProviderID *uint64 `json:"background_provider_id"`
+		BackgroundModel      string  `json:"background_model"`
 	}
 	_ = json.Unmarshal(setRaw, &settings)
 	if settings.DefaultProfileID == nil || *settings.DefaultProfileID != p1.ID {
 		t.Fatalf("expected default_profile_id = %d, got %v", p1.ID, settings.DefaultProfileID)
 	}
-	if settings.BackgroundProfileID == nil || *settings.BackgroundProfileID != bgProf.ID {
-		t.Fatalf("expected background_profile_id = %d, got %v", bgProf.ID, settings.BackgroundProfileID)
+	if settings.BackgroundProviderID != nil || settings.BackgroundModel != "" {
+		t.Fatalf("expected empty background model settings, got %+v", settings)
 	}
 
-	// Setting background_profile_id to a profile with a writing preset must return 400.
-	code, putBad := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
-		"background_profile_id": p1.ID,
-	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("set background_profile_id with writing preset status = %d, want 400: %s", code, putBad)
-	}
-
-	// Create a valid background profile (preset=bgPreset) and assign it as background_profile_id.
-	// Wait: initially it's not background yet, OR creating a profile with bgPreset only works if preset is writing unless we allow assigning bgPreset when setting background_profile_id!
-	// Let's verify: create profile without preset, set background_profile_id, then assign bgPreset -> works; assigning writingPreset to background_profile_id -> 400!
-	code, p2Raw := doJSON(t, env.client, http.MethodPost, env.ts.URL+"/api/profiles", map[string]any{
-		"name":        "BGProfile",
-		"provider_id": prov.ID,
-		"model_id":    "gpt-4o-mini",
-	})
-	if code != http.StatusCreated {
-		t.Fatalf("create p2 status = %d: %s", code, p2Raw)
-	}
-	var p2 struct {
-		ID uint64 `json:"id"`
-	}
-	_ = json.Unmarshal(p2Raw, &p2)
-
+	// Partial background model settings must return 400.
 	if code, body := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
-		"background_profile_id": p2.ID,
-	}); code != http.StatusOK {
-		t.Fatalf("set background_profile_id status = %d: %s", code, body)
-	}
-	if code, body := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, p2.ID), map[string]any{
-		"preset_id": writingPreset.ID,
+		"background_provider_id": prov.ID,
 	}); code != http.StatusBadRequest {
-		t.Fatalf("assign writing preset to background profile status = %d, want 400: %s", code, body)
+		t.Fatalf("partial background_provider_id status = %d, want 400: %s", code, body)
 	}
-	if code, body := doJSON(t, env.client, http.MethodPatch, fmt.Sprintf("%s/api/profiles/%d", env.ts.URL, p2.ID), map[string]any{
-		"preset_id": bgPreset.ID,
+	if code, body := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
+		"background_model": "gpt-4o-mini",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("partial background_model status = %d, want 400: %s", code, body)
+	}
+	// Non-existent provider must return 400.
+	if code, body := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
+		"background_provider_id": 999999,
+		"background_model":       "gpt-4o-mini",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("non-existent background_provider_id status = %d, want 400: %s", code, body)
+	}
+	// Valid pair succeeds.
+	if code, body := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
+		"background_provider_id": prov.ID,
+		"background_model":       "gpt-4o-mini",
 	}); code != http.StatusOK {
-		t.Fatalf("assign bg preset to background profile status = %d: %s", code, body)
+		t.Fatalf("valid background model status = %d: %s", code, body)
+	} else {
+		_ = json.Unmarshal(body, &settings)
+		if settings.BackgroundProviderID == nil || *settings.BackgroundProviderID != prov.ID || settings.BackgroundModel != "gpt-4o-mini" {
+			t.Fatalf("unexpected saved background model: %+v", settings)
+		}
+	}
+	// Clearing provider resets both to follow chat model.
+	if code, body := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
+		"background_provider_id": nil,
+	}); code != http.StatusOK {
+		t.Fatalf("clear background_provider_id status = %d: %s", code, body)
+	} else {
+		_ = json.Unmarshal(body, &settings)
+		if settings.BackgroundProviderID != nil || settings.BackgroundModel != "" {
+			t.Fatalf("expected background model cleared, got %+v", settings)
+		}
+	}
+	// Legacy background_profile_id key is rejected.
+	if code, body := doJSON(t, env.client, http.MethodPut, env.ts.URL+"/api/settings", map[string]any{
+		"background_profile_id": p1.ID,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("legacy background_profile_id status = %d, want 400: %s", code, body)
 	}
 
 	// Deleting default profile clears default_profile_id.

@@ -938,16 +938,22 @@ func (c *Compactor) loadMemoryMode(ctx context.Context) string {
 }
 
 func (c *Compactor) loadTarget(ctx context.Context) (*llm.Target, error) {
-	if bgStr, err := c.store.GetSetting(ctx, store.SettingBackgroundProfile); err == nil && strings.TrimSpace(bgStr) != "" {
-		if id, parseErr := strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64); parseErr == nil && id > 0 {
-			if target, err := c.loadProfileTarget(ctx, id); err == nil {
-				return target, nil
+	provStr, _ := c.store.GetSetting(ctx, store.SettingBackgroundProviderID)
+	modelStr, _ := c.store.GetSetting(ctx, store.SettingBackgroundModel)
+	provStr = strings.TrimSpace(provStr)
+	modelStr = strings.TrimSpace(modelStr)
+	if provStr != "" && modelStr != "" {
+		if provID, parseErr := strconv.ParseUint(provStr, 10, 64); parseErr == nil && provID > 0 {
+			if prov, err := c.store.ProviderWithKey(ctx, provID); err == nil {
+				pm, _ := c.store.GetProviderModel(ctx, prov.ID, modelStr)
+				prof := &model.ModelProfile{ProviderID: prov.ID, ModelID: modelStr}
+				return llm.ResolveModel(prov, prof, nil, pm), nil
 			}
 		}
 	}
 	mainStr, err := c.store.GetSetting(ctx, store.SettingDefaultProfile)
 	if err != nil || strings.TrimSpace(mainStr) == "" {
-		return nil, errors.New("memory: no default or background profile configured")
+		return nil, errors.New("memory: no default profile or background model configured")
 	}
 	id, err := strconv.ParseUint(strings.TrimSpace(mainStr), 10, 64)
 	if err != nil || id == 0 {

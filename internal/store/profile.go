@@ -31,29 +31,21 @@ type ProfilePatch struct {
 	StateExtractorEnabled *bool
 }
 
-// CreateProfile persists a new ModelProfile. A profile with a background preset becomes the
-// background profile if none is set; any other profile becomes the default if none is set.
+// CreateProfile persists a new ModelProfile and sets it as the default profile if none is set.
 func (s *Store) CreateProfile(ctx context.Context, p *model.ModelProfile) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(p).Error; err != nil {
 			return err
 		}
-		key := SettingDefaultProfile
-		if p.PresetID != nil {
-			var pr model.Preset
-			if err := tx.Select("kind").First(&pr, *p.PresetID).Error; err == nil && pr.Kind == "background" {
-				key = SettingBackgroundProfile
-			}
-		}
 		var cur model.Setting
-		err := tx.Where("key = ?", key).First(&cur).Error
+		err := tx.Where("key = ?", SettingDefaultProfile).First(&cur).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
 		if err == nil && strings.TrimSpace(cur.Value) != "" {
 			return nil
 		}
-		st := model.Setting{Key: key, Value: strconv.FormatUint(p.ID, 10)}
+		st := model.Setting{Key: SettingDefaultProfile, Value: strconv.FormatUint(p.ID, 10)}
 		return tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
 			DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
@@ -134,7 +126,7 @@ func (s *Store) UpdateProfile(ctx context.Context, id uint64, patch ProfilePatch
 }
 
 // DeleteProfile deletes a ModelProfile by ID, clears chat profile references,
-// and clears default_profile_id / background_profile_id if they pointed to it.
+// and clears default_profile_id if it pointed to it.
 func (s *Store) DeleteProfile(ctx context.Context, id uint64) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&model.Chat{}).Where("profile_id = ?", id).Update("profile_id", nil).Error; err != nil {
@@ -144,12 +136,10 @@ func (s *Store) DeleteProfile(ctx context.Context, id uint64) error {
 			return err
 		}
 		idStr := strconv.FormatUint(id, 10)
-		for _, k := range []string{SettingDefaultProfile, SettingBackgroundProfile} {
-			var st model.Setting
-			if err := tx.Where("key = ?", k).First(&st).Error; err == nil && strings.TrimSpace(st.Value) == idStr {
-				if err := tx.Model(&model.Setting{}).Where("key = ?", k).Update("value", "").Error; err != nil {
-					return err
-				}
+		var st model.Setting
+		if err := tx.Where("key = ?", SettingDefaultProfile).First(&st).Error; err == nil && strings.TrimSpace(st.Value) == idStr {
+			if err := tx.Model(&model.Setting{}).Where("key = ?", SettingDefaultProfile).Update("value", "").Error; err != nil {
+				return err
 			}
 		}
 		return nil

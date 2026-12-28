@@ -127,24 +127,16 @@ func (s *Server) getCompatBootstrap(c *gin.Context) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
-	var bgProfileID uint64
-	if bgStr, gErr := s.store.GetSetting(ctx, store.SettingBackgroundProfile); gErr == nil {
-		bgProfileID, _ = strconv.ParseUint(strings.TrimSpace(bgStr), 10, 64)
-	}
 	var defProfileID uint64
 	if defStr, gErr := s.store.GetSetting(ctx, store.SettingDefaultProfile); gErr == nil {
 		defProfileID, _ = strconv.ParseUint(strings.TrimSpace(defStr), 10, 64)
 	}
 
 	profileNames := make([]string, 0, len(profiles))
-	bgProfileName := ""
 	var activeProfile *model.ModelProfile
 	for i := range profiles {
 		prof := &profiles[i]
 		isBG := prof.PresetID != nil && presetKindByID[*prof.PresetID] == "background"
-		if prof.ID == bgProfileID && bgProfileID > 0 {
-			bgProfileName = prof.Name
-		}
 		if !isBG {
 			profileNames = append(profileNames, prof.Name)
 		}
@@ -259,7 +251,7 @@ func (s *Server) getCompatBootstrap(c *gin.Context) {
 		InUsePresetRaw:    inUsePresetRaw,
 		WritingPresetsRaw: writingPresetsRaw,
 		Profiles:          profileNames,
-		BackgroundProfile: bgProfileName,
+		BackgroundProfile: "",
 		Characters:        charDTOs,
 		ScriptTrees: compatBootstrapScriptTrees{
 			Character: charScripts,

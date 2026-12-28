@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	SettingDefaultProfile    = "default_profile_id"
-	SettingBackgroundProfile = "background_profile_id"
+	SettingDefaultProfile       = "default_profile_id"
+	SettingBackgroundProviderID = "background_provider_id"
+	SettingBackgroundModel      = "background_model"
 	SettingAppearance        = "appearance"
 	SettingMemoryUpdateMode  = "memory_update_mode"
 	// SettingMemoryCompactRatio / SettingMemoryKeepRatio hold whole percents of the context window.
