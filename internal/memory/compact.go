@@ -18,7 +18,7 @@ import (
 	"github.com/ailelix/AgenTavern/internal/store"
 )
 
-const compactTimeout = 5 * time.Minute
+const compactTimeout = 10 * time.Minute
 
 // RunFunc matches llm.Run for dependency injection in tests.
 type RunFunc func(ctx context.Context, target *llm.Target, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)

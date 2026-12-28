@@ -484,8 +484,11 @@ func TestRunPolishAndFixToolListsMatchMain(t *testing.T) {
 	}
 }
 
-func TestStreamTimeoutIsThirtyMinutes(t *testing.T) {
+func TestTimeouts(t *testing.T) {
 	if streamTimeout != 30*time.Minute {
 		t.Fatalf("streamTimeout = %v, want 30m", streamTimeout)
+	}
+	if extractTimeout != 10*time.Minute {
+		t.Fatalf("extractTimeout = %v, want 10m", extractTimeout)
 	}
 }

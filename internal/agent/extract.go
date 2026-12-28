@@ -19,7 +19,7 @@ import (
 
 const (
 	extractMaxSteps = 4
-	extractTimeout  = 5 * time.Minute
+	extractTimeout  = 10 * time.Minute
 )
 
 // ExtractInput configures a background state extraction pass after an assistant message commits.
