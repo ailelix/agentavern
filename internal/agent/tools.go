@@ -33,21 +33,41 @@ type WebTools interface {
 	WebFetch(ctx context.Context, rawURL string, offset int) (string, error)
 }
 
+// Phase identifies which execution stage is running against a Toolbox.
+type Phase string
+
+const (
+	PhaseMain    Phase = "main"
+	PhaseReview  Phase = "review"
+	PhasePolish  Phase = "polish"
+	PhaseFix     Phase = "fix"
+	PhaseExtract Phase = "extract"
+)
+
 // Toolbox holds the per-turn state and builds llm.Tool definitions for the Agent.
 type Toolbox struct {
-	Character    *model.Character
-	Lore         []model.LoreEntry
-	Branch       []model.Message
-	State        *WorkingState
-	Web          WebTools
-	StaticMacros prompt.StaticMacros
-	Render       func(tpl string) (string, error)
-	InContext    map[uint64]bool
-	Draft        *string
-	Committed    bool
-	OnEdit       func(oldText, newText string)
-	mu           sync.Mutex
-	randIntN     func(n int) int // optional test hook; defaults to rand.IntN
+	Character     *model.Character
+	Lore          []model.LoreEntry
+	Branch        []model.Message
+	State         *WorkingState
+	Web           WebTools
+	StaticMacros  prompt.StaticMacros
+	Render        func(tpl string) (string, error)
+	InContext     map[uint64]bool
+	Draft         *string
+	Committed     bool
+	OnEdit        func(oldText, newText string)
+	Phase         Phase
+	CanPatchState bool
+	mu            sync.Mutex
+	randIntN      func(n int) int // optional test hook; defaults to rand.IntN
+}
+
+// SetPhase updates the active execution phase under tb.mu.
+func (tb *Toolbox) SetPhase(phase Phase) {
+	tb.mu.Lock()
+	tb.Phase = phase
+	tb.mu.Unlock()
 }
 
 func (tb *Toolbox) isInContext(id uint64) bool {
@@ -71,68 +91,122 @@ func (tb *Toolbox) markInContext(id uint64) {
 	tb.InContext[id] = true
 }
 
-// MainTurnTools returns the tools exposed during the main narrative generation loop.
-func (tb *Toolbox) MainTurnTools() []llm.Tool {
-	tools := []llm.Tool{
+// Tools returns the single unified tool list shared by main, fallback draft, review, polish, and fix.
+// The list depends only on chat-level configuration (state enabled, web enabled), never on phase or CanPatchState.
+func (tb *Toolbox) Tools() []llm.Tool {
+	raw := []llm.Tool{
 		tb.loreSearchTool(),
 		tb.loreReadTool(),
 		tb.historySearchTool(),
 		tb.historyReadTool(),
 		tb.diceRollTool(),
+		tb.readDraftTool(),
+		tb.editDraftTool(),
+		tb.commitDraftTool(),
 	}
 	if tb.State != nil && tb.State.HasState() {
-		tools = append(tools, tb.stateGetTool(), tb.statePatchTool())
+		raw = append(raw, tb.stateGetTool(), tb.statePatchTool())
 	}
 	if tb.Web != nil {
-		tools = append(tools, tb.wikiSearchTool(), tb.webSearchTool(), tb.webFetchTool())
+		raw = append(raw, tb.wikiSearchTool(), tb.webSearchTool(), tb.webFetchTool())
+	}
+	tools := make([]llm.Tool, len(raw))
+	for i, t := range raw {
+		tools[i] = tb.gate(t)
 	}
 	return tools
 }
 
-// StateTools returns only the structured-state inspection and mutation tools.
+// StateTools returns only the structured-state inspection and mutation tools for the separate state-extraction agent.
 func (tb *Toolbox) StateTools() []llm.Tool {
 	if tb.State == nil || !tb.State.HasState() {
 		return nil
 	}
 	return []llm.Tool{
-		tb.stateGetTool(),
-		tb.statePatchTool(),
+		tb.gate(tb.stateGetTool()),
+		tb.gate(tb.statePatchTool()),
 	}
 }
 
-// ReviewTools returns the tools exposed during the optional post-draft review pass.
-func (tb *Toolbox) ReviewTools() []llm.Tool {
-	return []llm.Tool{
-		tb.readDraftTool(),
-		tb.editDraftTool(),
-		tb.commitDraftTool(),
-		tb.historySearchTool(),
-		tb.historyReadTool(),
-		tb.loreSearchTool(),
-		tb.loreReadTool(),
+func (tb *Toolbox) gate(t llm.Tool) llm.Tool {
+	inner := t.Execute
+	t.Execute = func(ctx context.Context, input json.RawMessage) (string, error) {
+		if err := tb.checkPhase(t.Name); err != nil {
+			return "", err
+		}
+		if inner == nil {
+			return "", nil
+		}
+		return inner(ctx, input)
 	}
+	return t
 }
 
-// PolishTools returns the draft, lookup, and optional web tools used by /polish.
-func (tb *Toolbox) PolishTools() []llm.Tool {
-	tools := tb.ReviewTools()
-	if tb.Web != nil {
-		tools = append(tools, tb.wikiSearchTool(), tb.webSearchTool(), tb.webFetchTool())
-	}
-	return tools
-}
+func (tb *Toolbox) checkPhase(name string) error {
+	tb.mu.Lock()
+	phase := tb.Phase
+	canPatch := tb.CanPatchState
+	tb.mu.Unlock()
 
-// FixTools returns the tools used by /fix: PolishTools plus state_get (when state is enabled)
-// and state_patch (when state is enabled and canPatchState is true).
-func (tb *Toolbox) FixTools(canPatchState bool) []llm.Tool {
-	tools := tb.PolishTools()
-	if tb.State != nil && tb.State.HasState() {
-		tools = append(tools, tb.stateGetTool())
-		if canPatchState {
-			tools = append(tools, tb.statePatchTool())
+	switch phase {
+	case PhaseMain:
+		switch name {
+		case "read_draft", "edit_draft", "commit_draft":
+			return errors.New("当前是正文生成阶段，没有可编辑的草稿，请直接输出正文")
+		case "lore_search", "lore_read", "history_search", "history_read", "dice_roll",
+			"state_get", "state_patch", "wiki_search", "web_search", "web_fetch":
+			return nil
+		}
+	case PhaseReview:
+		switch name {
+		case "read_draft", "edit_draft", "commit_draft",
+			"lore_search", "lore_read", "history_search", "history_read":
+			return nil
+		case "dice_roll":
+			return errors.New("当前是审稿阶段，不能使用 dice_roll，请基于草稿和资料核对，用 edit_draft 修改并用 commit_draft 提交")
+		case "state_get", "state_patch":
+			return errors.New("当前是审稿阶段，不能查看或修改结构化状态；请专注核对草稿并用 edit_draft / commit_draft 完成审稿")
+		case "wiki_search", "web_search", "web_fetch":
+			return errors.New("当前是审稿阶段，不能联网搜索；请基于世界书和历史记录核对草稿，用 edit_draft 修改并用 commit_draft 提交")
+		}
+	case PhasePolish:
+		switch name {
+		case "read_draft", "edit_draft", "commit_draft",
+			"lore_search", "lore_read", "history_search", "history_read",
+			"wiki_search", "web_search", "web_fetch":
+			return nil
+		case "dice_roll":
+			return errors.New("当前是润色阶段，不能使用 dice_roll，请用 edit_draft 润色草稿并调用 commit_draft，或直接输出完整新正文")
+		case "state_get", "state_patch":
+			return errors.New("当前是润色阶段，不能查看或修改结构化状态；请专注文笔润色，用 edit_draft 修改并用 commit_draft 提交，或直接输出完整新正文")
+		}
+	case PhaseFix:
+		switch name {
+		case "read_draft", "edit_draft", "commit_draft",
+			"lore_search", "lore_read", "history_search", "history_read",
+			"wiki_search", "web_search", "web_fetch",
+			"state_get":
+			return nil
+		case "state_patch":
+			if canPatch {
+				return nil
+			}
+			return errors.New("当前修改的是旧楼层，不能修改结构化状态（state_patch 不可用），只能用 state_get 查看状态；请仅修改正文")
+		case "dice_roll":
+			return errors.New("当前是修改阶段，不能使用 dice_roll，请按修改意见使用 edit_draft / commit_draft 或直接输出完整新正文")
+		}
+	case PhaseExtract:
+		switch name {
+		case "state_get", "state_patch":
+			return nil
+		default:
+			return fmt.Errorf("当前是状态提取阶段，不能使用 %s，请仅使用 state_get 或 state_patch 更新状态", name)
 		}
 	}
-	return tools
+	if phase == "" {
+		return fmt.Errorf("当前未指定运行阶段，不允许调用工具 %s，请按当前指令直接回复", name)
+	}
+	return fmt.Errorf("当前阶段（%q）不允许调用工具 %s，请按当前指令直接回复", phase, name)
 }
 
 func (tb *Toolbox) loreSearchTool() llm.Tool {
@@ -398,7 +472,7 @@ func (tb *Toolbox) historyReadTool() llm.Tool {
 func (tb *Toolbox) diceRollTool() llm.Tool {
 	return llm.Tool{
 		Name:        "dice_roll",
-		Description: "掷骰子，支持 NdM、NdM+K、NdM-K，多个项可用 + 连接（N<=100，M<=1000）",
+		Description: "掷骰子，支持 NdM、NdM+K、NdM-K，多个项可用 + 连接（N<=100，M<=1000）（仅在正文生成阶段可用）",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"expr":{"type":"string","description":"骰子表达式，例如 2d6+3"}},"required":["expr"]}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			var args struct {
@@ -427,7 +501,7 @@ func (tb *Toolbox) evalDice(expr string) (string, error) {
 func (tb *Toolbox) readDraftTool() llm.Tool {
 	return llm.Tool{
 		Name:        "read_draft",
-		Description: "读取当前草稿全文。",
+		Description: "读取当前草稿全文（仅在审稿、润色、修改阶段可用）。",
 		Schema:      json.RawMessage(`{"type":"object","properties":{}}`),
 		Execute: func(_ context.Context, _ json.RawMessage) (string, error) {
 			if tb.Draft == nil {
@@ -441,7 +515,7 @@ func (tb *Toolbox) readDraftTool() llm.Tool {
 func (tb *Toolbox) editDraftTool() llm.Tool {
 	return llm.Tool{
 		Name:        "edit_draft",
-		Description: "精确替换草稿中的一段文本，old 必须在草稿中恰好出现一次。",
+		Description: "精确替换草稿中的一段文本，old 必须在草稿中恰好出现一次（仅在审稿、润色、修改阶段可用）。",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"old":{"type":"string","description":"原文本片段"},"new":{"type":"string","description":"替换后的文本"}},"required":["old","new"]}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			var args struct {
@@ -476,7 +550,7 @@ func (tb *Toolbox) editDraftTool() llm.Tool {
 func (tb *Toolbox) commitDraftTool() llm.Tool {
 	return llm.Tool{
 		Name:        "commit_draft",
-		Description: "确认并提交当前草稿。",
+		Description: "确认并提交当前草稿（仅在审稿、润色、修改阶段可用）。",
 		Schema:      json.RawMessage(`{"type":"object","properties":{}}`),
 		Execute: func(_ context.Context, _ json.RawMessage) (string, error) {
 			tb.Committed = true
@@ -488,7 +562,7 @@ func (tb *Toolbox) commitDraftTool() llm.Tool {
 func (tb *Toolbox) stateGetTool() llm.Tool {
 	return llm.Tool{
 		Name:        "state_get",
-		Description: "读取当前结构化状态。传入 path 时返回该路径的值（JSON）及描述、更新规则、是否可扩展；path 留空时返回完整状态视图。",
+		Description: "读取当前结构化状态。传入 path 时返回该路径的值（JSON）及描述、更新规则、是否可扩展；path 留空时返回完整状态视图（仅在正文生成、修改阶段可用）。",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"可选的状态路径，如 \"理.好感度\" 或 \"背包[0]\"；留空则返回完整状态视图。"}}}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			if tb.State == nil || !tb.State.HasState() {
@@ -542,7 +616,7 @@ func (tb *Toolbox) stateGetTool() llm.Tool {
 func (tb *Toolbox) statePatchTool() llm.Tool {
 	return llm.Tool{
 		Name:        "state_patch",
-		Description: `按顺序更新当前结构化状态。op 支持 set（设置值）、add（数值增减或数组追加元素）、assign（对象合并或在可增删节点按键赋值）、remove（删除键或数组元素）。示例：{"ops":[{"op":"add","path":"理.好感度","value":5},{"op":"set","path":"理.心情","value":"开心"},{"op":"assign","path":"背包","value":"手电筒"},{"op":"remove","path":"背包","key":"旧钥匙"}]}`,
+		Description: `按顺序更新当前结构化状态。op 支持 set（设置值）、add（数值增减或数组追加元素）、assign（对象合并或在可增删节点按键赋值）、remove（删除键或数组元素）（仅在正文生成以及修改最新楼层时可用）。示例：{"ops":[{"op":"add","path":"理.好感度","value":5},{"op":"set","path":"理.心情","value":"开心"},{"op":"assign","path":"背包","value":"手电筒"},{"op":"remove","path":"背包","key":"旧钥匙"}]}`,
 		Schema:      json.RawMessage(`{"type":"object","properties":{"ops":{"type":"array","description":"按顺序执行的状态修改操作列表","items":{"type":"object","properties":{"op":{"type":"string","enum":["set","add","assign","remove"],"description":"操作类型"},"path":{"type":"string","description":"目标路径，如 \"理.好感度\" 或 \"背包\""},"key":{"description":"可选键名或下标（assign/remove 等操作时使用）"},"value":{"description":"新值、增量或要追加的内容（任意 JSON 值）"}},"required":["op","path"]}}},"required":["ops"]}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			if tb.State == nil || !tb.State.HasState() {
@@ -570,7 +644,7 @@ func (tb *Toolbox) statePatchTool() llm.Tool {
 func (tb *Toolbox) wikiSearchTool() llm.Tool {
 	return llm.Tool{
 		Name:        "wiki_search",
-		Description: "查询百科（维基百科、萌娘百科、PRTS 等）上的条目，适合查同人原作的人物、设定和剧情",
+		Description: "查询百科（维基百科、萌娘百科、PRTS 等）上的条目，适合查同人原作的人物、设定和剧情（正文生成、润色、修改阶段可用；审稿阶段不可用）",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"查询关键词"}},"required":["query"]}`),
 		Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
 			var args struct {
@@ -591,7 +665,7 @@ func (tb *Toolbox) wikiSearchTool() llm.Tool {
 func (tb *Toolbox) webSearchTool() llm.Tool {
 	return llm.Tool{
 		Name:        "web_search",
-		Description: "用搜索引擎搜索网页，返回标题、链接和摘要",
+		Description: "用搜索引擎搜索网页，返回标题、链接和摘要（正文生成、润色、修改阶段可用；审稿阶段不可用）",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"搜索关键词"}},"required":["query"]}`),
 		Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
 			var args struct {
@@ -612,7 +686,7 @@ func (tb *Toolbox) webSearchTool() llm.Tool {
 func (tb *Toolbox) webFetchTool() llm.Tool {
 	return llm.Tool{
 		Name:        "web_fetch",
-		Description: "读取网页或百科条目的正文，长文用 offset 分段读取",
+		Description: "读取网页或百科条目的正文，长文用 offset 分段读取（正文生成、润色、修改阶段可用；审稿阶段不可用）",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"网页或百科条目 URL"},"offset":{"type":"integer","description":"可选，从第几个字开始读取"}},"required":["url"]}`),
 		Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
 			var args struct {

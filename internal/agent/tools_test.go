@@ -178,11 +178,11 @@ func TestStateGetAndPatchTools(t *testing.T) {
 	ws := NewWorkingState(data, schema, nil)
 	tb := &Toolbox{State: ws}
 
-	if got := len(tb.MainTurnTools()); got != 7 {
-		t.Fatalf("expected 7 MainTurnTools when State active, got %d", got)
+	if got := len(tb.Tools()); got != 10 {
+		t.Fatalf("expected 10 Tools when State active (no Web), got %d", got)
 	}
-	if got := len((&Toolbox{}).MainTurnTools()); got != 5 {
-		t.Fatalf("expected 5 MainTurnTools when no State, got %d", got)
+	if got := len((&Toolbox{}).Tools()); got != 8 {
+		t.Fatalf("expected 8 Tools when no State (no Web), got %d", got)
 	}
 
 	fullOut, err := tb.stateGetTool().Execute(context.Background(), json.RawMessage(`{}`))
@@ -323,32 +323,45 @@ func (f *fakeWebTools) WebFetch(ctx context.Context, u string, offset int) (stri
 	return "fetch-ok:" + u, nil
 }
 
-func TestMainTurnToolsWebToggle(t *testing.T) {
-	hasName := func(tools []llm.Tool, name string) bool {
+func TestUnifiedToolsWebToggle(t *testing.T) {
+	find := func(tools []llm.Tool, name string) (llm.Tool, bool) {
 		for _, tool := range tools {
 			if tool.Name == name {
-				return true
+				return tool, true
 			}
 		}
-		return false
+		return llm.Tool{}, false
 	}
 
-	offTB := &Toolbox{}
-	offTools := offTB.MainTurnTools()
+	offTB := &Toolbox{Phase: PhaseMain}
+	offTools := offTB.Tools()
 	for _, name := range []string{"wiki_search", "web_search", "web_fetch"} {
-		if hasName(offTools, name) {
-			t.Errorf("MainTurnTools with Web==nil unexpectedly contains %s", name)
+		if _, ok := find(offTools, name); ok {
+			t.Errorf("Tools with Web==nil unexpectedly contains %s", name)
 		}
 	}
 
-	onTB := &Toolbox{Web: &fakeWebTools{}}
-	onTools := onTB.MainTurnTools()
+	onTB := &Toolbox{Web: &fakeWebTools{}, Phase: PhaseMain}
+	onTools := onTB.Tools()
 	for _, name := range []string{"wiki_search", "web_search", "web_fetch"} {
-		if !hasName(onTools, name) {
-			t.Errorf("MainTurnTools with Web!=nil missing %s", name)
+		tool, ok := find(onTools, name)
+		if !ok {
+			t.Fatalf("Tools with Web!=nil missing %s", name)
 		}
-		if hasName(onTB.ReviewTools(), name) {
-			t.Errorf("ReviewTools should not contain %s", name)
+		if _, err := tool.Execute(context.Background(), json.RawMessage(`{"query":"q","url":"https://example.com"}`)); err != nil {
+			t.Errorf("web tool %s should be allowed in main phase, got err=%v", name, err)
+		}
+	}
+
+	// Same tool list is exposed in review, but web tools must be rejected by the gate.
+	onTB.SetPhase(PhaseReview)
+	for _, name := range []string{"wiki_search", "web_search", "web_fetch"} {
+		tool, ok := find(onTB.Tools(), name)
+		if !ok {
+			t.Fatalf("Tools in review phase missing %s", name)
+		}
+		if _, err := tool.Execute(context.Background(), json.RawMessage(`{"query":"q","url":"https://example.com"}`)); err == nil {
+			t.Errorf("web tool %s should be rejected in review phase", name)
 		}
 	}
 }

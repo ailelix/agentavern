@@ -1191,14 +1191,28 @@ func TestFixOlderFloorCannotPatchState(t *testing.T) {
 	_ = st.AppendMessage(ctx, a2)
 
 	var seenTools []string
+	var getErr, patchErr error
 	svc.run = func(_ context.Context, _ *llm.Target, _ llm.Request, tools []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 		seenTools = nil
-		for _, tl := range tools {
-			seenTools = append(seenTools, tl.Name)
+		var getTool, patchTool *llm.Tool
+		for i := range tools {
+			seenTools = append(seenTools, tools[i].Name)
+			if tools[i].Name == "state_get" {
+				getTool = &tools[i]
+			}
+			if tools[i].Name == "state_patch" {
+				patchTool = &tools[i]
+			}
 		}
 		out := make(chan llm.Event, 2)
 		go func() {
 			defer close(out)
+			if getTool != nil {
+				_, getErr = getTool.Execute(context.Background(), []byte(`{}`))
+			}
+			if patchTool != nil {
+				_, patchErr = patchTool.Execute(context.Background(), []byte(`{"ops":[{"op":"add","path":"好感度","value":5}]}`))
+			}
 			out <- llm.Event{Kind: llm.EventDone}
 		}()
 		return out, nil
@@ -1208,7 +1222,7 @@ func TestFixOlderFloorCannotPatchState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Polish older floor: %v", err)
 	}
-	_ = drainDoneMessage(t, sub)
+	done := drainDoneMessage(t, sub)
 
 	var hasGet, hasPatch bool
 	for _, name := range seenTools {
@@ -1219,10 +1233,16 @@ func TestFixOlderFloorCannotPatchState(t *testing.T) {
 			hasPatch = true
 		}
 	}
-	if !hasGet {
-		t.Fatalf("expected state_get for older floor fix, got tools %v", seenTools)
+	if !hasGet || !hasPatch {
+		t.Fatalf("expected unified tool list containing state_get and state_patch for older floor fix, got tools %v", seenTools)
 	}
-	if hasPatch {
-		t.Fatalf("expected no state_patch for older floor fix, got tools %v", seenTools)
+	if getErr != nil {
+		t.Fatalf("expected state_get allowed for older floor fix, got err=%v", getErr)
+	}
+	if patchErr == nil {
+		t.Fatalf("expected state_patch rejected for older floor fix")
+	}
+	if done.StateSnapshotID != nil {
+		t.Fatalf("expected no new state snapshot for older floor fix, got %v", *done.StateSnapshotID)
 	}
 }

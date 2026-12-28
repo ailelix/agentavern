@@ -183,9 +183,9 @@ func TestCompactionHistoryReadAndBranchIsolation(t *testing.T) {
 	}
 
 	// 2. history_read still reads compacted floor #0 and #1 by original floor numbers on full branch.
-	tb := &agent.Toolbox{Branch: fullBranch}
+	tb := &agent.Toolbox{Branch: fullBranch, Phase: agent.PhaseMain}
 	var histRead llm.Tool
-	for _, tl := range tb.MainTurnTools() {
+	for _, tl := range tb.Tools() {
 		if tl.Name == "history_read" {
 			histRead = tl
 		}

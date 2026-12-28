@@ -998,42 +998,97 @@ func toolNames(tools []llm.Tool) map[string]bool {
 }
 
 func TestPolishToolSets(t *testing.T) {
-	schema := state.Schema{
-		Root: &state.Node{
-			Type: "object",
-			Properties: map[string]*state.Node{
-				"hp": {Type: "number"},
-			},
-		},
-	}
-	data, _ := state.ParseJSON([]byte(`{"hp":10}`))
-	ws := NewWorkingState(data, schema, nil)
-
-	assertExact := func(label string, tools []llm.Tool, want []string) {
+	assertAllowed := func(label string, tb *Toolbox, wantAllowed []string) {
 		t.Helper()
-		got := toolNames(tools)
-		if len(got) != len(want) {
-			t.Fatalf("%s: got %d tools %v, want %d %v", label, len(got), got, len(want), want)
+		want := make(map[string]bool, len(wantAllowed))
+		for _, name := range wantAllowed {
+			want[name] = true
 		}
-		for _, w := range want {
-			if !got[w] {
-				t.Fatalf("%s: missing tool %q (got %v)", label, w, got)
+		for _, tl := range tb.Tools() {
+			var input json.RawMessage = json.RawMessage(`{}`)
+			switch tl.Name {
+			case "lore_search", "history_search", "wiki_search", "web_search":
+				input = json.RawMessage(`{"query":"x"}`)
+			case "lore_read":
+				input = json.RawMessage(`{"id":1}`)
+			case "history_read":
+				input = json.RawMessage(`{"from":0,"to":0}`)
+			case "dice_roll":
+				input = json.RawMessage(`{"expr":"1d6"}`)
+			case "edit_draft":
+				input = json.RawMessage(`{"old":"a","new":"b"}`)
+			case "state_patch":
+				input = json.RawMessage(`{"ops":[{"op":"add","path":"hp","value":1}]}`)
+			case "web_fetch":
+				input = json.RawMessage(`{"url":"https://example.com"}`)
+			}
+			err := tb.checkPhase(tl.Name)
+			if want[tl.Name] && err != nil {
+				t.Errorf("%s: tool %s should be allowed, got err=%v", label, tl.Name, err)
+			}
+			if !want[tl.Name] {
+				if err == nil {
+					t.Errorf("%s: tool %s should be rejected by gate", label, tl.Name)
+				}
+				if _, execErr := tl.Execute(context.Background(), input); execErr == nil {
+					t.Errorf("%s: executing disallowed tool %s should return error", label, tl.Name)
+				}
 			}
 		}
 	}
 
-	base := []string{"read_draft", "edit_draft", "commit_draft", "history_search", "history_read", "lore_search", "lore_read"}
-	withWeb := append(append([]string{}, base...), "wiki_search", "web_search", "web_fetch")
+	assertExactList := func(label string, tools []llm.Tool, want []string) {
+		t.Helper()
+		got := make([]string, len(tools))
+		for i, tl := range tools {
+			got[i] = tl.Name
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %d tools %v, want %d %v", label, len(got), got, len(want), want)
+		}
+		for i, w := range want {
+			if got[i] != w {
+				t.Fatalf("%s: tool[%d]=%q, want %q (all=%v)", label, i, got[i], w, got)
+			}
+		}
+	}
 
-	tbNoWeb := &Toolbox{State: ws}
-	assertExact("polish no web", tbNoWeb.PolishTools(), base)
-	assertExact("fix no state", (&Toolbox{}).FixTools(true), base)
-	assertExact("fix state read-only", tbNoWeb.FixTools(false), append(append([]string{}, base...), "state_get"))
-	assertExact("fix state writable", tbNoWeb.FixTools(true), append(append([]string{}, base...), "state_get", "state_patch"))
+	baseList := []string{"lore_search", "lore_read", "history_search", "history_read", "dice_roll", "read_draft", "edit_draft", "commit_draft"}
+	stateList := append(append([]string{}, baseList...), "state_get", "state_patch")
+	stateWebList := append(append([]string{}, stateList...), "wiki_search", "web_search", "web_fetch")
 
-	tbWeb := &Toolbox{State: ws, Web: &fakeWebTools{}}
-	assertExact("polish with web", tbWeb.PolishTools(), withWeb)
-	assertExact("fix with web and writable state", tbWeb.FixTools(true), append(append([]string{}, withWeb...), "state_get", "state_patch"))
+	polishAllowed := []string{"read_draft", "edit_draft", "commit_draft", "history_search", "history_read", "lore_search", "lore_read"}
+	polishWebAllowed := append(append([]string{}, polishAllowed...), "wiki_search", "web_search", "web_fetch")
+
+	// Polish without web (state present: list includes state tools, gate rejects them).
+	tbPolishNoWeb := &Toolbox{State: newTestWorkingState(t), Phase: PhasePolish}
+	assertExactList("polish no web list", tbPolishNoWeb.Tools(), stateList)
+	assertAllowed("polish no web", tbPolishNoWeb, polishAllowed)
+
+	// Fix without state (no state tools in list; dice rejected).
+	tbFixNoState := &Toolbox{Phase: PhaseFix, CanPatchState: true}
+	assertExactList("fix no state list", tbFixNoState.Tools(), baseList)
+	assertAllowed("fix no state", tbFixNoState, polishAllowed)
+
+	// Fix with state read-only (state_patch in list, rejected by gate).
+	tbFixRO := &Toolbox{State: newTestWorkingState(t), Phase: PhaseFix, CanPatchState: false}
+	assertExactList("fix state read-only list", tbFixRO.Tools(), stateList)
+	assertAllowed("fix state read-only", tbFixRO, append(append([]string{}, polishAllowed...), "state_get"))
+
+	// Fix with state writable.
+	tbFixRW := &Toolbox{State: newTestWorkingState(t), Phase: PhaseFix, CanPatchState: true}
+	assertExactList("fix state writable list", tbFixRW.Tools(), stateList)
+	assertAllowed("fix state writable", tbFixRW, append(append([]string{}, polishAllowed...), "state_get", "state_patch"))
+
+	// Polish with state + web.
+	tbPolishWeb := &Toolbox{State: newTestWorkingState(t), Web: &fakeWebTools{}, Phase: PhasePolish}
+	assertExactList("polish with web list", tbPolishWeb.Tools(), stateWebList)
+	assertAllowed("polish with web", tbPolishWeb, polishWebAllowed)
+
+	// Fix with state + web + writable state.
+	tbFixWeb := &Toolbox{State: newTestWorkingState(t), Web: &fakeWebTools{}, Phase: PhaseFix, CanPatchState: true}
+	assertExactList("fix with web and writable state list", tbFixWeb.Tools(), stateWebList)
+	assertAllowed("fix with web and writable state", tbFixWeb, append(append([]string{}, polishWebAllowed...), "state_get", "state_patch"))
 }
 
 func TestFixPatchesStateAtomically(t *testing.T) {

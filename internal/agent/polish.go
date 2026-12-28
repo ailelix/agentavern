@@ -26,6 +26,9 @@ const (
 	draftToolsHint       = "局部修改请用 edit_draft 逐处替换，改完调用 commit_draft；如果需要大段重写，不要用 edit_draft 和 commit_draft，直接输出完整的新正文，它会整体替换原文；需要核对设定或历史时可以用查资料工具，不需要时不必调用"
 	fixStateWriteHint    = "当前状态已经包含这条回复造成的变化，只有修改意见涉及状态时才用 state_patch 补差额，不要重复应用"
 	fixStateReadOnlyHint = "这是旧楼层，当前只能用 state_get 查看状态，不能修改状态"
+	fixUnavailableHint   = "本阶段不可用 dice_roll"
+	polishNoDiceHint     = "本阶段不可用 dice_roll"
+	polishNoStateHint    = "本阶段不可用 dice_roll 和状态工具"
 )
 
 // rewriteMinRatio is how long (relative to the original) a tool-free final answer must be
@@ -110,6 +113,7 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 	if mode == "fix" {
 		kind = "fix"
 		inst = fixInstPrefix + "\n\n修改意见：" + rawInst
+		hints = append(hints, fixUnavailableHint)
 		if hasState {
 			if in.CanPatchState {
 				hints = append(hints, fixStateWriteHint)
@@ -124,6 +128,11 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 		}
 		if rawInst != "" {
 			inst = inst + "\n\n额外要求：" + rawInst
+		}
+		if hasState {
+			hints = append(hints, polishNoStateHint)
+		} else {
+			hints = append(hints, polishNoDiceHint)
 		}
 	}
 
@@ -182,29 +191,30 @@ func RunPolish(ctx context.Context, in PolishInput, emit func(Event)) {
 
 	inContext := collectInContextLoreIDs(promptBase, nil, in.Lore, nil, in.Render)
 
+	phase := PhasePolish
+	if mode == "fix" {
+		phase = PhaseFix
+	}
 	var edits []polishEdit
 	tb := &Toolbox{
-		Character:    in.Character,
-		Lore:         in.Lore,
-		Branch:       in.Branch,
-		State:        in.State,
-		Web:          in.Web,
-		StaticMacros: staticMacros,
-		Render:       in.Render,
-		InContext:    inContext,
-		Draft:        &draft,
+		Character:     in.Character,
+		Lore:          in.Lore,
+		Branch:        in.Branch,
+		State:         in.State,
+		Web:           in.Web,
+		StaticMacros:  staticMacros,
+		Render:        in.Render,
+		InContext:     inContext,
+		Draft:         &draft,
+		Phase:         phase,
+		CanPatchState: in.CanPatchState,
 		OnEdit: func(oldText, newText string) {
 			edits = append(edits, polishEdit{Old: oldText, New: newText})
 			emit(Event{Kind: "draft_edit", Old: oldText, New: newText})
 		},
 	}
 
-	var tools []llm.Tool
-	if mode == "fix" {
-		tools = tb.FixTools(in.CanPatchState)
-	} else {
-		tools = tb.PolishTools()
-	}
+	tools := tb.Tools()
 
 	streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
 	defer cancel()
