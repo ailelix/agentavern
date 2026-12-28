@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
@@ -480,5 +481,11 @@ func TestRunPolishAndFixToolListsMatchMain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStreamTimeoutIsThirtyMinutes(t *testing.T) {
+	if streamTimeout != 30*time.Minute {
+		t.Fatalf("streamTimeout = %v, want 30m", streamTimeout)
 	}
 }
