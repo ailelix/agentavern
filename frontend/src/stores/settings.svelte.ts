@@ -38,7 +38,8 @@ export const settingsStore: {
 	loaded: false,
 	data: {
 		default_profile_id: null,
-		background_profile_id: null,
+		background_provider_id: null,
+		background_model: '',
 		memory_update_mode: 'compaction',
 		memory_compact_ratio: 60,
 		memory_keep_ratio: 45,

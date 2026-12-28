@@ -55,23 +55,9 @@
 	let saving = $state(false);
 	let deleteConfirmOpen = $state(false);
 
-	let isBackground = $derived(
-		profile !== null && settingsStore.data.background_profile_id === profile.id
-	);
 	let isDefault = $derived(
 		profile !== null && settingsStore.data.default_profile_id === profile.id
 	);
-
-	// Role buttons follow the saved preset, since the server checks the stored profile.
-	let usesBackgroundPreset = $derived(
-		profile?.preset_id != null &&
-			presets.find((p) => p.id === profile?.preset_id)?.kind === 'background'
-	);
-
-	// A profile's kind follows its preset; the profiles holding the default / background role
-	// are limited to presets of that kind.
-	let writingPresets = $derived(isBackground ? [] : presets.filter((p) => p.kind !== 'background'));
-	let backgroundPresets = $derived(isDefault ? [] : presets.filter((p) => p.kind === 'background'));
 
 	$effect(() => {
 		if (!open) return;
@@ -91,8 +77,7 @@
 			name = '';
 			providerId = providers[0]?.id ?? 0;
 			modelId = '';
-			const firstWriting = presets.find((p) => p.kind !== 'background');
-			presetId = firstWriting?.id ?? null;
+			presetId = presets[0]?.id ?? null;
 			tempStr = '';
 			topPStr = '';
 			maxOutStr = '';
@@ -284,14 +269,10 @@
 		}
 	}
 
-	async function setRole(role: 'default' | 'background') {
+	async function setDefaultRole() {
 		if (!profile) return;
 		try {
-			const patch =
-				role === 'default'
-					? { default_profile_id: profile.id }
-					: { background_profile_id: profile.id };
-			const updated = await api.putSettings(patch);
+			const updated = await api.putSettings({ default_profile_id: profile.id });
 			settingsStore.data = updated;
 			toast('ok', t('common.saved'));
 		} catch (err) {
@@ -418,20 +399,9 @@
 				}}
 			>
 				<option value="">{t('models.noPreset')}</option>
-				{#if writingPresets.length > 0}
-					<optgroup label={t('models.writingPresets')}>
-						{#each writingPresets as pr (pr.id)}
-							<option value={String(pr.id)}>{pr.name}</option>
-						{/each}
-					</optgroup>
-				{/if}
-				{#if backgroundPresets.length > 0}
-					<optgroup label={t('models.backgroundPresets')}>
-						{#each backgroundPresets as pr (pr.id)}
-							<option value={String(pr.id)}>{pr.name}</option>
-						{/each}
-					</optgroup>
-				{/if}
+				{#each presets as pr (pr.id)}
+					<option value={String(pr.id)}>{pr.name}</option>
+				{/each}
 			</select>
 		</Field>
 
@@ -522,15 +492,9 @@
 
 		{#if profile}
 			<div class="role-actions">
-				{#if !usesBackgroundPreset}
-					<button type="button" disabled={isDefault} onclick={() => setRole('default')}>
-						{isDefault ? t('models.isDefault') : t('models.setDefault')}
-					</button>
-				{:else}
-					<button type="button" disabled={isBackground} onclick={() => setRole('background')}>
-						{isBackground ? t('models.isBackground') : t('models.setBackground')}
-					</button>
-				{/if}
+				<button type="button" disabled={isDefault} onclick={setDefaultRole}>
+					{isDefault ? t('models.isDefault') : t('models.setDefault')}
+				</button>
 			</div>
 		{/if}
 	</form>

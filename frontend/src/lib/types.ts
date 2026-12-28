@@ -491,7 +491,8 @@ export interface WikiSite {
 
 export interface Settings {
 	default_profile_id: number | null;
-	background_profile_id: number | null;
+	background_provider_id: number | null;
+	background_model: string;
 	memory_update_mode: 'compaction' | 'every_reply';
 	/** Whole percents of the chat model's context window. */
 	memory_compact_ratio: number;

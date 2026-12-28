@@ -475,8 +475,6 @@ export const api = {
 		}),
 	deletePreset: (id: number) =>
 		apiFetch<{ ok: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
-	resetPreset: (id: number) =>
-		apiFetch<{ ok: boolean }>(`/api/presets/${id}/reset`, { method: 'POST' }),
 	copyPreset: (id: number) => apiFetch<PresetItem>(`/api/presets/${id}/copy`, { method: 'POST' }),
 
 	listRegex: (scope?: string, owner?: number) => {
