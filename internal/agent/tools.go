@@ -562,7 +562,7 @@ func (tb *Toolbox) commitDraftTool() llm.Tool {
 func (tb *Toolbox) stateGetTool() llm.Tool {
 	return llm.Tool{
 		Name:        "state_get",
-		Description: "读取当前结构化状态。传入 path 时返回该路径的值（JSON）及描述、更新规则、是否可扩展；path 留空时返回完整状态视图（仅在正文生成、修改阶段可用）。",
+		Description: "读取当前结构化状态。传入 path 时返回该路径的值（JSON）及描述、更新规则、是否可扩展；path 留空时返回完整状态视图（仅在正文生成、修改、状态提取阶段可用）。",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"可选的状态路径，如 \"理.好感度\" 或 \"背包[0]\"；留空则返回完整状态视图。"}}}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			if tb.State == nil || !tb.State.HasState() {
@@ -616,7 +616,7 @@ func (tb *Toolbox) stateGetTool() llm.Tool {
 func (tb *Toolbox) statePatchTool() llm.Tool {
 	return llm.Tool{
 		Name:        "state_patch",
-		Description: `按顺序更新当前结构化状态。op 支持 set（设置值）、add（数值增减或数组追加元素）、assign（对象合并或在可增删节点按键赋值）、remove（删除键或数组元素）（仅在正文生成以及修改最新楼层时可用）。示例：{"ops":[{"op":"add","path":"理.好感度","value":5},{"op":"set","path":"理.心情","value":"开心"},{"op":"assign","path":"背包","value":"手电筒"},{"op":"remove","path":"背包","key":"旧钥匙"}]}`,
+		Description: `按顺序更新当前结构化状态。op 支持 set（设置值）、add（数值增减或数组追加元素）、assign（对象合并或在可增删节点按键赋值）、remove（删除键或数组元素）（仅在正文生成、状态提取以及修改最新楼层时可用）。示例：{"ops":[{"op":"add","path":"理.好感度","value":5},{"op":"set","path":"理.心情","value":"开心"},{"op":"assign","path":"背包","value":"手电筒"},{"op":"remove","path":"背包","key":"旧钥匙"}]}`,
 		Schema:      json.RawMessage(`{"type":"object","properties":{"ops":{"type":"array","description":"按顺序执行的状态修改操作列表","items":{"type":"object","properties":{"op":{"type":"string","enum":["set","add","assign","remove"],"description":"操作类型"},"path":{"type":"string","description":"目标路径，如 \"理.好感度\" 或 \"背包\""},"key":{"description":"可选键名或下标（assign/remove 等操作时使用）"},"value":{"description":"新值、增量或要追加的内容（任意 JSON 值）"}},"required":["op","path"]}}},"required":["ops"]}`),
 		Execute: func(_ context.Context, input json.RawMessage) (string, error) {
 			if tb.State == nil || !tb.State.HasState() {

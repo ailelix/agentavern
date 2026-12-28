@@ -257,6 +257,9 @@ func TestStateToolsWorkWithGate(t *testing.T) {
 	extractTB := &Toolbox{State: ws, Phase: PhaseExtract}
 	byName := make(map[string]llm.Tool)
 	for _, tl := range extractTB.StateTools() {
+		if !strings.Contains(tl.Description, "状态提取") {
+			t.Errorf("%s description must not tell the extraction agent it is unavailable: %s", tl.Name, tl.Description)
+		}
 		byName[tl.Name] = tl
 	}
 	if _, err := byName["state_get"].Execute(context.Background(), json.RawMessage(`{}`)); err != nil {
