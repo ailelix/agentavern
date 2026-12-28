@@ -71,7 +71,7 @@ func minUncompactableTurnTokens(branch []model.Message, opts memory.EstimateOpti
 			turnStart--
 		}
 	}
-	return memory.EstimateMessagesTokensWithOptions(branch[turnStart:end], opts)
+	return memory.EstimateMessagesTokensForBranch(branch, turnStart, opts)
 }
 
 func (s *Service) estimateBaseFixedTokens(
@@ -249,6 +249,9 @@ func (s *Service) PreviewContext(ctx context.Context, chatID uint64, profileID *
 	ratios := memory.LoadRatios(ctx, s.store)
 	estOpts := memory.EstimateOptions{
 		IncludeThoughtSignature: llm.SendsThoughtSignature(mainProf.Target),
+	}
+	if a := memory.LatestStatePatchPruneAnchorOnBranch(branch); a != nil {
+		estOpts.StatePatchPruneAnchorID = *a
 	}
 
 	baseFixed := s.estimateBaseFixedTokens(

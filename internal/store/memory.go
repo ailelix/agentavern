@@ -201,6 +201,54 @@ func equalOptUint64(a, b *uint64) bool {
 	return *a == *b
 }
 
+// MarkStatePatchPruneAnchor marks msgID as a state_patch prune boundary on chatID's active branch.
+// It verifies inside the transaction that msgID is still on chat.CurrentLeafID's active branch.
+// Returns (false, nil) if the chat or message is no longer on the active branch.
+func (s *Store) MarkStatePatchPruneAnchor(ctx context.Context, chatID, msgID uint64) (bool, error) {
+	if msgID == 0 {
+		return false, nil
+	}
+	marked := false
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ch model.Chat
+		if err := tx.First(&ch, chatID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if ch.CurrentLeafID == nil {
+			return nil
+		}
+		branch, err := branchTx(tx, *ch.CurrentLeafID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		onBranch := false
+		for _, m := range branch {
+			if m.ID == msgID {
+				onBranch = true
+				break
+			}
+		}
+		if !onBranch {
+			return nil
+		}
+		res := tx.Model(&model.Message{}).
+			Where("id = ? AND chat_id = ?", msgID, chatID).
+			Update("state_patch_prune_anchor", true)
+		if res.Error != nil {
+			return res.Error
+		}
+		marked = res.RowsAffected == 1
+		return nil
+	})
+	return marked, err
+}
+
 // ListCommittedMemoriesOnBranch returns all non-Pending MemoryVersions anchored on messages
 // along branch, ordered oldest -> newest (matching anchor order).
 func (s *Store) ListCommittedMemoriesOnBranch(ctx context.Context, branch []model.Message) ([]*model.MemoryVersion, error) {

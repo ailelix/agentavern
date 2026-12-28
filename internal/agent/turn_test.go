@@ -499,7 +499,7 @@ func TestRunPolishFixAcceptsFullRewrite(t *testing.T) {
 		var userPrompt string
 		fakeRun := func(_ context.Context, _ *llm.Target, req llm.Request, _ []llm.Tool, _ int, _ string) (<-chan llm.Event, error) {
 			last := req.Messages[len(req.Messages)-1]
-			userPrompt = last.Parts[len(last.Parts)-1].Text
+			userPrompt = last.Parts[0].Text
 			out := make(chan llm.Event, 4)
 			out <- llm.Event{Kind: llm.EventText, Step: 1, Text: tc.reply}
 			out <- llm.Event{Kind: llm.EventDone}

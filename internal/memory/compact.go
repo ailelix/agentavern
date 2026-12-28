@@ -252,6 +252,7 @@ func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, targetLeafID
 	mode := c.loadMemoryMode(ctx)
 	seenAnchors := make(map[uint64]bool)
 	chunks := 0
+	triedPrune := false
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -292,6 +293,14 @@ func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, targetLeafID
 		}
 
 		raw := RawWindow(branch, committedMem)
+		startFloor := len(branch) - len(raw)
+		estOpts := c.EstimateOpts
+		if a := LatestStatePatchPruneAnchorOnBranch(branch); a != nil {
+			estOpts.StatePatchPruneAnchorID = *a
+		} else {
+			estOpts.StatePatchPruneAnchorID = 0
+		}
+
 		var end int
 		var ok bool
 		var estTotal int
@@ -307,16 +316,20 @@ func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, targetLeafID
 				}
 			}
 			anchorRun, anchorUserIdx, _ := c.store.LatestTurnRunOnBranch(ctx, chatID, branch)
-			totalRes := EstimateTotalTokens(TotalTokensInput{
-				Branch:        branch,
-				ActiveMemory:  committedMem,
-				Model:         c.ChatModel,
-				FixedTokens:   fixed,
-				Calibration:   cal,
-				EstimateOpts:  c.EstimateOpts,
-				AnchorRun:     anchorRun,
-				AnchorUserIdx: anchorUserIdx,
-			})
+			evalTotal := func(opts EstimateOptions) TotalTokensResult {
+				return EstimateTotalTokens(TotalTokensInput{
+					Branch:        branch,
+					ActiveMemory:  committedMem,
+					Model:         c.ChatModel,
+					FixedTokens:   fixed,
+					Calibration:   cal,
+					EstimateOpts:  opts,
+					AnchorRun:     anchorRun,
+					AnchorUserIdx: anchorUserIdx,
+				})
+			}
+			totalRes := evalTotal(estOpts)
+			midpoint := (compactTrigger + keepTarget) / 2
 			mustCompactOne := forceAtLeastOne && chunks == 0
 			if !forceTarget && chunks == 0 && totalRes.Total <= compactTrigger {
 				return chunks, nil
@@ -324,7 +337,29 @@ func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, targetLeafID
 			if (forceTarget || chunks > 0) && totalRes.Total <= stopTarget && !mustCompactOne {
 				return chunks, nil
 			}
-			if EstimateMessagesTokensWithOptions(raw, c.EstimateOpts) <= 0 {
+
+			// C.1: Before calling the LLM, try advancing the state_patch prune boundary first.
+			if !triedPrune && chunks == 0 && !mustCompactOne {
+				triedPrune = true
+				if candID, canPrune := NextStatePatchPruneAnchor(branch, StatePatchKeepTurns); canPrune &&
+					HasUnprunedStatePatch(branch, startFloor, estOpts.StatePatchPruneAnchorID, candID) {
+					if marked, mErr := c.store.MarkStatePatchPruneAnchor(ctx, chatID, candID); mErr != nil {
+						return chunks, fmt.Errorf("mark state_patch prune anchor: %w", mErr)
+					} else if marked {
+						estOpts.StatePatchPruneAnchorID = candID
+						totalRes = evalTotal(estOpts)
+						if !forceTarget && totalRes.Total < midpoint {
+							return chunks, nil
+						}
+						if forceTarget && totalRes.Total <= stopTarget {
+							return chunks, nil
+						}
+					}
+				}
+			}
+
+			rawEst := EstimateMessagesTokensForBranch(branch, startFloor, estOpts)
+			if rawEst <= 0 {
 				return chunks, nil
 			}
 			desired := totalRes.Total - stopTarget
@@ -346,26 +381,25 @@ func (c *Compactor) compactLoop(ctx context.Context, chatID uint64, targetLeafID
 			if mustCompactOne && estTotal < 1 {
 				estTotal = 1
 			}
-			end, ok = selectChunkForTargetWithBudget(raw, desired, bgBudget, c.EstimateOpts)
+			end, ok = selectChunkForTargetWithBranch(branch, startFloor, desired, bgBudget, estOpts)
 		} else {
 			mustCompactOne := forceAtLeastOne && chunks == 0
-			if EstimateMessagesTokensWithOptions(raw, c.EstimateOpts) <= compactTrigger && !mustCompactOne {
+			if EstimateMessagesTokensForBranch(branch, startFloor, estOpts) <= compactTrigger && !mustCompactOne {
 				return chunks, nil
 			}
 			targetChunk := chunkTokens
 			if mustCompactOne && targetChunk <= 0 {
 				targetChunk = 1
 			}
-			end, ok = SelectChunkWithOptions(raw, targetChunk, c.EstimateOpts)
+			end, ok = selectChunkWithBranch(branch, startFloor, targetChunk, estOpts)
 			if (!ok || end <= 0) && mustCompactOne {
-				end, ok = selectChunkForTargetWithBudget(raw, 1, 0, c.EstimateOpts)
+				end, ok = selectChunkForTargetWithBranch(branch, startFloor, 1, 0, estOpts)
 			}
 		}
 		if !ok || end <= 0 {
 			return chunks, nil
 		}
 
-		startFloor := len(branch) - len(raw)
 		chunk := raw[:end]
 		anchorMsg := chunk[len(chunk)-1]
 		anchorFloor := startFloor + end - 1

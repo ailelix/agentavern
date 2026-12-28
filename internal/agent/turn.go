@@ -30,7 +30,7 @@ const (
 	callOutputMaxRunes = 500
 )
 
-const reviewInstruction = "请审稿并核对上一轮生成的草稿：核对角色设定、过往历史（必要时使用 history_search / history_read / lore_search / lore_read），如发现设定冲突、剧情前后矛盾或文笔问题请用 edit_draft 修改；确认无误后调用 commit_draft 提交。本阶段不可用 dice_roll、状态和联网工具。"
+const reviewInstruction = "请审稿并核对上一轮生成的草稿：核对角色设定与上文历史（以末尾楼层范围说明为准，上文已有的直接看上文；仅在需要已摘要的更早楼层细节时才用 history_search / history_read，设定缺失时用 lore_search / lore_read），如发现设定冲突、剧情前后矛盾或文笔问题请用 edit_draft 修改；确认无误后调用 commit_draft 提交。本阶段不可用 dice_roll、状态和联网工具。"
 
 // RunFunc matches llm.Run for dependency injection in tests.
 type RunFunc func(ctx context.Context, target *llm.Target, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
@@ -79,8 +79,9 @@ type TurnInput struct {
 	Regex             []model.RegexScript
 	Branch            []model.Message // full branch from root to parent (used for history_* tools)
 	PromptBranch      []model.Message // raw window slice for ③ context; defaults to Branch when nil
-	Memory            *model.MemoryVersion
-	UserProfile       string
+	Memory                  *model.MemoryVersion
+	StatePatchPruneAnchorID uint64
+	UserProfile             string
 	Target            *llm.Target
 	ParentMsgID       uint64
 	MaxSteps          int
@@ -247,23 +248,33 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		stateView = FormatStatePrompt(in.State)
 	}
 
+	floorByMsgID := prompt.FloorMap(in.Branch)
+	pruneAnchorID := in.StatePatchPruneAnchorID
+	if pruneAnchorID == 0 {
+		if a := memory.LatestStatePatchPruneAnchorOnBranch(in.Branch); a != nil {
+			pruneAnchorID = *a
+		}
+	}
+
 	built, err := buildFn(prompt.Input{
-		Character:     in.Character,
-		Persona:       in.Persona,
-		Preset:        in.Preset,
-		Lore:          in.Lore,
-		Lorebooks:     in.Lorebooks,
-		Regex:         in.Regex,
-		Branch:        makeBuildBranch(rawWindow),
-		Memory:        in.Memory,
-		UserProfile:   in.UserProfile,
-		StateView:     stateView,
-		Model:         in.Model,
-		Render:        renderFn,
-		Renderer:      in.Renderer,
-		PT:            ptRT,
-		ScriptInjects: in.ScriptInjects,
-		Skills:        in.Skills,
+		Character:               in.Character,
+		Persona:                 in.Persona,
+		Preset:                  in.Preset,
+		Lore:                    in.Lore,
+		Lorebooks:               in.Lorebooks,
+		Regex:                   in.Regex,
+		Branch:                  makeBuildBranch(rawWindow),
+		Memory:                  in.Memory,
+		FloorByMsgID:            floorByMsgID,
+		StatePatchPruneAnchorID: pruneAnchorID,
+		UserProfile:             in.UserProfile,
+		StateView:               stateView,
+		Model:                   in.Model,
+		Render:                  renderFn,
+		Renderer:                in.Renderer,
+		PT:                      ptRT,
+		ScriptInjects:           in.ScriptInjects,
+		Skills:                  in.Skills,
 	})
 	if err != nil {
 		emit(Event{Kind: "error", Err: fmt.Errorf("build prompt: %w", err)})
@@ -293,15 +304,17 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 	inContext := collectInContextLoreIDs(effectiveWindow, kwStep, in.Lore, ptRT, renderFn)
 
 	tb := &Toolbox{
-		Character:    in.Character,
-		Lore:         in.Lore,
-		Branch:       in.Branch,
-		State:        in.State,
-		Web:          in.Web,
-		StaticMacros: staticMacros,
-		Render:       renderFn,
-		InContext:    inContext,
-		Phase:        PhaseMain,
+		Character:           in.Character,
+		Lore:                in.Lore,
+		Branch:              in.Branch,
+		State:               in.State,
+		Web:                 in.Web,
+		StaticMacros:        staticMacros,
+		Render:              renderFn,
+		InContext:           inContext,
+		Phase:               PhaseMain,
+		HasVerbatimBoundary: true,
+		VerbatimStartFloor:  verbatimStartFloor(in.Branch, activeMem),
 	}
 	tools := tb.Tools()
 
@@ -356,22 +369,24 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 						effectiveWindow = newWindow
 					}
 					rebuilt, bErr := buildFn(prompt.Input{
-						Character:     in.Character,
-						Persona:       in.Persona,
-						Preset:        in.Preset,
-						Lore:          in.Lore,
-						Lorebooks:     in.Lorebooks,
-						Regex:         in.Regex,
-						Branch:        makeBuildBranch(effectiveWindow),
-						Memory:        activeMem,
-						UserProfile:   in.UserProfile,
-						StateView:     stateView,
-						Model:         in.Model,
-						Render:        renderFn,
-						Renderer:      in.Renderer,
-						PT:            ptRT,
-						ScriptInjects: in.ScriptInjects,
-						Skills:        in.Skills,
+						Character:               in.Character,
+						Persona:                 in.Persona,
+						Preset:                  in.Preset,
+						Lore:                    in.Lore,
+						Lorebooks:               in.Lorebooks,
+						Regex:                   in.Regex,
+						Branch:                  makeBuildBranch(effectiveWindow),
+						Memory:                  activeMem,
+						FloorByMsgID:            floorByMsgID,
+						StatePatchPruneAnchorID: pruneAnchorID,
+						UserProfile:             in.UserProfile,
+						StateView:               stateView,
+						Model:                   in.Model,
+						Render:                  renderFn,
+						Renderer:                in.Renderer,
+						PT:                      ptRT,
+						ScriptInjects:           in.ScriptInjects,
+						Skills:                  in.Skills,
 					})
 					if bErr != nil {
 						finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), append(stepSummaries, res.summaries...), res.reasoning, fmt.Errorf("rebuild prompt after overflow compaction: %w", bErr), emit)
@@ -379,6 +394,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 					}
 					built = rebuilt
 					tb.InContext = collectInContextLoreIDs(effectiveWindow, kwStep, in.Lore, ptRT, renderFn)
+					tb.SetVerbatimBoundary(true, verbatimStartFloor(in.Branch, activeMem))
 					continue
 				}
 				if compErr != nil {
@@ -579,6 +595,11 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		id := activeMem.ID
 		memVerID = &id
 	}
+	var pruneAnchorPtr *uint64
+	if pruneAnchorID > 0 {
+		id := pruneAnchorID
+		pruneAnchorPtr = &id
+	}
 	breakdownJSON := buildContextBreakdownJSON(built.Sections, tools, loopTranscript, draftUsage, stepSummaries, reviewUsage)
 
 	stepsBytes, _ := json.Marshal(turnRunSteps{
@@ -586,15 +607,16 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		Reasoning: reasoningBuf.String(),
 	})
 	if err := in.Store.FinishAgentRunWithMetrics(ctx, run.ID, "done", "", model.LongText(stepsBytes), totalUsage, store.AgentRunMetrics{
-		TTFTMs:            metrics.TTFTMs,
-		FirstTokenMs:      metrics.FirstTokenMs,
-		TPS:               metrics.TPS,
-		DurationMs:        metrics.DurationMs,
-		CostUSD:           costUSD,
-		CostSource:        costSource,
-		FirstPromptTokens: firstPromptTokens,
-		MemoryVersionID:   memVerID,
-		ContextBreakdown:  breakdownJSON,
+		TTFTMs:                  metrics.TTFTMs,
+		FirstTokenMs:            metrics.FirstTokenMs,
+		TPS:                     metrics.TPS,
+		DurationMs:              metrics.DurationMs,
+		CostUSD:                 costUSD,
+		CostSource:              costSource,
+		FirstPromptTokens:       firstPromptTokens,
+		MemoryVersionID:         memVerID,
+		StatePatchPruneAnchorID: pruneAnchorPtr,
+		ContextBreakdown:        breakdownJSON,
 	}); err != nil {
 		log.Warn("finish agent run failed", "run_id", run.ID, "err", err)
 	}

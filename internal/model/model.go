@@ -316,8 +316,9 @@ type Message struct {
 	ToolEvents      LongText `gorm:"type:text"`
 	CompatVars      LongText `gorm:"type:text"`
 	StateSnapshotID *uint64
-	MemoryVersionID *uint64
-	IsHidden        bool     `gorm:"not null;default:false"`
+	MemoryVersionID       *uint64
+	StatePatchPruneAnchor bool     `gorm:"not null;default:false"`
+	IsHidden              bool     `gorm:"not null;default:false"`
 	Extra           LongText `gorm:"type:text"`
 }
 
@@ -489,9 +490,10 @@ type AgentRun struct {
 	DurationMs        int64
 	CostUSD           *float64
 	CostSource        string `gorm:"size:16"` // upstream | estimated | mixed (empty on legacy rows -> estimated)
-	FirstPromptTokens int64
-	MemoryVersionID   *uint64
-	ContextBreakdown  LongText `gorm:"type:text"`
+	FirstPromptTokens       int64
+	MemoryVersionID         *uint64
+	StatePatchPruneAnchorID *uint64
+	ContextBreakdown        LongText `gorm:"type:text"`
 }
 
 type SchemaVersion struct {

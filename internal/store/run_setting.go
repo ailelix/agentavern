@@ -39,9 +39,10 @@ type AgentRunMetrics struct {
 	DurationMs        int64
 	CostUSD           *float64
 	CostSource        string
-	FirstPromptTokens int64
-	MemoryVersionID   *uint64
-	ContextBreakdown  model.LongText
+	FirstPromptTokens       int64
+	MemoryVersionID         *uint64
+	StatePatchPruneAnchorID *uint64
+	ContextBreakdown        model.LongText
 }
 
 // FinishAgentRun updates the status, error, steps, and token usage of an AgentRun.
@@ -58,7 +59,7 @@ func (s *Store) FinishAgentRunWithMetrics(ctx context.Context, id uint64, status
 			"status", "error", "steps", "usage",
 			"ttft_ms", "first_token_ms", "tps", "duration_ms",
 			"cost_usd", "cost_source", "first_prompt_tokens", "memory_version_id",
-			"context_breakdown",
+			"state_patch_prune_anchor_id", "context_breakdown",
 		).
 		Updates(&model.AgentRun{
 			Status:            status,
@@ -71,9 +72,10 @@ func (s *Store) FinishAgentRunWithMetrics(ctx context.Context, id uint64, status
 			DurationMs:        m.DurationMs,
 			CostUSD:           m.CostUSD,
 			CostSource:        m.CostSource,
-			FirstPromptTokens: m.FirstPromptTokens,
-			MemoryVersionID:   m.MemoryVersionID,
-			ContextBreakdown:  m.ContextBreakdown,
+			FirstPromptTokens:       m.FirstPromptTokens,
+			MemoryVersionID:         m.MemoryVersionID,
+			StatePatchPruneAnchorID: m.StatePatchPruneAnchorID,
+			ContextBreakdown:        m.ContextBreakdown,
 		}).Error
 }
 

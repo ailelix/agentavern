@@ -149,29 +149,38 @@ func sameMemoryVersion(runMVID *uint64, active *model.MemoryVersion) bool {
 	return runID == activeID
 }
 
+func sameStatePatchAnchor(runAnchorID *uint64, activeAnchorID uint64) bool {
+	var runID uint64
+	if runAnchorID != nil {
+		runID = *runAnchorID
+	}
+	return runID == activeAnchorID
+}
+
 // EstimateTotalTokens computes T (estimated next-request prompt tokens, including F and history).
 //
-// A.1: If AnchorRun exists on the branch for the same model and memory version with
-// FirstPromptTokens > 0, T = FirstPromptTokens + calibrated estimate of messages added after
-// AnchorUserIdx plus PendingUserText.
+// A.1: If AnchorRun exists on the branch for the same model, memory version, and state_patch
+// prune anchor with FirstPromptTokens > 0, T = FirstPromptTokens + calibrated estimate of
+// messages added after AnchorUserIdx plus PendingUserText.
 // A.2: Otherwise, T = calibrated estimate of FixedTokens + RawWindow(Branch, ActiveMemory) + PendingUserText.
 func EstimateTotalTokens(in TotalTokensInput) TotalTokensResult {
 	cal := ClampCalibrationFactor(in.Calibration)
 	raw := RawWindow(in.Branch, in.ActiveMemory)
-	rawEst := EstimateMessagesTokensWithOptions(raw, in.EstimateOpts)
+	rawStartIdx := len(in.Branch) - len(raw)
+	rawEst := EstimateMessagesTokensForBranch(in.Branch, rawStartIdx, in.EstimateOpts)
 	pendingEst := EstimateTokens(in.PendingUserText)
 	fixedEst := max(0, in.FixedTokens)
 
-	// A.1: Same model, recorded first_prompt_tokens, valid user anchor index, and unchanged memory version.
+	// A.1: Same model, recorded first_prompt_tokens, valid user anchor index, unchanged memory version and prune anchor.
 	if in.AnchorRun != nil &&
 		in.Model != "" &&
 		in.AnchorRun.Model == in.Model &&
 		in.AnchorRun.FirstPromptTokens > 0 &&
 		in.AnchorUserIdx >= 0 &&
 		in.AnchorUserIdx < len(in.Branch) &&
-		sameMemoryVersion(in.AnchorRun.MemoryVersionID, in.ActiveMemory) {
-		deltaMsgs := in.Branch[in.AnchorUserIdx+1:]
-		deltaEst := EstimateMessagesTokensWithOptions(deltaMsgs, in.EstimateOpts) + pendingEst
+		sameMemoryVersion(in.AnchorRun.MemoryVersionID, in.ActiveMemory) &&
+		sameStatePatchAnchor(in.AnchorRun.StatePatchPruneAnchorID, in.EstimateOpts.StatePatchPruneAnchorID) {
+		deltaEst := EstimateMessagesTokensForBranch(in.Branch, in.AnchorUserIdx+1, in.EstimateOpts) + pendingEst
 		return TotalTokensResult{
 			Total:       int(in.AnchorRun.FirstPromptTokens) + scaleTokens(deltaEst, cal),
 			UsedActual:  true,

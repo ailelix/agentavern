@@ -22,6 +22,9 @@ type EstimateOptions struct {
 	// IncludeThoughtSignature should be true only for providers that actually send persisted
 	// thought_signature fields on tool calls (native Google/Gemini paths).
 	IncludeThoughtSignature bool
+	// StatePatchPruneAnchorID, when > 0, omits state_patch calls and results in pairs for all
+	// messages at or before the anchored message on the branch.
+	StatePatchPruneAnchorID uint64
 }
 
 // EstimateTokens estimates token count without a tokenizer:
@@ -40,10 +43,17 @@ func EstimateMessageTokens(m model.Message) int {
 // EstimateMessageTokensWithOptions estimates tokens for a message's content and replayed tool events
 // according to opts. Hidden messages count as 0 tokens.
 func EstimateMessageTokensWithOptions(m model.Message, opts EstimateOptions) int {
+	return EstimateMessageTokensForPrune(m, opts, false)
+}
+
+// EstimateMessageTokensForPrune estimates tokens for m, pruning paired state_patch calls/results
+// when pruneStatePatch is true and always compacting unpruned state_patch results.
+// Hidden messages count as 0 tokens.
+func EstimateMessageTokensForPrune(m model.Message, opts EstimateOptions, pruneStatePatch bool) int {
 	if m.IsHidden {
 		return 0
 	}
-	return EstimateTokens(string(m.Content)) + estimateToolEventsTokens(string(m.ToolEvents), opts)
+	return EstimateTokens(string(m.Content)) + estimateToolEventsTokens(string(m.ToolEvents), opts, pruneStatePatch)
 }
 
 // EstimateMessagesTokens sums EstimateMessageTokens across msgs.
@@ -51,16 +61,31 @@ func EstimateMessagesTokens(msgs []model.Message) int {
 	return EstimateMessagesTokensWithOptions(msgs, EstimateOptions{})
 }
 
-// EstimateMessagesTokensWithOptions sums EstimateMessageTokensWithOptions across msgs.
+// EstimateMessagesTokensWithOptions sums EstimateMessageTokensWithOptions across msgs,
+// honoring opts.StatePatchPruneAnchorID when the anchor is present in msgs.
 func EstimateMessagesTokensWithOptions(msgs []model.Message, opts EstimateOptions) int {
+	return EstimateMessagesTokensForBranch(msgs, 0, opts)
+}
+
+// EstimateMessagesTokensForBranch estimates tokens for branch[startIdx:], resolving
+// opts.StatePatchPruneAnchorID against the full branch so anchors before startIdx are honored.
+func EstimateMessagesTokensForBranch(branch []model.Message, startIdx int, opts EstimateOptions) int {
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if startIdx >= len(branch) {
+		return 0
+	}
+	anchorIdx := PruneAnchorIndex(branch, opts.StatePatchPruneAnchorID)
 	total := 0
-	for _, m := range msgs {
-		total += EstimateMessageTokensWithOptions(m, opts)
+	for i := startIdx; i < len(branch); i++ {
+		prune := anchorIdx >= 0 && i <= anchorIdx
+		total += EstimateMessageTokensForPrune(branch[i], opts, prune)
 	}
 	return total
 }
 
-func estimateToolEventsTokens(raw string, opts EstimateOptions) int {
+func estimateToolEventsTokens(raw string, opts EstimateOptions, pruneStatePatch bool) int {
 	if raw == "" {
 		return 0
 	}
@@ -71,13 +96,17 @@ func estimateToolEventsTokens(raw string, opts EstimateOptions) int {
 	}
 	total := 0
 	for _, step := range te.Steps {
-		for _, c := range step.Calls {
+		filtered := FilterToolStepForReplay(step, pruneStatePatch)
+		if filtered == nil {
+			continue
+		}
+		for _, c := range filtered.Calls {
 			total += EstimateTokens(c.Name + string(c.Input))
 			if opts.IncludeThoughtSignature && c.ThoughtSignature != "" {
 				total += EstimateTokens(c.ThoughtSignature)
 			}
 		}
-		for _, r := range step.Results {
+		for _, r := range filtered.Results {
 			total += EstimateTokens(r.Output)
 		}
 	}
@@ -109,12 +138,19 @@ func SelectChunk(raw []model.Message, chunkTokens int) (end int, ok bool) {
 
 // SelectChunkWithOptions is SelectChunk using opts for message token estimation.
 func SelectChunkWithOptions(raw []model.Message, chunkTokens int, opts EstimateOptions) (end int, ok bool) {
-	if chunkTokens <= 0 || len(raw) == 0 {
+	return selectChunkWithBranch(raw, 0, chunkTokens, opts)
+}
+
+func selectChunkWithBranch(branch []model.Message, startIdx, chunkTokens int, opts EstimateOptions) (end int, ok bool) {
+	if chunkTokens <= 0 || startIdx < 0 || startIdx >= len(branch) {
 		return 0, false
 	}
+	raw := branch[startIdx:]
+	anchorIdx := PruneAnchorIndex(branch, opts.StatePatchPruneAnchorID)
 	acc := 0
 	for i, m := range raw {
-		acc += EstimateMessageTokensWithOptions(m, opts)
+		prune := anchorIdx >= 0 && startIdx+i <= anchorIdx
+		acc += EstimateMessageTokensForPrune(m, opts, prune)
 		if acc >= chunkTokens && m.Role == "assistant" {
 			candidateEnd := i + 1
 			if hasCompleteTurn(raw[candidateEnd:]) {
@@ -237,9 +273,15 @@ func lastIndexString(s, sep string) int {
 // possible; if even the first compactable turn exceeds bgBudget, it returns that single turn so
 // oversized messages inside it can be split and folded sequentially (E.4).
 func selectChunkForTargetWithBudget(raw []model.Message, desiredTokens, bgBudget int, opts EstimateOptions) (end int, ok bool) {
-	if desiredTokens <= 0 || len(raw) == 0 {
+	return selectChunkForTargetWithBranch(raw, 0, desiredTokens, bgBudget, opts)
+}
+
+func selectChunkForTargetWithBranch(branch []model.Message, startIdx, desiredTokens, bgBudget int, opts EstimateOptions) (end int, ok bool) {
+	if desiredTokens <= 0 || startIdx < 0 || startIdx >= len(branch) {
 		return 0, false
 	}
+	raw := branch[startIdx:]
+	anchorIdx := PruneAnchorIndex(branch, opts.StatePatchPruneAnchorID)
 	effectiveTarget := desiredTokens
 	if bgBudget > 0 && effectiveTarget > bgBudget {
 		effectiveTarget = bgBudget
@@ -248,7 +290,8 @@ func selectChunkForTargetWithBudget(raw []model.Message, desiredTokens, bgBudget
 	lastFitEnd := 0
 	firstValidEnd := 0
 	for i, m := range raw {
-		acc += EstimateMessageTokensWithOptions(m, opts)
+		prune := anchorIdx >= 0 && startIdx+i <= anchorIdx
+		acc += EstimateMessageTokensForPrune(m, opts, prune)
 		if m.Role == "assistant" {
 			candidateEnd := i + 1
 			if hasCompleteTurn(raw[candidateEnd:]) {

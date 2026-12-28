@@ -164,6 +164,18 @@ func (s *Store) BranchChat(ctx context.Context, messageID uint64) (*model.Chat, 
 			}
 		}
 
+		// Copy StatePatchPruneAnchor flags onto cloned messages.
+		for i, oldMsg := range path {
+			if !oldMsg.StatePatchPruneAnchor {
+				continue
+			}
+			if err := tx.Model(&model.Message{}).
+				Where("id = ?", newMsgs[i].ID).
+				Update("state_patch_prune_anchor", true).Error; err != nil {
+				return err
+			}
+		}
+
 		// Copy StateSchema if present.
 		var ss model.StateSchema
 		if err := tx.Where("chat_id = ?", origChat.ID).First(&ss).Error; err == nil {

@@ -897,6 +897,10 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 		return nil, err
 	}
 	rawWindow := memory.RawWindow(branch, activeMem)
+	var pruneAnchorID uint64
+	if a := memory.LatestStatePatchPruneAnchorOnBranch(branch); a != nil {
+		pruneAnchorID = *a
+	}
 	var initData *state.OrderedValue
 	if ws != nil && ws.HasState() {
 		initData = ws.InitialData
@@ -940,9 +944,10 @@ func (s *Service) Polish(ctx context.Context, messageID uint64, mode, instructio
 			Lorebooks:     turnCtx.lorebooks,
 			Regex:         turnCtx.regexes,
 			Branch:        branch,
-			PromptBranch:  rawWindow,
-			Memory:        activeMem,
-			UserProfile:   turnCtx.userProfile,
+			PromptBranch:            rawWindow,
+			Memory:                  activeMem,
+			StatePatchPruneAnchorID: pruneAnchorID,
+			UserProfile:             turnCtx.userProfile,
 			Target:        turnCtx.target,
 			TargetMsg:     targetMsg,
 			Mode:          mode,
@@ -1322,9 +1327,16 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 	hasState := ws != nil && ws.HasState()
 	ratios := memory.LoadRatios(ctx, s.store)
 	available := memory.AvailableTokens(tc.maxContextTokens, tc.maxOutputTokens)
-	estOpts := memory.EstimateOptions{
-		IncludeThoughtSignature: llm.SendsThoughtSignature(tc.target),
+	estOptsFor := func(curBranch []model.Message) memory.EstimateOptions {
+		opts := memory.EstimateOptions{
+			IncludeThoughtSignature: llm.SendsThoughtSignature(tc.target),
+		}
+		if a := memory.LatestStatePatchPruneAnchorOnBranch(curBranch); a != nil {
+			opts.StatePatchPruneAnchorID = *a
+		}
+		return opts
 	}
+	estOpts := estOptsFor(branch)
 	// Use nil renderFn/ptRT here so sizing never double-executes EJS/PT variable side effects.
 	baseFixed := s.estimateBaseFixedTokens(
 		ctx, tc.chat, tc.char, tc.persona, tc.preset, tc.lore, tc.lorebooks, tc.regexes, tc.skills,
@@ -1351,7 +1363,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 			ContextWindow:  tc.maxContextTokens,
 			Ratios:         ratios,
 			Calibration:    cal,
-			EstimateOpts:   estOpts,
+			EstimateOpts:   estOptsFor(curBranch),
 			AnchorRun:      anchorRun,
 			AnchorUserIdx:  anchorUserIdx,
 			FixedTokensFor: fixedFor,
@@ -1388,12 +1400,38 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 		}
 		activeMem := sel.Memory
 
-		// Section E: pre-send check. If T <= U, send immediately without waiting for background compaction.
+		// Section C.1 / E: pre-send check. If T <= U, send immediately without waiting for background compaction.
 		if sel.Total.Total > available {
+			curOpts := estOptsFor(branch)
+			if candID, canPrune := memory.NextStatePatchPruneAnchor(branch, memory.StatePatchKeepTurns); canPrune {
+				rawStart := len(branch) - len(memory.RawWindow(branch, activeMem))
+				if memory.HasUnprunedStatePatch(branch, rawStart, curOpts.StatePatchPruneAnchorID, candID) {
+					if marked, mErr := s.store.MarkStatePatchPruneAnchor(ctx, tc.chat.ID, candID); mErr != nil {
+						out <- Event{Kind: "error", Err: fmt.Errorf("mark state_patch prune anchor: %w", mErr)}
+						return
+					} else if marked {
+						reloadedBranch, bErr := s.store.Branch(ctx, parentMsgID)
+						if bErr != nil {
+							out <- Event{Kind: "error", Err: fmt.Errorf("reload branch after state_patch prune: %w", bErr)}
+							return
+						}
+						branch = reloadedBranch
+						sel, cal, sErr = selectActive(ctx, branch)
+						if sErr != nil {
+							out <- Event{Kind: "error", Err: sErr}
+							return
+						}
+						activeMem = sel.Memory
+					}
+				}
+			}
+		}
+		if sel.Total.Total > available {
+			curOpts := estOptsFor(branch)
 			curMemTok := memory.EstimateTokens(memory.Format(activeMem))
 			memMinTok := max(curMemTok, minMemoryReserveForPreflight)
 			fixedMin := memory.ScaleTokens(baseFixed+memMinTok, cal)
-			lastTurnTok := memory.ScaleTokens(minUncompactableTurnTokens(branch, estOpts), cal)
+			lastTurnTok := memory.ScaleTokens(minUncompactableTurnTokens(branch, curOpts), cal)
 			if fixedMin+lastTurnTok > available {
 				out <- Event{Kind: "error", Err: unfittableFixedError(fixedMin, available)}
 				return
@@ -1429,22 +1467,27 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 		}
 
 		rawWindow := memory.RawWindow(branch, activeMem)
+		var pruneAnchorID uint64
+		if a := memory.LatestStatePatchPruneAnchorOnBranch(branch); a != nil {
+			pruneAnchorID = *a
+		}
 
 		agent.RunTurn(ctx, agent.TurnInput{
-			Store:            s.store,
-			Log:              s.log,
-			RunFn:            s.resolveRunFunc(),
-			BuildFn:          s.resolveBuildFunc(),
-			Chat:             tc.chat,
-			Character:        tc.char,
-			Persona:          tc.persona,
-			Preset:           tc.preset,
-			Lore:             tc.lore,
-			Lorebooks:        tc.lorebooks,
-			Regex:            tc.regexes,
-			Branch:           branch,
-			PromptBranch:     rawWindow,
-			Memory:           activeMem,
+			Store:                   s.store,
+			Log:                     s.log,
+			RunFn:                   s.resolveRunFunc(),
+			BuildFn:                 s.resolveBuildFunc(),
+			Chat:                    tc.chat,
+			Character:               tc.char,
+			Persona:                 tc.persona,
+			Preset:                  tc.preset,
+			Lore:                    tc.lore,
+			Lorebooks:               tc.lorebooks,
+			Regex:                   tc.regexes,
+			Branch:                  branch,
+			PromptBranch:            rawWindow,
+			Memory:                  activeMem,
+			StatePatchPruneAnchorID: pruneAnchorID,
 			UserProfile:      tc.userProfile,
 			Target:           tc.target,
 			ParentMsgID:      parentMsgID,
