@@ -29,6 +29,7 @@ registerHooks({
 });
 
 let CompatGenerateRunner: typeof CompatGenerateRunnerType;
+let DEFAULT_CALL_GENERATE_TIMEOUT_MS: typeof import('./generate.ts').DEFAULT_CALL_GENERATE_TIMEOUT_MS;
 let ORDERED_PROMPT_PLACEHOLDERS: typeof import('./generate.ts').ORDERED_PROMPT_PLACEHOLDERS;
 let STREAM_REASONING_RECEIVED_FULLY: typeof import('./generate.ts').STREAM_REASONING_RECEIVED_FULLY;
 let STREAM_REASONING_RECEIVED_INCREMENTALLY: typeof import('./generate.ts').STREAM_REASONING_RECEIVED_INCREMENTALLY;
@@ -36,6 +37,7 @@ let STREAM_REASONING_RECEIVED_INCREMENTALLY: typeof import('./generate.ts').STRE
 before(async () => {
 	const mod = await import('./generate.ts');
 	CompatGenerateRunner = mod.CompatGenerateRunner;
+	DEFAULT_CALL_GENERATE_TIMEOUT_MS = mod.DEFAULT_CALL_GENERATE_TIMEOUT_MS;
 	ORDERED_PROMPT_PLACEHOLDERS = mod.ORDERED_PROMPT_PLACEHOLDERS;
 	STREAM_REASONING_RECEIVED_FULLY = mod.STREAM_REASONING_RECEIVED_FULLY;
 	STREAM_REASONING_RECEIVED_INCREMENTALLY = mod.STREAM_REASONING_RECEIVED_INCREMENTALLY;
@@ -692,4 +694,43 @@ describe('CompatGenerateRunner — runCallGenerate (LittleWhiteBox contract)', (
 			});
 		});
 	}
+
+	it('defaults callGenerate timeout to 600_000ms', async (t) => {
+		assert.equal(DEFAULT_CALL_GENERATE_TIMEOUT_MS, 600_000);
+		t.mock.timers.enable({ apis: ['setTimeout'] });
+		const { runner } = createHarness({
+			apiGenerateFull: async (_chatId, _req, signal) =>
+				await new Promise<CompatGenerateResult>((_resolve, reject) => {
+					signal?.addEventListener(
+						'abort',
+						() => {
+							const err = new Error('aborted');
+							err.name = 'AbortError';
+							reject(err);
+						},
+						{ once: true }
+					);
+				})
+		});
+		const pending = runner.runCallGenerate({ userInput: 'slow-default' });
+		let settled = false;
+		pending.then(
+			() => {
+				settled = true;
+			},
+			() => {
+				settled = true;
+			}
+		);
+		t.mock.timers.tick(599_999);
+		await Promise.resolve();
+		assert.equal(settled, false);
+		t.mock.timers.tick(1);
+		await assert.rejects(pending, (err: unknown) => {
+			const obj = err as CallGenerateError;
+			assert.equal(obj.code, 'TIMEOUT');
+			assert.equal((obj.details as { timeoutMs?: number }).timeoutMs, 600_000);
+			return true;
+		});
+	});
 });

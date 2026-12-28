@@ -25,7 +25,7 @@ var systemPromptMD string
 const (
 	maxSignalsPerRun  = 40
 	defaultMaxSteps   = 16
-	agentRunTimeout   = 5 * time.Minute
+	agentRunTimeout   = 10 * time.Minute
 	signalTextMaxRune = 3000
 	userMsgMaxRune    = 2000
 	userMsgMaxCount   = 20

@@ -29,7 +29,7 @@ import (
 
 const (
 	maxCompatImageBytes = 10 << 20 // 10 MiB decoded limit
-	generateTimeout     = 3 * time.Minute
+	generateTimeout     = 10 * time.Minute
 )
 
 // ErrInvalidGenerateRequest indicates a compat generate request failed validation (maps to HTTP 400).

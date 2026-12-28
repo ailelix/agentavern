@@ -26,7 +26,7 @@ import type {
 export const STREAM_REASONING_RECEIVED_FULLY = 'js_stream_reasoning_received_fully';
 export const STREAM_REASONING_RECEIVED_INCREMENTALLY = 'js_stream_reasoning_received_incrementally';
 
-export const DEFAULT_CALL_GENERATE_TIMEOUT_MS = 300_000;
+export const DEFAULT_CALL_GENERATE_TIMEOUT_MS = 600_000;
 
 export const ORDERED_PROMPT_PLACEHOLDERS = [
 	'world_info_before',
@@ -101,7 +101,7 @@ export interface CallGenerateExtendedOptions extends CallGenerateOptions {
 		overrides?: CompatGenerateOverrides;
 		[key: string]: unknown;
 	};
-	/** Timeout in milliseconds (defaults to 300s). */
+	/** Timeout in milliseconds (defaults to 600s). */
 	timeoutMs?: number;
 }
 

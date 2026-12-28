@@ -19,7 +19,7 @@ import (
 
 const (
 	extractMaxSteps = 4
-	extractTimeout  = 5 * time.Minute
+	extractTimeout  = 10 * time.Minute
 )
 
 // ExtractInput configures a background state extraction pass after an assistant message commits.
@@ -113,7 +113,7 @@ func RunStateExtract(ctx context.Context, in ExtractInput) error {
 		},
 	}
 
-	tb := &Toolbox{State: ws}
+	tb := &Toolbox{State: ws, Phase: PhaseExtract}
 	runCtx, cancel := context.WithTimeout(ctx, extractTimeout)
 	defer cancel()
 

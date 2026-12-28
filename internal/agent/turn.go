@@ -25,12 +25,12 @@ import (
 const (
 	defaultMaxSteps    = 16
 	reviewMaxSteps     = 6
-	streamTimeout      = 10 * time.Minute
+	streamTimeout      = 30 * time.Minute
 	callInputMaxRunes  = 300
 	callOutputMaxRunes = 500
 )
 
-const reviewInstruction = "请审稿并核对上一轮生成的草稿：核对角色设定、过往历史（必要时使用 history_search / history_read / lore_search / lore_read），如发现设定冲突、剧情前后矛盾或文笔问题请用 edit_draft 修改；确认无误后调用 commit_draft 提交。"
+const reviewInstruction = "请审稿并核对上一轮生成的草稿：核对角色设定、过往历史（必要时使用 history_search / history_read / lore_search / lore_read），如发现设定冲突、剧情前后矛盾或文笔问题请用 edit_draft 修改；确认无误后调用 commit_draft 提交。本阶段不可用 dice_roll、状态和联网工具。"
 
 // RunFunc matches llm.Run for dependency injection in tests.
 type RunFunc func(ctx context.Context, target *llm.Target, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
@@ -326,8 +326,9 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		StaticMacros: staticMacros,
 		Render:       renderFn,
 		InContext:    inContext,
+		Phase:        PhaseMain,
 	}
-	mainTools := tb.MainTurnTools()
+	tools := tb.Tools()
 
 	var stepSummaries []stepSummary
 	if kwSummary != nil {
@@ -336,7 +337,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 
 	// Step 2: Main Agent loop.
 	rec := newMetricsRecorder(time.Now)
-	evCh, err := runFn(streamCtx, in.Target, built.Request, mainTools, maxSteps, "auto")
+	evCh, err := runFn(streamCtx, in.Target, built.Request, tools, maxSteps, "auto")
 	if err != nil {
 		finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, "", err, emit)
 		return
@@ -385,7 +386,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		draftMsgs = append(draftMsgs, built.Request.Messages...)
 		draftMsgs = append(draftMsgs, loopTranscript...)
 
-		fallbackCh, err := runFn(streamCtx, in.Target, llm.Request{Messages: draftMsgs}, mainTools, 1, "none")
+		fallbackCh, err := runFn(streamCtx, in.Target, llm.Request{Messages: draftMsgs}, tools, 1, "none")
 		if err != nil {
 			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 			return
@@ -410,6 +411,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 
 	// Step 4: Optional review loop (tool calls here are NOT written to ToolEvents).
 	if in.ReviewEnabled {
+		tb.SetPhase(PhaseReview)
 		tb.Draft = &draft
 		tb.OnEdit = func(oldText, newText string) {
 			emit(Event{Kind: "draft_edit", Old: oldText, New: newText})
@@ -429,7 +431,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 			Parts: []llm.Part{{Text: reviewInstructionFor(in.Skills)}},
 		})
 
-		revCh, err := runFn(streamCtx, in.Target, llm.Request{Messages: reviewMsgs}, tb.ReviewTools(), reviewMaxSteps, "auto")
+		revCh, err := runFn(streamCtx, in.Target, llm.Request{Messages: reviewMsgs}, tools, reviewMaxSteps, "auto")
 		if err != nil {
 			finishFailedRun(ctx, in.Store, log, run.ID, in.Target.SecretValues(), stepSummaries, reasoningBuf.String(), err, emit)
 			return
@@ -525,7 +527,7 @@ func RunTurn(ctx context.Context, in TurnInput, emit func(Event)) {
 		pricing = in.Target.Pricing
 	}
 	metrics := rec.finish(draftStep, draft, totalUsage, pricing)
-	breakdownJSON := buildContextBreakdownJSON(built.Sections, mainTools, loopTranscript, draftUsage, stepSummaries, reviewUsage)
+	breakdownJSON := buildContextBreakdownJSON(built.Sections, tools, loopTranscript, draftUsage, stepSummaries, reviewUsage)
 
 	stepsBytes, _ := json.Marshal(turnRunSteps{
 		Steps:     stepSummaries,
