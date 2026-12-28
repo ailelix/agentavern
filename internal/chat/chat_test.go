@@ -16,6 +16,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"github.com/ailelix/AgenTavern/internal/jobs"
 	"github.com/ailelix/AgenTavern/internal/llm"
 	"github.com/ailelix/AgenTavern/internal/model"
 	"github.com/ailelix/AgenTavern/internal/store"
@@ -1035,5 +1036,62 @@ func TestSendIdenticalAnsweredUserCreatesNew(t *testing.T) {
 	}
 	if len(userMsgs) != 2 {
 		t.Fatalf("expected 2 user messages when first was answered, got %d", len(userMsgs))
+	}
+}
+
+func TestCompactionDoesNotBlockSendOrStateExtract(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, charID := setupChatTest(t)
+	stubSimpleReply(svc, "AI reply")
+
+	chatObj, err := svc.CreateChat(ctx, charID, nil, nil)
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	compStarted := make(chan struct{})
+	compRelease := make(chan struct{})
+	svc.Jobs().SubmitInLane(chatObj.ID, jobs.LaneCompaction, "memory_compaction", func(context.Context) error {
+		close(compStarted)
+		<-compRelease
+		return nil
+	})
+	<-compStarted
+
+	// State extraction submitted on the default lane must run even while compaction is blocked.
+	extractDone := make(chan struct{})
+	svc.Jobs().Submit(chatObj.ID, "state_extract", func(context.Context) error {
+		close(extractDone)
+		return nil
+	})
+	select {
+	case <-extractDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("state_extract was blocked by background compaction")
+	}
+
+	// Send waits for pending state_extract but must NOT wait for blocked background compaction.
+	sendDone := make(chan error, 1)
+	go func() {
+		sub, sendErr := svc.Send(ctx, chatObj.ID, "hello during compaction")
+		if sendErr == nil {
+			drainTurn(t, sub)
+		}
+		sendDone <- sendErr
+	}()
+	select {
+	case sendErr := <-sendDone:
+		if sendErr != nil {
+			t.Fatalf("Send failed while compaction blocked: %v", sendErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Send was blocked by background compaction")
+	}
+
+	close(compRelease)
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := svc.WaitJobs(waitCtx, chatObj.ID); err != nil {
+		t.Fatalf("WaitJobs: %v", err)
 	}
 }

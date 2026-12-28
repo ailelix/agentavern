@@ -996,12 +996,12 @@ func (s *Server) getChatMemory(c *gin.Context) {
 		return
 	}
 	eff, err := s.store.LatestMemoryOnBranch(ctx, *ch.CurrentLeafID)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, store.ErrMessageNotFound) {
 		s.mapAndWriteErr(c, err)
 		return
 	}
 	lat, err := s.store.LatestAnyMemoryOnBranch(ctx, *ch.CurrentLeafID)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, store.ErrMessageNotFound) {
 		s.mapAndWriteErr(c, err)
 		return
 	}

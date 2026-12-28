@@ -145,7 +145,7 @@ func (s *Service) ScheduleCompaction(chatID uint64) {
 		return
 	}
 	runFn := s.resolveRunFunc()
-	s.jobs.Submit(chatID, "memory_compaction", func(jobCtx context.Context) error {
+	s.jobs.SubmitInLane(chatID, jobs.LaneCompaction, "memory_compaction", func(jobCtx context.Context) error {
 		compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
 		if ch, err := s.store.GetChat(jobCtx, chatID); err == nil {
 			main, bg, err := s.resolveProfiles(jobCtx, ch)
@@ -439,7 +439,8 @@ func (s *Service) waitPendingJobs(ctx context.Context, chatID uint64) {
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, backgroundWaitTimeout)
 	defer cancel()
-	if err := s.jobs.Wait(waitCtx, chatID); err != nil {
+	// Wait for pending state extraction, not background compaction.
+	if err := s.jobs.WaitLane(waitCtx, chatID, jobs.LaneDefault); err != nil {
 		s.log.Warn("wait for background jobs timed out or canceled", "chat_id", chatID, "err", err)
 	}
 }
@@ -1439,7 +1440,7 @@ func (s *Service) startTurn(ctx context.Context, cancel context.CancelFunc, live
 					if bgTarget == nil {
 						bgTarget = tc.target
 					}
-					s.jobs.Submit(tc.chat.ID, jobName, func(jobCtx context.Context) error {
+					s.jobs.SubmitInLane(tc.chat.ID, jobs.LaneCompaction, jobName, func(jobCtx context.Context) error {
 						compactor := memory.NewCompactor(s.store, s.log, memory.RunFunc(runFn))
 						compactor.SetContextWindow(tc.maxContextTokens, memory.LoadRatios(jobCtx, s.store))
 						compactor.Target = bgTarget

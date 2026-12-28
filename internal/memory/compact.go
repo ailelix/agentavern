@@ -20,6 +20,9 @@ import (
 
 const compactTimeout = 10 * time.Minute
 
+// MaxChunksPerJob bounds how many compaction chunks a single MaybeCompact invocation may run.
+const MaxChunksPerJob = 32
+
 // RunFunc matches llm.Run for dependency injection in tests.
 type RunFunc func(ctx context.Context, target *llm.Target, req llm.Request, tools []llm.Tool, maxSteps int, toolChoice string) (<-chan llm.Event, error)
 
@@ -155,28 +158,41 @@ func (c *Compactor) ProcessAfterTurn(ctx context.Context, chatID uint64, assista
 }
 
 // MaybeCompact checks raw window tokens along chatID's current branch and compacts oldest chunks.
+// Each iteration reloads the chat's current leaf and branch so concurrent deletions, edits, or
+// swipe switches cannot trap compaction in a loop or persist stale summaries.
 func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
-	ch, err := c.store.GetChat(ctx, chatID)
-	if err != nil {
-		return fmt.Errorf("load chat %d: %w", chatID, err)
-	}
-	if ch.CurrentLeafID == nil {
-		return nil
-	}
-
 	rawLimit, chunkTokens := c.KeepTokens, c.ChunkTokens
 	mode := c.loadMemoryMode(ctx)
-
-	branch, err := c.store.Branch(ctx, *ch.CurrentLeafID)
-	if err != nil {
-		return fmt.Errorf("load branch: %w", err)
-	}
-	if len(branch) == 0 {
-		return nil
-	}
+	seenAnchors := make(map[uint64]bool)
+	chunks := 0
 
 	for {
+		ch, err := c.store.GetChat(ctx, chatID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("load chat %d: %w", chatID, err)
+		}
+		if ch.CurrentLeafID == nil {
+			return nil
+		}
+
+		branch, err := c.store.Branch(ctx, *ch.CurrentLeafID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("load branch: %w", err)
+		}
+		if len(branch) == 0 {
+			return nil
+		}
+
 		committedMem, err := c.latestCommittedMemory(ctx, branch[len(branch)-1].ID)
+		if errors.Is(err, store.ErrMessageNotFound) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -194,25 +210,120 @@ func (c *Compactor) MaybeCompact(ctx context.Context, chatID uint64) error {
 		startFloor := len(branch) - len(raw)
 		chunk := raw[:end]
 		anchorMsg := chunk[len(chunk)-1]
+		anchorFloor := startFloor + end - 1
+
+		// Guard against non-advancing anchors (corrupt/stale pointers or buggy selection).
+		if committedMem != nil {
+			if anchorMsg.ID == committedMem.AnchorMessageID {
+				return errors.New("compaction anchor did not advance")
+			}
+			for i, m := range branch {
+				if m.ID == committedMem.AnchorMessageID && anchorFloor <= i {
+					return errors.New("compaction anchor did not advance")
+				}
+			}
+		}
+		if seenAnchors[anchorMsg.ID] {
+			return errors.New("compaction anchor did not advance")
+		}
+		if chunks >= MaxChunksPerJob {
+			return fmt.Errorf("compaction exceeded max chunks per job (%d)", MaxChunksPerJob)
+		}
+
+		expectedMsgs := snapshotMessages(chunk)
+		var prevCommittedID *uint64
+		if committedMem != nil {
+			id := committedMem.ID
+			prevCommittedID = &id
+		}
 
 		if mode == "every_reply" {
-			promoted, err := c.promotePendingMemory(ctx, chatID, branch[len(branch)-1].ID, anchorMsg.ID)
+			promoted, stale, err := c.promotePendingMemory(ctx, chatID, branch[len(branch)-1].ID, anchorMsg.ID, expectedMsgs, prevCommittedID)
+			if errors.Is(err, store.ErrMessageNotFound) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
+			if stale {
+				return nil
+			}
 			if promoted {
+				seenAnchors[anchorMsg.ID] = true
+				chunks++
 				continue
 			}
 		}
 
-		if err := c.compactChunkWithLLM(ctx, chatID, committedMem, chunk, startFloor, anchorMsg.ID); err != nil {
+		committed, err := c.compactChunkWithLLM(ctx, chatID, committedMem, chunk, startFloor, anchorMsg.ID, expectedMsgs, prevCommittedID)
+		if err != nil {
 			return err
 		}
+		if !committed {
+			return nil
+		}
+		seenAnchors[anchorMsg.ID] = true
+		chunks++
 	}
 }
 
+func snapshotMessages(msgs []model.Message) []store.MessageSnapshot {
+	out := make([]store.MessageSnapshot, len(msgs))
+	for i, m := range msgs {
+		var p *uint64
+		if m.ParentID != nil {
+			v := *m.ParentID
+			p = &v
+		}
+		out[i] = store.MessageSnapshot{
+			ID:       m.ID,
+			ParentID: p,
+			Content:  m.Content,
+			IsHidden: m.IsHidden,
+		}
+	}
+	return out
+}
+
+func (c *Compactor) isOnCurrentBranch(ctx context.Context, chatID, msgID uint64) (bool, error) {
+	ch, err := c.store.GetChat(ctx, chatID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if ch.CurrentLeafID == nil {
+		return false, nil
+	}
+	branch, err := c.store.Branch(ctx, *ch.CurrentLeafID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, m := range branch {
+		if m.ID == msgID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assistantMsgID uint64) error {
+	onBranch, err := c.isOnCurrentBranch(ctx, chatID, assistantMsgID)
+	if err != nil {
+		return fmt.Errorf("check branch for memory_update: %w", err)
+	}
+	if !onBranch {
+		return nil
+	}
+
 	branch, err := c.store.Branch(ctx, assistantMsgID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("load branch for memory_update: %w", err)
 	}
@@ -223,6 +334,9 @@ func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assista
 	var prevMem *model.MemoryVersion
 	if len(branch) >= 2 {
 		mv, err := c.store.LatestAnyMemoryOnBranch(ctx, branch[len(branch)-2].ID)
+		if errors.Is(err, store.ErrMessageNotFound) {
+			return nil
+		}
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("load previous memory: %w", err)
 		}
@@ -235,6 +349,7 @@ func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assista
 		startIdx--
 	}
 	turnMsgs := branch[startIdx:]
+	expectedMsgs := snapshotMessages(turnMsgs)
 
 	doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, assistantMsgID, "memory_update", prevMem, turnMsgs, startIdx)
 	if err != nil {
@@ -247,25 +362,34 @@ func (c *Compactor) updateEveryReply(ctx context.Context, chatID uint64, assista
 		Pending:         true,
 	}
 	WriteDocument(mv, doc)
-	if err := c.store.SaveMemoryVersion(ctx, mv); err != nil {
+	committed, err := c.store.SaveAndLinkMemoryVersion(ctx, mv, store.MemoryCommitCheck{
+		AnchorMsgID:         assistantMsgID,
+		ExpectedMsgs:        expectedMsgs,
+		CheckAnchorUnlinked: true,
+	})
+	if err != nil {
 		return fmt.Errorf("save pending memory version: %w", err)
 	}
-	if err := c.store.UpdateMessageMemoryVersion(ctx, assistantMsgID, &mv.ID); err != nil {
-		return fmt.Errorf("link pending memory version: %w", err)
+	if !committed {
+		c.log.Debug("discarded stale pending memory_update result", "chat_id", chatID, "anchor_msg_id", assistantMsgID)
 	}
 	return nil
 }
 
-func (c *Compactor) promotePendingMemory(ctx context.Context, chatID, leafID, anchorMsgID uint64) (bool, error) {
+func (c *Compactor) promotePendingMemory(ctx context.Context, chatID, leafID, anchorMsgID uint64, expectedMsgs []store.MessageSnapshot, expectedPrevCommittedID *uint64) (promoted bool, stale bool, err error) {
 	latestAny, err := c.store.LatestAnyMemoryOnBranch(ctx, leafID)
+	if errors.Is(err, store.ErrMessageNotFound) {
+		return false, false, err
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) || latestAny == nil || !latestAny.Pending {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("load latest pending memory: %w", err)
+		return false, false, fmt.Errorf("load latest pending memory: %w", err)
 	}
 
-	promoted := &model.MemoryVersion{
+	srcID := latestAny.ID
+	mv := &model.MemoryVersion{
 		ChatID:          chatID,
 		AnchorMessageID: anchorMsgID,
 		Pending:         false,
@@ -275,22 +399,30 @@ func (c *Compactor) promotePendingMemory(ctx context.Context, chatID, leafID, an
 		Timeline:        latestAny.Timeline,
 		Items:           latestAny.Items,
 	}
-	if err := c.store.SaveMemoryVersion(ctx, promoted); err != nil {
-		return false, fmt.Errorf("save promoted memory version: %w", err)
+	committed, err := c.store.SaveAndLinkMemoryVersion(ctx, mv, store.MemoryCommitCheck{
+		AnchorMsgID:               anchorMsgID,
+		ExpectedMsgs:              expectedMsgs,
+		VerifyPrevCommitted:       true,
+		ExpectedPrevCommittedMVID: expectedPrevCommittedID,
+		SourcePendingMVID:         &srcID,
+	})
+	if err != nil {
+		return false, false, fmt.Errorf("save promoted memory version: %w", err)
 	}
-	if err := c.store.UpdateMessageMemoryVersion(ctx, anchorMsgID, &promoted.ID); err != nil {
-		return false, fmt.Errorf("link promoted memory version: %w", err)
+	if !committed {
+		c.log.Debug("discarded stale pending memory promotion", "chat_id", chatID, "anchor_msg_id", anchorMsgID, "pending_id", srcID)
+		return false, true, nil
 	}
 	if c.OnCommitted != nil {
 		c.OnCommitted(ctx, chatID)
 	}
-	return true, nil
+	return true, false, nil
 }
 
-func (c *Compactor) compactChunkWithLLM(ctx context.Context, chatID uint64, prevMem *model.MemoryVersion, chunk []model.Message, startFloor int, anchorMsgID uint64) error {
+func (c *Compactor) compactChunkWithLLM(ctx context.Context, chatID uint64, prevMem *model.MemoryVersion, chunk []model.Message, startFloor int, anchorMsgID uint64, expectedMsgs []store.MessageSnapshot, expectedPrevCommittedID *uint64) (bool, error) {
 	doc, _, err := c.runStructuredMemoryLLM(ctx, chatID, anchorMsgID, "compaction", prevMem, chunk, startFloor)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	mv := &model.MemoryVersion{
@@ -299,16 +431,23 @@ func (c *Compactor) compactChunkWithLLM(ctx context.Context, chatID uint64, prev
 		Pending:         false,
 	}
 	WriteDocument(mv, doc)
-	if err := c.store.SaveMemoryVersion(ctx, mv); err != nil {
-		return fmt.Errorf("save memory version: %w", err)
+	committed, err := c.store.SaveAndLinkMemoryVersion(ctx, mv, store.MemoryCommitCheck{
+		AnchorMsgID:               anchorMsgID,
+		ExpectedMsgs:              expectedMsgs,
+		VerifyPrevCommitted:       true,
+		ExpectedPrevCommittedMVID: expectedPrevCommittedID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("save memory version: %w", err)
 	}
-	if err := c.store.UpdateMessageMemoryVersion(ctx, anchorMsgID, &mv.ID); err != nil {
-		return fmt.Errorf("link memory version: %w", err)
+	if !committed {
+		c.log.Debug("discarded stale compaction result", "chat_id", chatID, "anchor_msg_id", anchorMsgID)
+		return false, nil
 	}
 	if c.OnCommitted != nil {
 		c.OnCommitted(ctx, chatID)
 	}
-	return nil
+	return true, nil
 }
 
 func (c *Compactor) runStructuredMemoryLLM(
@@ -440,6 +579,9 @@ func (c *Compactor) finishFailedRun(runID uint64, secrets []string, attempts int
 
 func (c *Compactor) latestCommittedMemory(ctx context.Context, leafID uint64) (*model.MemoryVersion, error) {
 	mv, err := c.store.LatestMemoryOnBranch(ctx, leafID)
+	if errors.Is(err, store.ErrMessageNotFound) {
+		return nil, err
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
